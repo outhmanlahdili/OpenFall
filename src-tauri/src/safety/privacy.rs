@@ -6,6 +6,12 @@ pub const DEFAULT_BLOCKED_WINDOW_KEYWORDS: &[&str] = &[
     "keepass",
     "lastpass",
     "dashlane",
+    "proton pass",
+    "nordpass",
+    "roboform",
+    "enpass",
+    "authy",
+    "bitlocker",
     "windows security",
     "credential manager",
     "keychain",
@@ -17,6 +23,7 @@ pub const DEFAULT_BLOCKED_WINDOW_KEYWORDS: &[&str] = &[
     "stripe checkout",
     "metamask",
     "ledger live",
+    "trezor suite",
 ];
 
 /// Checks whether a window title matches any built-in or user-configured sensitive keyword.
@@ -76,6 +83,11 @@ mod tests {
             ("Stripe Checkout - Payment", "stripe checkout"),
             ("MetaMask Notification", "metamask"),
             ("Ledger Live - Portfolio", "ledger live"),
+            ("Proton Pass - Vault", "proton pass"),
+            ("NordPass Desktop", "nordpass"),
+            ("Authy Desktop", "authy"),
+            ("BitLocker Recovery Key", "bitlocker"),
+            ("Trezor Suite", "trezor suite"),
         ];
 
         for (title, expected) in cases {

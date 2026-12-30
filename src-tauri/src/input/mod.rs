@@ -18,13 +18,15 @@ pub enum MouseButton {
 /// Generates smooth interpolated points between two screen positions for natural mouse movement.
 pub fn lerp_cursor_path(from: (i32, i32), to: (i32, i32), steps: u32) -> Vec<(i32, i32)> {
     let steps = steps.max(1);
+    let dx = to.0 as i64 - from.0 as i64;
+    let dy = to.1 as i64 - from.1 as i64;
     (1..=steps)
         .map(|i| {
             let t = i as f64 / steps as f64;
             // Smoothstep easing for natural deceleration
             let eased = t * t * (3.0 - 2.0 * t);
-            let x = from.0 as f64 + (to.0 - from.0) as f64 * eased;
-            let y = from.1 as f64 + (to.1 - from.1) as f64 * eased;
+            let x = from.0 as f64 + dx as f64 * eased;
+            let y = from.1 as f64 + dy as f64 * eased;
             (x.round() as i32, y.round() as i32)
         })
         .collect()
@@ -50,7 +52,8 @@ pub fn parse_virtual_key(key_name: &str) -> Option<u16> {
         "ctrl" | "control" => Some(0x11),
         "alt" | "menu" => Some(0x12),
         "shift" => Some(0x10),
-        "win" | "super" | "meta" | "windows" => Some(0x5B),
+        "win" | "super" | "meta" | "windows" | "lwin" => Some(0x5B),
+        "rwin" => Some(0x5C),
         "up" | "arrowup" => Some(0x26),
         "down" | "arrowdown" => Some(0x28),
         "left" | "arrowleft" => Some(0x25),
@@ -217,13 +220,73 @@ pub fn press_key(key_name: &str) -> Result<(), String> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TextKeyEvent {
+    Vk(u16),
+    UnicodeUnits([u16; 2], usize),
+}
+
+impl TextKeyEvent {
+    pub(crate) fn input_event_count(self) -> usize {
+        match self {
+            Self::Vk(_) => 2,
+            Self::UnicodeUnits(_, len) => len * 2,
+        }
+    }
+}
+
+/// Plans keyboard events for `type_text`, normalizing CRLF/CR/LF to `VK_RETURN`,
+/// tabs to `VK_TAB`, skipping other control characters, and keeping UTF-16
+/// surrogate pairs grouped so they are never split across `SendInput` batches.
+pub(crate) fn plan_type_text_events(text: &str) -> Vec<TextKeyEvent> {
+    let mut events = Vec::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                events.push(TextKeyEvent::Vk(0x0D));
+            }
+            '\n' => events.push(TextKeyEvent::Vk(0x0D)),
+            '\t' => events.push(TextKeyEvent::Vk(0x09)),
+            c if c.is_control() => {}
+            c => {
+                let mut buf = [0u16; 2];
+                let len = c.encode_utf16(&mut buf).len();
+                events.push(TextKeyEvent::UnicodeUnits(buf, len));
+            }
+        }
+    }
+    events
+}
+
+pub(crate) fn is_window_eligible_for_maximize(
+    pid: u32,
+    own_pid: u32,
+    is_own_title: bool,
+    is_visible: bool,
+    has_maximize_box: bool,
+    is_zoomed: bool,
+    is_iconic: bool,
+) -> bool {
+    pid != 0
+        && pid != own_pid
+        && !is_own_title
+        && is_visible
+        && has_maximize_box
+        && !is_zoomed
+        && !is_iconic
+}
+
 pub(crate) fn is_win_up_maximize_hotkey(keys: &[String]) -> bool {
     if keys.len() != 2 {
         return false;
     }
     let a = keys[0].trim().to_ascii_lowercase();
     let b = keys[1].trim().to_ascii_lowercase();
-    let is_win = matches!(a.as_str(), "win" | "super" | "meta" | "lwin" | "rwin");
+    let is_win = matches!(a.as_str(), "win" | "super" | "meta" | "windows" | "lwin" | "rwin");
     is_win && b == "up"
 }
 
@@ -263,7 +326,10 @@ pub fn validate_open_url(url: &str) -> Result<String, String> {
         return Err("URL contains invalid whitespace or control characters".into());
     }
     let parsed = reqwest::Url::parse(trimmed).map_err(|_| "Invalid web address")?;
-    if !parsed.has_host() || !parsed.username().is_empty() || parsed.password().is_some()
+    if !matches!(parsed.scheme(), "http" | "https")
+        || !parsed.has_host()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
         || trimmed.contains(['\\', '"', '<', '>'])
     {
         return Err("Use a web address without embedded credentials or invalid characters".into());
@@ -299,6 +365,10 @@ fn is_safe_profile_text(s: &str) -> bool {
 fn is_safe_profile_dir_key(key: &str) -> bool {
     !key.is_empty()
         && key.len() <= 64
+        && key == key.trim()
+        && !key.starts_with('-')
+        && !key.starts_with('.')
+        && !key.ends_with('.')
         && !key.contains("..")
         && key
             .chars()
@@ -345,6 +415,9 @@ pub fn parse_chromium_profile_request(name: &str) -> Option<(&'static str, Strin
     let rest = trimmed[rest_start..].trim();
     let rest_lower = rest.to_ascii_lowercase();
     let raw_query = if let Some(after_flag) = rest_lower.strip_prefix("--profile-directory=") {
+        let offset = rest.len() - after_flag.len();
+        strip_matching_quotes(&rest[offset..])
+    } else if let Some(after_flag) = rest_lower.strip_prefix("--profile-directory ") {
         let offset = rest.len() - after_flag.len();
         strip_matching_quotes(&rest[offset..])
     } else if let Some(after_with) = rest_lower.strip_prefix("with ") {
@@ -397,7 +470,15 @@ fn fuzzy_profile_matches(query_lower: &str, candidate_lower: &str) -> bool {
     }
     q_tokens.iter().all(|qt| {
         c_tokens.iter().any(|ct| {
-            ct == qt || (qt.len() >= 4 && ct.len() >= 4 && levenshtein_distance(qt, ct) <= 2)
+            if ct == qt {
+                return true;
+            }
+            if qt.len() >= 4 && ct.len() >= 4 {
+                let max_dist = if qt.len() >= 6 && ct.len() >= 6 { 2 } else { 1 };
+                levenshtein_distance(qt, ct) <= max_dist
+            } else {
+                false
+            }
         })
     })
 }
@@ -406,10 +487,11 @@ fn fuzzy_profile_matches(query_lower: &str, candidate_lower: &str) -> bool {
 /// `Local State` JSON (`profile.info_cache`), returning a validated directory key
 /// such as `"Default"` or `"Profile 1"`.
 pub fn resolve_chromium_profile_dir(local_state_json: &str, requested: &str) -> Option<String> {
-    let query = requested.trim().to_ascii_lowercase();
+    let query = requested.trim().to_lowercase();
     if query.is_empty() {
         return None;
     }
+    let query_is_email = query.contains('@');
     let root: serde_json::Value = serde_json::from_str(local_state_json).ok()?;
     let cache = root.get("profile")?.get("info_cache")?.as_object()?;
 
@@ -417,10 +499,10 @@ pub fn resolve_chromium_profile_dir(local_state_json: &str, requested: &str) -> 
         .iter()
         .filter(|(dir_key, _)| is_safe_profile_dir_key(dir_key))
         .map(|(dir_key, info)| {
-            let mut fields = vec![dir_key.to_ascii_lowercase()];
+            let mut fields = vec![dir_key.to_lowercase()];
             for field in ["name", "gaia_name", "shortcut_name", "user_name"] {
                 if let Some(val) = info.get(field).and_then(serde_json::Value::as_str) {
-                    let v = val.trim().to_ascii_lowercase();
+                    let v = val.trim().to_lowercase();
                     if !v.is_empty() {
                         fields.push(v);
                     }
@@ -432,11 +514,16 @@ pub fn resolve_chromium_profile_dir(local_state_json: &str, requested: &str) -> 
 
     // A tie at the best matching tier must never choose an arbitrary account.
     for tier in 0..3 {
-        let mut matches = candidates.iter().filter(|(_, fields)| fields.iter().any(|f| match tier {
-            0 => f == &query,
-            1 => f.contains(&query) || (f.len() >= 4 && query.contains(f.as_str())),
-            _ => fuzzy_profile_matches(&query, f),
-        }));
+        let mut matches = candidates.iter().filter(|(_, fields)| {
+            fields.iter().any(|f| match tier {
+                0 => f == &query,
+                1 => {
+                    f.contains(&query)
+                        || (!query_is_email && f.len() >= 4 && query.contains(f.as_str()))
+                }
+                _ => !query_is_email && fuzzy_profile_matches(&query, f),
+            })
+        });
         if let Some((key, _)) = matches.next() {
             return matches.next().is_none().then(|| (*key).to_string());
         }
@@ -497,6 +584,8 @@ pub fn resolve_app_target(name: &str) -> Result<(String, Vec<String>), String> {
             }
             // Allow safe alphanumeric executable / protocol names with no shell metacharacters.
             let is_safe = trimmed.len() <= 64
+                && !trimmed.starts_with('-')
+                && !trimmed.contains("..")
                 && trimmed
                     .chars()
                     .all(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '-' | '_' | '.'));
@@ -764,5 +853,72 @@ mod tests {
         assert!(!is_win_up_maximize_hotkey(&s(&["win", "down"])));
         assert!(!is_win_up_maximize_hotkey(&s(&["ctrl", "up"])));
         assert!(!is_win_up_maximize_hotkey(&s(&["win", "shift", "up"])));
+        assert!(is_win_up_maximize_hotkey(&s(&["windows", "up"])));
+        assert_eq!(parse_virtual_key("lwin"), Some(0x5B));
+        assert_eq!(parse_virtual_key("rwin"), Some(0x5C));
+    }
+
+    #[test]
+    fn plans_type_text_events_with_crlf_and_surrogates() {
+        let events = plan_type_text_events("a\r\nb\nc\rd\t😀\0e");
+        assert_eq!(
+            events,
+            vec![
+                TextKeyEvent::UnicodeUnits([b'a' as u16, 0], 1),
+                TextKeyEvent::Vk(0x0D),
+                TextKeyEvent::UnicodeUnits([b'b' as u16, 0], 1),
+                TextKeyEvent::Vk(0x0D),
+                TextKeyEvent::UnicodeUnits([b'c' as u16, 0], 1),
+                TextKeyEvent::Vk(0x0D),
+                TextKeyEvent::UnicodeUnits([b'd' as u16, 0], 1),
+                TextKeyEvent::Vk(0x09),
+                TextKeyEvent::UnicodeUnits([0xD83D, 0xDE00], 2),
+                TextKeyEvent::UnicodeUnits([b'e' as u16, 0], 1),
+            ]
+        );
+        assert_eq!(events[8].input_event_count(), 4);
+    }
+
+    #[test]
+    fn chromium_profile_handles_unicode_emails_space_flag_and_tight_fuzzy() {
+        assert_eq!(
+            parse_chromium_profile_request(r#"chrome --profile-directory "Profile 1""#),
+            Some(("chrome.exe", "Profile 1".into()))
+        );
+        assert!(resolve_app_target("--flag").is_err());
+        assert!(resolve_app_target("foo..bar").is_err());
+
+        let local_state = r#"{
+            "profile": {
+                "info_cache": {
+                    "Default": { "name": "John", "user_name": "john@example.com" },
+                    "Profile 1": { "name": "Élodie" },
+                    "Profile 2": { "name": "Work" },
+                    "-bad": { "name": "DashDir" },
+                    ".hidden": { "name": "HiddenDir" }
+                }
+            }
+        }"#;
+        // Different email must not reverse-match short name "John"
+        assert_eq!(resolve_chromium_profile_dir(local_state, "john@other.com"), None);
+        // Unicode case folding matches accented display name
+        assert_eq!(resolve_chromium_profile_dir(local_state, "élodie"), Some("Profile 1".into()));
+        // 4-letter word distance 2 ("park" vs "work") must not match
+        assert_eq!(resolve_chromium_profile_dir(local_state, "park"), None);
+        // Unsafe directory keys rejected
+        assert_eq!(resolve_chromium_profile_dir(local_state, "DashDir"), None);
+        assert_eq!(resolve_chromium_profile_dir(local_state, "HiddenDir"), None);
+    }
+
+    #[test]
+    fn maximize_eligibility_blocks_own_hidden_minimized_and_zero_pid() {
+        assert!(is_window_eligible_for_maximize(200, 100, false, true, true, false, false));
+        assert!(!is_window_eligible_for_maximize(0, 100, false, true, true, false, false));
+        assert!(!is_window_eligible_for_maximize(100, 100, false, true, true, false, false));
+        assert!(!is_window_eligible_for_maximize(200, 100, true, true, true, false, false));
+        assert!(!is_window_eligible_for_maximize(200, 100, false, false, true, false, false));
+        assert!(!is_window_eligible_for_maximize(200, 100, false, true, false, false, false));
+        assert!(!is_window_eligible_for_maximize(200, 100, false, true, true, true, false));
+        assert!(!is_window_eligible_for_maximize(200, 100, false, true, true, false, true));
     }
 }

@@ -1,8 +1,8 @@
 use crate::agent::AgentAction;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::Instant;
 
 pub mod privacy;
 pub use privacy::{check_sensitive_window, is_sensitive_window, DEFAULT_BLOCKED_WINDOW_KEYWORDS};
@@ -27,7 +27,11 @@ impl DoubleEscDetector {
 
     pub fn register_esc(&mut self, now_ms: u64) -> bool {
         if let Some(prev) = self.last_press_ms {
-            if now_ms.saturating_sub(prev) <= self.window_ms {
+            if now_ms < prev {
+                self.last_press_ms = Some(now_ms);
+                return false;
+            }
+            if now_ms - prev <= self.window_ms {
                 self.last_press_ms = None;
                 return true;
             }
@@ -41,9 +45,32 @@ impl DoubleEscDetector {
     }
 }
 
+fn contains_risky_keyword(lower_text: &str, keyword: &str) -> bool {
+    // Multi-word / CLI patterns match directly anywhere in the text.
+    if keyword.contains([' ', '/', '-']) {
+        return lower_text.contains(keyword);
+    }
+    // Single-word keywords require a non-alphanumeric boundary before the word
+    // so benign labels like "Information" ("format") or "Ascending" ("send")
+    // do not trigger false confirmation modals.
+    let mut start = 0;
+    while let Some(rel) = lower_text[start..].find(keyword) {
+        let idx = start + rel;
+        let preceded_by_word_char = lower_text[..idx]
+            .chars()
+            .next_back()
+            .is_some_and(char::is_alphanumeric);
+        if !preceded_by_word_char {
+            return true;
+        }
+        start = idx + keyword.len();
+    }
+    false
+}
+
 /// Checks whether a proposed action should require explicit user confirmation.
 pub fn is_high_risk_action(action: &AgentAction, target_label: Option<&str>) -> bool {
-    let risky_keywords = [
+    const RISKY_KEYWORDS: &[&str] = &[
         "delete",
         "remove",
         "format",
@@ -53,26 +80,95 @@ pub fn is_high_risk_action(action: &AgentAction, target_label: Option<&str>) -> 
         "checkout",
         "send",
         "transfer",
+        "empty recycle bin",
+        "empty trash",
+        "factory reset",
         "rm -rf",
         "del /",
+        "erase /",
+        "rmdir /s",
+        "rd /s",
         "remove-item",
+        "drop table",
+        "truncate table",
+        "git push --force",
+        "git reset --hard",
+        "diskpart",
     ];
+
+    if let AgentAction::Hotkey { keys } = action {
+        let has_shift = keys.iter().any(|k| k.trim().eq_ignore_ascii_case("shift"));
+        let has_delete = keys.iter().any(|k| {
+            let trimmed = k.trim();
+            trimmed.eq_ignore_ascii_case("delete") || trimmed.eq_ignore_ascii_case("del")
+        });
+        if has_shift && has_delete {
+            return true;
+        }
+    }
 
     if let Some(label) = target_label {
         let lower = label.to_lowercase();
-        if risky_keywords.iter().any(|kw| lower.contains(kw)) {
+        if RISKY_KEYWORDS.iter().any(|kw| contains_risky_keyword(&lower, kw)) {
             return true;
         }
     }
 
     if let AgentAction::TypeText { text, .. } = action {
         let lower = text.to_lowercase();
-        if risky_keywords.iter().any(|kw| lower.contains(kw)) {
+        if RISKY_KEYWORDS.iter().any(|kw| contains_risky_keyword(&lower, kw)) {
             return true;
         }
     }
 
     false
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct MouseTakeoverDetector {
+    threshold_px: i32,
+    anchor_pos: Option<(i32, i32)>,
+}
+
+impl MouseTakeoverDetector {
+    #[cfg(any(windows, test))]
+    pub(crate) fn new(threshold_px: i32) -> Self {
+        Self {
+            threshold_px,
+            anchor_pos: None,
+        }
+    }
+
+    #[cfg(any(windows, test))]
+    pub(crate) fn on_physical_event(
+        &mut self,
+        current: (i32, i32),
+        agent_active: bool,
+        already_aborted: bool,
+    ) -> bool {
+        if !agent_active || already_aborted {
+            self.anchor_pos = None;
+            return false;
+        }
+        match self.anchor_pos {
+            Some(anchor) => {
+                if exceeds_distance(anchor, current, self.threshold_px) {
+                    self.anchor_pos = None;
+                    return true;
+                }
+                false
+            }
+            None => {
+                self.anchor_pos = Some(current);
+                false
+            }
+        }
+    }
+
+    #[cfg(any(windows, test))]
+    pub(crate) fn reset(&mut self) {
+        self.anchor_pos = None;
+    }
 }
 
 /// Returns true if the Euclidean distance between `anchor` and `current` strictly exceeds `threshold_px`.
@@ -86,11 +182,10 @@ pub(crate) fn exceeds_distance(anchor: (i32, i32), current: (i32, i32), threshol
     dx * dx + dy * dy > t * t
 }
 
+#[cfg(any(windows, test))]
 pub(crate) fn current_timestamp_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_millis() as u64
 }
 
 /// Hardware-level safety watchdog that monitors double-Esc and physical mouse takeover.
@@ -358,5 +453,64 @@ mod tests {
         assert!(!watchdog.is_aborted());
         assert!(!flag.load(Ordering::SeqCst));
         assert_eq!(watchdog.abort_reason(), None);
+    }
+
+    #[test]
+    fn double_esc_resets_instead_of_firing_if_clock_goes_backwards() {
+        let mut detector = DoubleEscDetector::new(500);
+        assert!(!detector.register_esc(2000));
+        assert!(!detector.register_esc(1500));
+        assert!(detector.register_esc(1900));
+    }
+
+    #[test]
+    fn mouse_takeover_detector_tracks_anchor_and_resets_when_inactive() {
+        let mut detector = MouseTakeoverDetector::new(40);
+        assert!(!detector.on_physical_event((100, 100), false, false));
+        assert!(!detector.on_physical_event((500, 500), false, false));
+        // First physical move while active sets anchor
+        assert!(!detector.on_physical_event((100, 100), true, false));
+        // Sub-threshold jitter does not fire
+        assert!(!detector.on_physical_event((120, 120), true, false));
+        // Exceeding distance fires and clears anchor
+        assert!(detector.on_physical_event((150, 100), true, false));
+        assert!(!detector.on_physical_event((150, 100), true, false));
+        // Becoming inactive clears anchor
+        assert!(!detector.on_physical_event((400, 400), false, false));
+        assert!(!detector.on_physical_event((400, 400), true, false));
+    }
+
+    #[test]
+    fn high_risk_word_boundaries_avoid_false_positives_and_catch_shift_delete() {
+        for safe_label in ["Information", "System Information", "Sort ascending", "Descending"] {
+            assert!(
+                !is_high_risk_action(&AgentAction::ClickXy { x: 1, y: 1 }, Some(safe_label)),
+                "did not expect '{safe_label}' to be flagged high risk"
+            );
+        }
+        assert!(is_high_risk_action(
+            &AgentAction::ClickXy { x: 1, y: 1 },
+            Some("Empty Recycle Bin")
+        ));
+        assert!(is_high_risk_action(
+            &AgentAction::Hotkey {
+                keys: vec!["shift".into(), "delete".into()],
+            },
+            None
+        ));
+        assert!(is_high_risk_action(
+            &AgentAction::TypeText {
+                text: "git push --force origin main".into(),
+                press_enter: true,
+            },
+            None
+        ));
+        assert!(is_high_risk_action(
+            &AgentAction::TypeText {
+                text: "DROP TABLE users;".into(),
+                press_enter: true,
+            },
+            None
+        ));
     }
 }

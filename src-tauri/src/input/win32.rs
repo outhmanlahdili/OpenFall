@@ -1,7 +1,7 @@
 use super::{
-    has_shell_metachar, is_extended_vk, lerp_cursor_path, parse_virtual_key,
-    physical_to_absolute_mouse, resolve_app_target, speed_to_motion_params, validate_open_url,
-    MouseButton,
+    has_shell_metachar, is_extended_vk, is_window_eligible_for_maximize, lerp_cursor_path,
+    parse_virtual_key, physical_to_absolute_mouse, plan_type_text_events, resolve_app_target,
+    speed_to_motion_params, validate_open_url, MouseButton, TextKeyEvent,
 };
 use std::env;
 use std::fs;
@@ -21,8 +21,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetCursorPos, GetForegroundWindow, GetSystemMetrics, GetWindowLongW, GetWindowTextLengthW,
-    GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsZoomed, ShowWindow, GWL_STYLE,
-    SM_CXSCREEN, SM_CYSCREEN, SW_MAXIMIZE, WS_MAXIMIZEBOX,
+    GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, IsZoomed, ShowWindow,
+    GWL_STYLE, SM_CXSCREEN, SM_CYSCREEN, SW_MAXIMIZE, WS_MAXIMIZEBOX,
 };
 
 const UNICODE_BATCH_EVENTS: usize = 64;
@@ -178,6 +178,80 @@ pub(crate) fn click_at_cursor(
     Ok(())
 }
 
+struct MouseButtonGuard {
+    active: bool,
+    up_flag: MOUSE_EVENT_FLAGS,
+}
+
+impl MouseButtonGuard {
+    fn release(&mut self) -> Result<(), String> {
+        if !self.active {
+            return Ok(());
+        }
+        self.active = false;
+        send_inputs(&[mouse_input(self.up_flag, 0)])
+    }
+}
+
+impl Drop for MouseButtonGuard {
+    fn drop(&mut self) {
+        if self.active {
+            self.active = false;
+            let _ = send_inputs(&[mouse_input(self.up_flag, 0)]);
+        }
+    }
+}
+
+struct ModifierGuard<'a> {
+    modifiers: &'a [u16],
+    active: bool,
+}
+
+impl ModifierGuard<'_> {
+    fn release(&mut self) -> Result<(), String> {
+        if !self.active || self.modifiers.is_empty() {
+            self.active = false;
+            return Ok(());
+        }
+        self.active = false;
+        release_vk_sequence(self.modifiers)
+    }
+}
+
+impl Drop for ModifierGuard<'_> {
+    fn drop(&mut self) {
+        if self.active && !self.modifiers.is_empty() {
+            self.active = false;
+            let _ = release_vk_sequence(self.modifiers);
+        }
+    }
+}
+
+fn release_vk_sequence(modifiers: &[u16]) -> Result<(), String> {
+    let ups: Vec<INPUT> = modifiers
+        .iter()
+        .rev()
+        .map(|&vk| key_input(vk, 0, key_flags_for_vk(vk, true)))
+        .collect();
+    if send_inputs(&ups).is_ok() {
+        return Ok(());
+    }
+    // If batch release failed, attempt releasing each modifier individually so
+    // one rejected key never leaves the others stuck down.
+    let mut first_err: Option<String> = None;
+    for &vk in modifiers.iter().rev() {
+        if let Err(err) = send_inputs(&[key_input(vk, 0, key_flags_for_vk(vk, true))]) {
+            if first_err.is_none() {
+                first_err = Some(err);
+            }
+        }
+    }
+    match first_err {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
+}
+
 pub(crate) fn drag(
     from_x: i32,
     from_y: i32,
@@ -190,16 +264,23 @@ pub(crate) fn drag(
         return Err("Cursor moved away from the drag origin. Drag cancelled.".into());
     }
     send_inputs(&[mouse_input(MOUSEEVENTF_LEFTDOWN, 0)])?;
+    let mut guard = MouseButtonGuard {
+        active: true,
+        up_flag: MOUSEEVENTF_LEFTUP,
+    };
     thread::sleep(Duration::from_millis(30));
 
     let move_result = move_mouse_smooth(to_x, to_y, speed_percent);
     thread::sleep(Duration::from_millis(20));
-    let up_result = send_inputs(&[mouse_input(MOUSEEVENTF_LEFTUP, 0)]);
+    let up_result = guard.release();
 
     move_result.and(up_result)
 }
 
 pub(crate) fn scroll(delta_y: i32) -> Result<(), String> {
+    if delta_y == 0 {
+        return Ok(());
+    }
     send_inputs(&[mouse_input(MOUSEEVENTF_WHEEL, delta_y as u32)])
 }
 
@@ -208,12 +289,23 @@ pub(crate) fn type_text(text: &str) -> Result<(), String> {
         return Ok(());
     }
     let mut batch = Vec::with_capacity(UNICODE_BATCH_EVENTS);
-    for unit in text.encode_utf16() {
-        batch.push(key_input(0, unit, KEYEVENTF_UNICODE));
-        batch.push(key_input(0, unit, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP));
-        if batch.len() >= UNICODE_BATCH_EVENTS {
+    for event in plan_type_text_events(text) {
+        let needed = event.input_event_count();
+        if !batch.is_empty() && batch.len() + needed > UNICODE_BATCH_EVENTS {
             send_inputs(&batch)?;
             batch.clear();
+        }
+        match event {
+            TextKeyEvent::Vk(vk) => {
+                batch.push(key_input(vk, 0, key_flags_for_vk(vk, false)));
+                batch.push(key_input(vk, 0, key_flags_for_vk(vk, true)));
+            }
+            TextKeyEvent::UnicodeUnits(units, len) => {
+                for &unit in &units[..len] {
+                    batch.push(key_input(0, unit, KEYEVENTF_UNICODE));
+                    batch.push(key_input(0, unit, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP));
+                }
+            }
         }
     }
     if !batch.is_empty() {
@@ -248,29 +340,30 @@ pub(crate) fn hotkey(keys: &[String]) -> Result<(), String> {
         vks.push(vk);
     }
 
-    let (last, modifiers) = vks
+    let (last, raw_modifiers) = vks
         .split_last()
         .ok_or_else(|| "Hotkey requires at least one key".to_string())?;
 
-    let release_modifiers = || -> Result<(), String> {
-        if modifiers.is_empty() {
-            return Ok(());
+    let mut modifiers = Vec::with_capacity(raw_modifiers.len());
+    for &vk in raw_modifiers {
+        if !modifiers.contains(&vk) {
+            modifiers.push(vk);
         }
-        let ups: Vec<INPUT> = modifiers
-            .iter()
-            .rev()
-            .map(|&vk| key_input(vk, 0, key_flags_for_vk(vk, true)))
-            .collect();
-        send_inputs(&ups)
+    }
+
+    let mut mod_guard = ModifierGuard {
+        modifiers: &modifiers,
+        active: false,
     };
 
     if !modifiers.is_empty() {
+        mod_guard.active = true;
         let downs: Vec<INPUT> = modifiers
             .iter()
             .map(|&vk| key_input(vk, 0, key_flags_for_vk(vk, false)))
             .collect();
         if let Err(down_err) = send_inputs(&downs) {
-            let _ = release_modifiers();
+            let _ = mod_guard.release();
             return Err(down_err);
         }
         thread::sleep(Duration::from_millis(12));
@@ -283,7 +376,7 @@ pub(crate) fn hotkey(keys: &[String]) -> Result<(), String> {
 
     if !modifiers.is_empty() {
         thread::sleep(Duration::from_millis(12));
-        let up_res = release_modifiers();
+        let up_res = mod_guard.release();
         return tap_res.and(up_res);
     }
 
@@ -487,31 +580,34 @@ pub(crate) fn maximize_foreground_if_resizable() -> bool {
         }
         let mut pid = 0u32;
         GetWindowThreadProcessId(hwnd, Some(&mut pid));
-        if pid == std::process::id() {
-            return false;
-        }
+        let mut is_own_title = false;
         let len = GetWindowTextLengthW(hwnd);
         if len > 0 {
             let mut buf = vec![0u16; (len as usize).saturating_add(1)];
             let copied = GetWindowTextW(hwnd, &mut buf);
             if copied > 0 {
                 let title = String::from_utf16_lossy(&buf[..copied as usize]);
-                if matches!(
+                is_own_title = matches!(
                     title.trim(),
                     "OpenFall" | "OpenFall Overlay" | "OpenFall Settings"
-                ) {
-                    return false;
-                }
+                );
             }
         }
+        let is_visible = IsWindowVisible(hwnd).as_bool();
         let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
-        if (style & WS_MAXIMIZEBOX.0) == 0
-            || IsZoomed(hwnd).as_bool()
-            || IsIconic(hwnd).as_bool()
-        {
+        if !is_window_eligible_for_maximize(
+            pid,
+            std::process::id(),
+            is_own_title,
+            is_visible,
+            (style & WS_MAXIMIZEBOX.0) != 0,
+            IsZoomed(hwnd).as_bool(),
+            IsIconic(hwnd).as_bool(),
+        ) {
             return false;
         }
-        let _ = ShowWindow(hwnd, SW_MAXIMIZE);
-        true
+        // Because we already verified `is_visible == true`, a false return from
+        // `ShowWindow` indicates failure (e.g. UIPI blocking an elevated window).
+        ShowWindow(hwnd, SW_MAXIMIZE).as_bool()
     }
 }

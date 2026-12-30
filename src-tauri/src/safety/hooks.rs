@@ -1,4 +1,4 @@
-use super::{current_timestamp_ms, exceeds_distance, DoubleEscDetector};
+use super::{current_timestamp_ms, DoubleEscDetector, MouseTakeoverDetector};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -6,9 +6,9 @@ use tracing::{error, info};
 use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, GetMessageW, PostThreadMessageW, SetWindowsHookExW, UnhookWindowsHookEx,
-    HHOOK, KBDLLHOOKSTRUCT, LLMHF_INJECTED, MSG, MSLLHOOKSTRUCT, WH_KEYBOARD_LL, WH_MOUSE_LL,
-    WM_KEYDOWN, WM_QUIT, WM_SYSKEYDOWN,
+    CallNextHookEx, GetMessageW, PeekMessageW, PostThreadMessageW, SetWindowsHookExW,
+    UnhookWindowsHookEx, HHOOK, KBDLLHOOKSTRUCT, LLMHF_INJECTED, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE,
+    WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 
 extern "system" {
@@ -20,8 +20,8 @@ struct HookState {
     agent_active: Arc<AtomicBool>,
     abort_reason: Arc<Mutex<Option<String>>>,
     esc_detector: DoubleEscDetector,
-    mouse_takeover_px: i32,
-    anchor_pos: Option<(i32, i32)>,
+    esc_is_down: bool,
+    mouse_detector: MouseTakeoverDetector,
 }
 
 static HOOK_STATE: Mutex<Option<HookState>> = Mutex::new(None);
@@ -58,15 +58,23 @@ unsafe extern "system" fn keyboard_hook_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    if ncode >= 0 {
+    if ncode >= 0 && lparam.0 != 0 {
         let msg = wparam.0 as u32;
-        if msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN {
+        let is_down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
+        let is_up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
+        if is_down || is_up {
             let info = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
             if info.vkCode == VK_ESCAPE.0 as u32 {
                 if let Ok(mut guard) = HOOK_STATE.try_lock() {
                     if let Some(state) = guard.as_mut() {
-                        if state.esc_detector.register_esc(current_timestamp_ms()) {
-                            trigger_from_hook(state, "double_esc");
+                        if is_up {
+                            state.esc_is_down = false;
+                        } else if !state.esc_is_down {
+                            // Ignore auto-repeat WM_KEYDOWN while Esc is held down.
+                            state.esc_is_down = true;
+                            if state.esc_detector.register_esc(current_timestamp_ms()) {
+                                trigger_from_hook(state, "double_esc");
+                            }
                         }
                     }
                 }
@@ -81,29 +89,20 @@ unsafe extern "system" fn mouse_hook_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    if ncode >= 0 {
+    if ncode >= 0 && lparam.0 != 0 {
         let info = &*(lparam.0 as *const MSLLHOOKSTRUCT);
         // Ignore synthetic mouse events injected by OpenFall's own SendInput calls.
         if (info.flags & LLMHF_INJECTED) == 0 {
             if let Ok(mut guard) = HOOK_STATE.try_lock() {
                 if let Some(state) = guard.as_mut() {
-                    if state.agent_active.load(Ordering::SeqCst)
-                        && !state.abort_flag.load(Ordering::SeqCst)
+                    let current = (info.pt.x, info.pt.y);
+                    let active = state.agent_active.load(Ordering::SeqCst);
+                    let aborted = state.abort_flag.load(Ordering::SeqCst);
+                    if state
+                        .mouse_detector
+                        .on_physical_event(current, active, aborted)
                     {
-                        let current = (info.pt.x, info.pt.y);
-                        match state.anchor_pos {
-                            Some(anchor) => {
-                                if exceeds_distance(anchor, current, state.mouse_takeover_px) {
-                                    trigger_from_hook(state, "mouse_takeover");
-                                    state.anchor_pos = None;
-                                }
-                            }
-                            None => {
-                                state.anchor_pos = Some(current);
-                            }
-                        }
-                    } else {
-                        state.anchor_pos = None;
+                        trigger_from_hook(state, "mouse_takeover");
                     }
                 }
             }
@@ -115,7 +114,7 @@ unsafe extern "system" fn mouse_hook_proc(
 pub(crate) fn reset_mouse_anchor() {
     if let Ok(mut guard) = HOOK_STATE.lock() {
         if let Some(state) = guard.as_mut() {
-            state.anchor_pos = None;
+            state.mouse_detector.reset();
         }
     }
 }
@@ -124,7 +123,8 @@ pub(crate) fn reset_detectors() {
     if let Ok(mut guard) = HOOK_STATE.lock() {
         if let Some(state) = guard.as_mut() {
             state.esc_detector.reset();
-            state.anchor_pos = None;
+            state.esc_is_down = false;
+            state.mouse_detector.reset();
         }
     }
 }
@@ -163,8 +163,8 @@ pub(crate) fn start_hooks(
                     agent_active,
                     abort_reason,
                     esc_detector: DoubleEscDetector::new(double_esc_window_ms),
-                    mouse_takeover_px,
-                    anchor_pos: None,
+                    esc_is_down: false,
+                    mouse_detector: MouseTakeoverDetector::new(mouse_takeover_px),
                 });
             }
 
@@ -210,10 +210,16 @@ pub(crate) fn start_hooks(
             };
             guard.mouse_hook = Some(mouse_hook);
 
+            let mut msg = MSG::default();
+            // Ensure this thread's Win32 message queue exists before signaling ready,
+            // so an immediate `stop()` calling PostThreadMessageW(WM_QUIT) is never lost.
+            unsafe {
+                let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
+            }
+
             info!("Safety watchdog hooks installed (thread {tid})");
             let _ = ready_tx.send(Ok(()));
 
-            let mut msg = MSG::default();
             while running.load(Ordering::SeqCst) {
                 let res = unsafe { GetMessageW(&mut msg, None, 0, 0) };
                 if res.0 <= 0 {
