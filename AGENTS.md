@@ -24,7 +24,7 @@ Stack: **Tauri v2** (Rust in `src-tauri/` + React 19 / TypeScript / Tailwind v4 
 
 ## Hard Invariants & Conventions
 - **Never log or expose API keys.** Keep `x-goog-api-key` / bearer headers, call `.without_url()` on `reqwest` errors, redact echoed keys in error bodies, and keep `keyring = { version = "3", features = ["windows-native"] }`.
-- **Keep `set_content_protected(true)`** (`WDA_EXCLUDEFROMCAPTURE`) on `pill` and `overlay`, and `set_ignore_cursor_events(true)` on `overlay`.
+- **Keep `set_content_protected(true)` and `set_ignore_cursor_events(true)` on `overlay`.** Keep `contentProtected: false` on `pill` so the floating bar remains visible in user screenshots.
 - **Settings window hides on close** (`api.prevent_close()`) instead of destroying the window.
 - **UI style:** Calm matte graphite (`#0E0E10` canvas, `#151517` surface, `1px` `border-white/[0.08]` hairlines, off-white primary buttons, single `sky-400` accent for active states/click rings). No glows, gradients, or heavy shadows; sentence case, `tabular-nums`, 4px grid.
 - **Knowledge graph:** If `graphify-out/graph.json` exists, query it before broad raw-file exploration (`graphify query` / `path` / `explain`). Update it after large architectural changes.

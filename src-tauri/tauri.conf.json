@@ -23,7 +23,7 @@
         "alwaysOnTop": true,
         "skipTaskbar": false,
         "center": true,
-        "contentProtected": true
+        "contentProtected": false
       },
       {
         "label": "overlay",

@@ -900,10 +900,7 @@ pub fn run() {
         )
         .manage(state)
         .setup(move |app| {
-            // Exclude OpenFall pill and overlay from screen capture (WDA_EXCLUDEFROMCAPTURE)
-            if let Some(pill) = app.get_webview_window("pill") {
-                let _ = pill.set_content_protected(true);
-            }
+            // Keep overlay excluded from screen capture and click-through; keep pill visible in user screenshots.
             if let Some(overlay) = app.get_webview_window("overlay") {
                 let _ = overlay.set_content_protected(true);
                 let _ = overlay.set_ignore_cursor_events(true);
