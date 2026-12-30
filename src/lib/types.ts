@@ -21,6 +21,13 @@ export interface ProviderPreset {
   notes: string;
 }
 
+export interface ModelOption {
+  id: string;
+  label: string;
+  is_free: boolean;
+  supports_vision: boolean;
+}
+
 export interface AgentStatus {
   phase: AgentPhase;
   active_provider: string;

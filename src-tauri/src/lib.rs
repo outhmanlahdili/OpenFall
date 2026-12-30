@@ -772,6 +772,16 @@ fn get_or_build_provider(
 }
 
 #[tauri::command]
+async fn list_provider_models(
+    provider_id: String,
+    base_url: Option<String>,
+) -> Result<Vec<providers::ModelOption>, String> {
+    let preset = find_preset(&provider_id)?;
+    let api_key = resolve_provider_api_key(&provider_id)?;
+    providers::fetch_provider_models(&preset, api_key, base_url).await
+}
+
+#[tauri::command]
 async fn test_provider_connection(
     provider_id: String,
     model: String,
@@ -1106,6 +1116,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             list_provider_presets,
+            list_provider_models,
             get_agent_status,
             get_settings,
             save_settings,

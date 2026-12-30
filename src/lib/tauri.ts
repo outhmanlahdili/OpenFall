@@ -5,6 +5,7 @@ import type {
   AppSettings,
   ConfirmDecision,
   ConfirmRequest,
+  ModelOption,
   OverlayActivePayload,
   OverlayRipplePayload,
   ProviderPreset,
@@ -40,11 +41,11 @@ export const DEFAULT_PRESETS: ProviderPreset[] = [
     name: "OpenRouter Free Models",
     kind: "openai_compatible",
     base_url: "https://openrouter.ai/api/v1",
-    default_model: "meta-llama/llama-3.2-11b-vision-instruct:free",
+    default_model: "nvidia/nemotron-3.5-super-vl:free",
     tier_badge: "Free",
     supports_vision: true,
     supports_live_audio: false,
-    notes: "OpenAI-compatible endpoint with free vision routes.",
+    notes: "Free open-weight vision models (or use openrouter/free auto-router).",
   },
   {
     id: "groq-whisper",
@@ -136,6 +137,22 @@ function previewKeyStorageName(providerId: string): string {
 export async function listProviderPresets(): Promise<ProviderPreset[]> {
   if (!isTauriRuntime()) return DEFAULT_PRESETS;
   return invoke<ProviderPreset[]>("list_provider_presets");
+}
+
+export async function listProviderModels(
+  providerId: string,
+  baseUrl: string | null
+): Promise<ModelOption[]> {
+  if (!isTauriRuntime()) {
+    if (providerId === "openrouter-free") {
+      return [
+        { id: "openrouter/free", label: "OpenRouter Free Auto-Router", is_free: true, supports_vision: true },
+        { id: "nvidia/nemotron-3.5-super-vl:free", label: "NVIDIA: Nemotron 3.5 Super VL", is_free: true, supports_vision: true },
+      ];
+    }
+    return [];
+  }
+  return invoke<ModelOption[]>("list_provider_models", { providerId, baseUrl });
 }
 
 export async function getAgentStatus(): Promise<AgentStatus> {

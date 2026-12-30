@@ -6,13 +6,15 @@ import {
   deleteApiKey,
   getSettings,
   hasApiKey,
+  listProviderModels,
   listProviderPresets,
   resetAgentHistory,
   saveApiKey,
   saveSettings,
   testProviderConnection,
 } from "../lib/tauri";
-import type { AppSettings, ProviderPreset } from "../lib/types";
+import { ModelPicker } from "../components/ModelPicker";
+import type { AppSettings, ModelOption, ProviderPreset } from "../lib/types";
 
 interface ConnectionTestState {
   status: "idle" | "testing" | "ok" | "error";
@@ -64,6 +66,40 @@ export function SettingsWindow() {
     message: null,
     latencyMs: null,
   });
+
+  // Live model picker state
+  const [availableModels, setAvailableModels] = useState<ModelOption[]>([]);
+  const [modelsLoading, setModelsLoading] = useState(false);
+  const [modelsError, setModelsError] = useState<string | null>(null);
+  const modelsRequest = useRef(0);
+
+  const loadModels = useCallback(async (providerId: string, baseUrl: string | null) => {
+    const reqId = ++modelsRequest.current;
+    setModelsLoading(true);
+    setModelsError(null);
+    try {
+      const list = await listProviderModels(providerId, baseUrl);
+      if (reqId !== modelsRequest.current) return;
+      setAvailableModels(list);
+    } catch (err) {
+      if (reqId !== modelsRequest.current) return;
+      setAvailableModels([]);
+      setModelsError(err instanceof Error ? err.message : String(err));
+    } finally {
+      if (reqId === modelsRequest.current) {
+        setModelsLoading(false);
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!hydrated) return;
+    const baseUrl =
+      settings.custom_base_url && settings.custom_base_url.trim().length > 0
+        ? settings.custom_base_url.trim()
+        : null;
+    void loadModels(settings.active_provider_id, baseUrl);
+  }, [hydrated, settings.active_provider_id, settings.custom_base_url, loadModels]);
 
   useEffect(() => {
     setConnTest({ status: "idle", message: null, latencyMs: null });
@@ -564,7 +600,7 @@ export function SettingsWindow() {
                   </div>
 
                   {/* Grouped Card B: Model & API Key */}
-                  <div className="openfall-card divide-y divide-white/[0.06] overflow-hidden rounded-[14px] border border-white/[0.07] bg-[#161618]">
+                  <div className="openfall-card divide-y divide-white/[0.06] rounded-[14px] border border-white/[0.07] bg-[#161618]">
                     {/* Row 1: Model ID & Base URL */}
                     <div className="grid gap-3 p-4 sm:grid-cols-2">
                       <div className="space-y-1.5">
@@ -572,20 +608,28 @@ export function SettingsWindow() {
                           htmlFor="openfall-model"
                           className="block text-xs font-medium text-[#A1A1A6]"
                         >
-                          Model ID
+                          Model
                         </label>
-                        <input
+                        <ModelPicker
                           id="openfall-model"
-                          disabled={connTest.status === "testing"}
-                          type="text"
                           value={settings.active_model}
-                          onChange={(e) => {
-                            setSettings((prev) => ({ ...prev, active_model: e.target.value }));
+                          placeholder={selectedPreset.default_model}
+                          disabled={connTest.status === "testing"}
+                          models={availableModels}
+                          loading={modelsLoading}
+                          error={modelsError}
+                          onChange={(modelId) => {
+                            setSettings((prev) => ({ ...prev, active_model: modelId }));
                             setDirty(true);
                             setSaveFeedback(null);
                           }}
-                          placeholder={selectedPreset.default_model}
-                          className="h-9 w-full rounded-[9px] border border-white/[0.08] bg-[#0B0B0D] px-3 font-mono text-xs text-[#F5F5F7] placeholder-[#6E6E73] outline-none transition-colors focus:border-white/25 disabled:cursor-not-allowed disabled:opacity-60"
+                          onRefresh={() => {
+                            const baseUrl =
+                              settings.custom_base_url && settings.custom_base_url.trim().length > 0
+                                ? settings.custom_base_url.trim()
+                                : null;
+                            void loadModels(settings.active_provider_id, baseUrl);
+                          }}
                         />
                       </div>
 

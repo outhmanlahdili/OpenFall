@@ -38,6 +38,14 @@ pub struct ProviderPreset {
     pub notes: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelOption {
+    pub id: String,
+    pub label: String,
+    pub is_free: bool,
+    pub supports_vision: bool,
+}
+
 pub struct ModelRequest<'a> {
     pub goal: &'a str,
     pub screenshot_base64: &'a str,
@@ -181,11 +189,269 @@ fn respects_limits_and_quota() {
     assert_eq!(retry_delay(status, None, &body.replace("2.5s", "30s"), 0), None);
     assert_eq!(retry_delay(status, None, "insufficient_quota", 0), None);
     assert_eq!(retry_delay(StatusCode::UNAUTHORIZED, None, "", 0), None);
-    assert!(failure_advice(
+        assert!(failure_advice(
         StatusCode::NOT_FOUND,
         r#"{"error":{"message":"No endpoints found that support image input"}}"#
     )
     .contains("does not support image/vision input"));
+}
+
+fn clean_openrouter_label(raw_name: Option<&str>, id: &str) -> String {
+    match raw_name.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(name) => name.strip_suffix(" (free)").unwrap_or(name).to_string(),
+        None => id.to_string(),
+    }
+}
+
+pub(crate) fn parse_openrouter_models(body: &serde_json::Value) -> Vec<ModelOption> {
+    let mut out = vec![ModelOption {
+        id: "openrouter/free".into(),
+        label: "OpenRouter Free Auto-Router".into(),
+        is_free: true,
+        supports_vision: true,
+    }];
+    if let Some(items) = body["data"].as_array() {
+        for item in items {
+            let Some(id) = item["id"].as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            if id == "openrouter/free" {
+                continue;
+            }
+            let input_modalities = item["architecture"]["input_modalities"].as_array();
+            let modality = item["architecture"]["modality"].as_str().unwrap_or("");
+            let has_image = input_modalities.is_some_and(|mods| {
+                mods.iter().any(|m| m.as_str() == Some("image"))
+            }) || modality.split("->").next().is_some_and(|inp| inp.contains("image"));
+            if !has_image {
+                continue;
+            }
+            let is_free = id.ends_with(":free")
+                || (item["pricing"]["prompt"].as_str() == Some("0")
+                    && item["pricing"]["completion"].as_str() == Some("0"));
+            let label = clean_openrouter_label(item["name"].as_str(), id);
+            out.push(ModelOption {
+                id: id.to_string(),
+                label,
+                is_free,
+                supports_vision: true,
+            });
+        }
+    }
+    out[1..].sort_by(|a, b| {
+        b.is_free
+            .cmp(&a.is_free)
+            .then_with(|| a.label.to_ascii_lowercase().cmp(&b.label.to_ascii_lowercase()))
+    });
+    out.truncate(150);
+    out
+}
+
+pub(crate) fn parse_gemini_models(body: &serde_json::Value) -> Vec<ModelOption> {
+    let mut out = Vec::new();
+    if let Some(items) = body["models"].as_array() {
+        for item in items {
+            let Some(raw_name) = item["name"].as_str() else {
+                continue;
+            };
+            let id = raw_name.trim_start_matches("models/").trim();
+            if id.is_empty() || !id.to_ascii_lowercase().contains("gemini") {
+                continue;
+            }
+            let methods = item["supportedGenerationMethods"].as_array();
+            let usable = methods.is_some_and(|arr| {
+                arr.iter().any(|m| {
+                    matches!(m.as_str(), Some("generateContent" | "bidiGenerateContent"))
+                })
+            });
+            if !usable {
+                continue;
+            }
+            let lower = id.to_ascii_lowercase();
+            if lower.contains("embedding") || lower.contains("tts") || lower.contains("imagen") {
+                continue;
+            }
+            let label = item["displayName"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(id)
+                .to_string();
+            out.push(ModelOption {
+                id: id.to_string(),
+                label,
+                is_free: true,
+                supports_vision: true,
+            });
+        }
+    }
+    out.sort_by(|a, b| {
+        let rank = |m: &ModelOption| {
+            let l = m.id.to_ascii_lowercase();
+            if l == "gemini-live-1" {
+                0
+            } else if l.contains("live") {
+                1
+            } else if l == "gemini-2.5-flash" {
+                2
+            } else if l.contains("flash") {
+                3
+            } else {
+                4
+            }
+        };
+        rank(a).cmp(&rank(b)).then_with(|| a.id.cmp(&b.id))
+    });
+    out.truncate(100);
+    out
+}
+
+pub(crate) fn parse_ollama_models(body: &serde_json::Value) -> Vec<ModelOption> {
+    let mut out = Vec::new();
+    if let Some(items) = body["models"].as_array() {
+        for item in items {
+            let Some(id) = item["name"].as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let lower = id.to_ascii_lowercase();
+            let likely_vision = ["vl", "vision", "llava", "gemma3", "minicpm", "pixtral", "moondream"]
+                .iter()
+                .any(|k| lower.contains(k));
+            out.push(ModelOption {
+                id: id.to_string(),
+                label: id.to_string(),
+                is_free: true,
+                supports_vision: likely_vision,
+            });
+        }
+    }
+    out.sort_by(|a, b| b.supports_vision.cmp(&a.supports_vision).then_with(|| a.id.cmp(&b.id)));
+    out
+}
+
+pub(crate) fn parse_openai_models(body: &serde_json::Value) -> Vec<ModelOption> {
+    let mut out = Vec::new();
+    if let Some(items) = body["data"].as_array() {
+        for item in items {
+            let Some(id) = item["id"].as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            out.push(ModelOption {
+                id: id.to_string(),
+                label: id.to_string(),
+                is_free: id.ends_with(":free"),
+                supports_vision: true,
+            });
+        }
+    }
+    out.sort_by(|a, b| b.is_free.cmp(&a.is_free).then_with(|| a.id.cmp(&b.id)));
+    out.truncate(150);
+    out
+}
+
+pub async fn fetch_provider_models(
+    preset: &ProviderPreset,
+    api_key: Option<String>,
+    base_url_override: Option<String>,
+) -> Result<Vec<ModelOption>, String> {
+    let base_url = base_url_override
+        .map(|u| u.trim().trim_end_matches('/').to_string())
+        .filter(|u| !u.is_empty())
+        .unwrap_or_else(|| preset.base_url.trim_end_matches('/').to_string());
+
+    if preset.id == "groq-whisper" {
+        return Ok(vec![
+            ModelOption {
+                id: "whisper-large-v3-turbo".into(),
+                label: "Whisper Large v3 Turbo".into(),
+                is_free: true,
+                supports_vision: false,
+            },
+            ModelOption {
+                id: "whisper-large-v3".into(),
+                label: "Whisper Large v3".into(),
+                is_free: true,
+                supports_vision: false,
+            },
+        ]);
+    }
+
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(8))
+        .timeout(Duration::from_secs(12))
+        .build()
+        .map_err(|e| format!("Failed to build HTTP client: {e}"))?;
+
+    if preset.kind == ProviderKind::GeminiNative {
+        let Some(key) = api_key.map(|k| k.trim().to_string()).filter(|k| !k.is_empty()) else {
+            return Ok(vec![
+                ModelOption { id: "gemini-live-1".into(), label: "Gemini Live 1".into(), is_free: true, supports_vision: true },
+                ModelOption { id: "gemini-2.5-flash".into(), label: "Gemini 2.5 Flash".into(), is_free: true, supports_vision: true },
+                ModelOption { id: "gemini-2.5-pro".into(), label: "Gemini 2.5 Pro".into(), is_free: true, supports_vision: true },
+            ]);
+        };
+        let url = format!("{base_url}/v1beta/models");
+        let resp = client
+            .get(&url)
+            .header("x-goog-api-key", key)
+            .send()
+            .await
+            .map_err(|e| format!("Could not load Gemini models: {}", e.without_url()))?;
+        if !resp.status().is_success() {
+            let (msg, _) = http_failure(resp, 0).await;
+            return Err(msg);
+        }
+        let body: serde_json::Value = resp
+            .json()
+            .await
+            .map_err(|e| format!("Failed to decode model list: {}", e.without_url()))?;
+        return Ok(parse_gemini_models(&body));
+    }
+
+    if preset.id == "ollama-local" {
+        let root = base_url.strip_suffix("/v1").unwrap_or(&base_url);
+        let url = format!("{root}/api/tags");
+        let resp = client
+            .get(&url)
+            .send()
+            .await
+            .map_err(|e| format!("Could not reach Ollama: {}", e.without_url()))?;
+        if !resp.status().is_success() {
+            return Err(format!("Ollama returned HTTP {}", resp.status()));
+        }
+        let body: serde_json::Value = resp
+            .json()
+            .await
+            .map_err(|e| format!("Failed to decode Ollama models: {}", e.without_url()))?;
+        return Ok(parse_ollama_models(&body));
+    }
+
+    // OpenRouter or Custom OpenAI-compatible
+    let validated = openai_compat::validate_base_url(&base_url)?;
+    let url = format!("{}/models", validated.as_str().trim_end_matches('/'));
+    let mut req = client.get(&url);
+    if let Some(key) = api_key.map(|k| k.trim().to_string()).filter(|k| !k.is_empty()) {
+        req = req.bearer_auth(key);
+    }
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| format!("Could not load models: {}", e.without_url()))?;
+    if !resp.status().is_success() {
+        let (msg, _) = http_failure(resp, 0).await;
+        return Err(msg);
+    }
+    let body: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("Failed to decode model list: {}", e.without_url()))?;
+
+    if preset.id == "openrouter-free" || base_url.contains("openrouter.ai") {
+        Ok(parse_openrouter_models(&body))
+    } else {
+        Ok(parse_openai_models(&body))
+    }
 }
 
 pub(crate) fn backoff_delay(attempt: u32) -> Duration {
@@ -261,4 +527,58 @@ pub fn default_presets() -> Vec<ProviderPreset> {
             notes: "Connect any OpenAI-compatible vision endpoint (LM Studio, vLLM, etc.).".into(),
         },
     ]
+}
+
+#[cfg(test)]
+mod model_picker_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn parses_openrouter_vision_models_and_pins_auto_router() {
+        let body = json!({
+            "data": [
+                {
+                    "id": "nvidia/nemotron-3.5-lightning:free",
+                    "name": "Nemotron 3.5 Lightning (free)",
+                    "architecture": { "input_modalities": ["text"], "modality": "text->text" },
+                    "pricing": { "prompt": "0", "completion": "0" }
+                },
+                {
+                    "id": "nvidia/nemotron-3.5-super-vl:free",
+                    "name": "NVIDIA: Nemotron 3.5 Super VL (free)",
+                    "architecture": { "input_modalities": ["text", "image"], "modality": "text+image->text" },
+                    "pricing": { "prompt": "0", "completion": "0" }
+                },
+                {
+                    "id": "openai/gpt-4o-mini",
+                    "name": "OpenAI: GPT-4o Mini",
+                    "architecture": { "input_modalities": ["text", "image"], "modality": "text+image->text" },
+                    "pricing": { "prompt": "0.00000015", "completion": "0.0000006" }
+                }
+            ]
+        });
+        let models = parse_openrouter_models(&body);
+        assert_eq!(models[0].id, "openrouter/free");
+        assert_eq!(models[1].id, "nvidia/nemotron-3.5-super-vl:free");
+        assert!(models[1].is_free);
+        assert_eq!(models[2].id, "openai/gpt-4o-mini");
+        assert!(!models[2].is_free);
+        assert!(models.iter().all(|m| !m.id.contains("lightning")));
+    }
+
+    #[test]
+    fn parses_ollama_models_with_vision_first() {
+        let body = json!({
+            "models": [
+                { "name": "llama3.2:3b" },
+                { "name": "qwen2.5vl:7b" }
+            ]
+        });
+        let models = parse_ollama_models(&body);
+        assert_eq!(models[0].id, "qwen2.5vl:7b");
+        assert!(models[0].supports_vision);
+        assert_eq!(models[1].id, "llama3.2:3b");
+        assert!(!models[1].supports_vision);
+    }
 }
