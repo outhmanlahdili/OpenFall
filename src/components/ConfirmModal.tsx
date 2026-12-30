@@ -34,7 +34,7 @@ export function ConfirmModal({ request, onDecision }: ConfirmModalProps) {
       }}
       aria-labelledby="openfall-confirm-title"
       aria-describedby="openfall-confirm-reason"
-      className="openfall-floating animate-fade-in-up w-full rounded-2xl border border-white/[0.11] bg-[#141416] p-4"
+      className="openfall-floating animate-sheet-in w-full rounded-2xl border border-white/[0.11] bg-[#141416] p-4"
     >
       <div
         tabIndex={0}
@@ -59,7 +59,7 @@ export function ConfirmModal({ request, onDecision }: ConfirmModalProps) {
           </div>
 
           {request.detail && (
-            <p className="whitespace-pre-wrap break-words rounded-lg border border-white/[0.06] bg-[#0E0E10] px-3 py-2 font-mono text-[11.5px] leading-relaxed text-[#E5E5EA]">
+            <p className="whitespace-pre-wrap break-words rounded-lg border border-white/[0.06] bg-[#0B0B0D] px-3 py-2 font-mono text-[11.5px] leading-relaxed text-[#E5E5EA]">
               {request.detail}
             </p>
           )}
@@ -79,7 +79,7 @@ export function ConfirmModal({ request, onDecision }: ConfirmModalProps) {
           type="button"
           disabled={submitting !== null}
           onClick={() => void handleChoose("cancel")}
-          className={`h-8 shrink-0 rounded-lg border border-white/[0.08] bg-transparent px-2.5 text-xs font-medium text-rose-400 transition-[color,background-color,border-color,transform] duration-150 hover:border-rose-400/30 hover:bg-rose-400/10 active:scale-[0.98] disabled:opacity-40 ${FOCUS_RING}`}
+          className={`h-8 shrink-0 rounded-lg border border-white/[0.08] bg-transparent px-2.5 text-xs font-medium text-rose-400 transition-[color,background-color,border-color,transform] duration-100 hover:border-rose-400/30 hover:bg-rose-400/10 active:scale-[0.97] disabled:opacity-40 ${FOCUS_RING}`}
         >
           Cancel
         </button>
@@ -89,7 +89,7 @@ export function ConfirmModal({ request, onDecision }: ConfirmModalProps) {
             type="button"
             disabled={submitting !== null}
             onClick={() => void handleChoose("allow_task")}
-            className={`h-8 shrink-0 rounded-lg border border-white/[0.08] bg-[#1F1F23] px-2.5 text-xs font-medium text-[#F5F5F7] transition-[background-color,transform] duration-150 hover:bg-[#27272C] active:scale-[0.98] disabled:opacity-40 ${FOCUS_RING}`}
+            className={`h-8 shrink-0 rounded-lg border border-white/[0.08] bg-[#1F1F24] px-2.5 text-xs font-medium text-[#F5F5F7] transition-[background-color,transform] duration-100 hover:bg-[#27272C] active:scale-[0.97] disabled:opacity-40 ${FOCUS_RING}`}
           >
             Allow for task
           </button>
@@ -98,7 +98,7 @@ export function ConfirmModal({ request, onDecision }: ConfirmModalProps) {
             type="button"
             disabled={submitting !== null}
             onClick={() => void handleChoose("allow_once")}
-            className={`h-8 shrink-0 rounded-lg bg-[#F5F5F7] px-3 text-xs font-medium text-[#0E0E10] shadow-[inset_0_0.5px_0_rgba(255,255,255,0.6)] transition-[background-color,transform] duration-150 hover:bg-white active:scale-[0.98] disabled:opacity-40 ${FOCUS_RING}`}
+            className={`h-8 shrink-0 rounded-lg bg-[#F5F5F7] px-3 text-xs font-medium text-[#0E0E10] shadow-[inset_0_0.5px_0_rgba(255,255,255,0.65)] transition-[background-color,transform] duration-100 hover:bg-white active:scale-[0.97] disabled:opacity-40 ${FOCUS_RING}`}
           >
             Allow once
           </button>

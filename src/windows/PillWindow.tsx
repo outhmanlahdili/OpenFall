@@ -217,9 +217,10 @@ export function PillWindow() {
     }
   }
 
-  const tooltip = status.last_action
-    ? `${meta.label} — ${status.last_action}`
-    : meta.label;
+  const tooltip =
+    status.last_action && status.last_action !== meta.label
+      ? `${meta.label} — ${status.last_action}`
+      : meta.label;
 
   return (
     <div
@@ -238,7 +239,7 @@ export function PillWindow() {
         aria-label={tooltip}
         onSubmit={(e) => void handleSubmit(e)}
         onMouseDown={startWindowDrag}
-        className="openfall-floating flex h-11 w-full max-w-[464px] items-center gap-2 rounded-full border border-white/[0.11] bg-[#121214] pl-3 pr-1.5 transition-[border-color] duration-150 focus-within:border-white/[0.22]"
+        className="openfall-floating flex h-11 w-full max-w-[464px] items-center gap-2 rounded-full border border-white/[0.12] bg-[#131316] pl-3 pr-1.5 transition-[border-color] duration-150 focus-within:border-white/[0.24]"
       >
         {/* Tactile 2×3 drag grip + quiet status dot */}
         <div
@@ -284,7 +285,7 @@ export function PillWindow() {
                   ? status.last_action || meta.label
                   : "Ask OpenFall"
           }
-          className={`min-w-0 flex-1 bg-transparent text-[13.5px] leading-none text-[#F5F5F7] placeholder-[#7C7C82] outline-none ${
+          className={`min-w-0 flex-1 bg-transparent text-[13.5px] leading-none tracking-[-0.005em] text-[#F5F5F7] placeholder-[#7C7C82] outline-none ${
             showControls || isRecording || isTranscribing
               ? "cursor-grab active:cursor-grabbing"
               : ""
@@ -307,7 +308,7 @@ export function PillWindow() {
                 onClick={() => void handlePauseResume()}
                 aria-label={isPaused ? "Resume task" : "Pause task"}
                 title={isPaused ? "Resume task" : "Pause task"}
-                className={`flex h-7 w-7 items-center justify-center rounded-full text-[#A1A1A6] transition-[color,background-color,transform] duration-150 hover:bg-white/[0.08] hover:text-[#F5F5F7] active:scale-[0.96] disabled:opacity-40 ${FOCUS_RING}`}
+                className={`flex h-7 w-7 items-center justify-center rounded-full text-[#A1A1A6] transition-[color,background-color,transform] duration-100 hover:bg-white/[0.08] hover:text-[#F5F5F7] active:scale-[0.94] disabled:opacity-40 ${FOCUS_RING}`}
               >
                 {isPaused ? (
                   <Play className="h-3.5 w-3.5" strokeWidth={1.6} />
@@ -320,7 +321,7 @@ export function PillWindow() {
                 onClick={() => void handleStop()}
                 aria-label="Stop task"
                 title="Stop task (Esc twice)"
-                className={`flex h-7 w-7 items-center justify-center rounded-full text-rose-400 transition-[color,background-color,transform] duration-150 hover:bg-rose-400/15 active:scale-[0.96] ${FOCUS_RING}`}
+                className={`flex h-7 w-7 items-center justify-center rounded-full text-rose-400 transition-[color,background-color,transform] duration-100 hover:bg-rose-400/15 active:scale-[0.94] ${FOCUS_RING}`}
               >
                 <Square className="h-3.5 w-3.5" strokeWidth={1.6} />
               </button>
@@ -340,7 +341,7 @@ export function PillWindow() {
                       ? "Transcribing"
                       : `Voice input (${settings.ptt_hotkey || "Ctrl+Space"})`
                 }
-                className={`flex h-7 w-7 items-center justify-center rounded-full transition-[color,background-color,transform] duration-150 active:scale-[0.96] disabled:opacity-40 ${FOCUS_RING} ${
+                className={`flex h-7 w-7 items-center justify-center rounded-full transition-[color,background-color,transform] duration-100 active:scale-[0.94] disabled:opacity-40 ${FOCUS_RING} ${
                   isRecording
                     ? "bg-sky-400/15 text-sky-400"
                     : isTranscribing
@@ -373,7 +374,7 @@ export function PillWindow() {
                   type="submit"
                   aria-label="Run task"
                   title="Run task (Enter)"
-                  className={`flex h-7 w-7 items-center justify-center rounded-full bg-[#F5F5F7] text-[#0E0E10] shadow-[inset_0_0.5px_0_rgba(255,255,255,0.6)] transition-[background-color,transform] duration-150 hover:bg-white active:scale-[0.96] ${FOCUS_RING}`}
+                  className={`animate-pop-in flex h-7 w-7 items-center justify-center rounded-full bg-[#F5F5F7] text-[#0E0E10] shadow-[inset_0_0.5px_0_rgba(255,255,255,0.65)] transition-[background-color,transform] duration-100 hover:bg-white active:scale-[0.94] ${FOCUS_RING}`}
                 >
                   <ArrowUp className="h-3.5 w-3.5" strokeWidth={2} />
                 </button>
@@ -391,7 +392,7 @@ export function PillWindow() {
             aria-label={traceOpen ? "Hide action trace" : "Show action trace"}
             aria-expanded={traceOpen}
             title={traceOpen ? "Hide action trace" : "Show action trace"}
-            className={`flex h-7 items-center justify-center gap-1 rounded-full transition-[color,background-color,transform] duration-150 active:scale-[0.96] ${FOCUS_RING} ${
+            className={`flex h-7 items-center justify-center gap-1 rounded-full transition-[color,background-color,transform] duration-100 active:scale-[0.94] ${FOCUS_RING} ${
               steps.length > 0 ? "px-2" : "w-7"
             } ${
               traceOpen
@@ -413,7 +414,7 @@ export function PillWindow() {
             onClick={() => void handleOpenSettings()}
             aria-label="Open settings"
             title="Open settings"
-            className={`flex h-7 w-7 items-center justify-center rounded-full text-[#A1A1A6] transition-[color,background-color,transform] duration-150 hover:bg-white/[0.08] hover:text-[#F5F5F7] active:scale-[0.96] ${FOCUS_RING}`}
+            className={`flex h-7 w-7 items-center justify-center rounded-full text-[#A1A1A6] transition-[color,background-color,transform] duration-100 hover:bg-white/[0.08] hover:text-[#F5F5F7] active:scale-[0.94] ${FOCUS_RING}`}
           >
             <Settings className="h-3.5 w-3.5" strokeWidth={1.6} />
           </button>
@@ -423,7 +424,7 @@ export function PillWindow() {
       {phase === "paused" && !running && !status.error_message && (
         <p
           role="status"
-          className="openfall-floating openfall-scroll animate-fade-in-up max-h-24 w-full max-w-[464px] overflow-y-auto rounded-2xl border border-white/[0.11] bg-[#141416] px-3.5 py-2.5 text-xs leading-relaxed text-[#F5F5F7] [overflow-wrap:anywhere]"
+          className="openfall-floating openfall-scroll animate-sheet-in max-h-24 w-full max-w-[464px] overflow-y-auto rounded-2xl border border-white/[0.11] bg-[#141416] px-3.5 py-2.5 text-xs leading-relaxed text-[#F5F5F7] [overflow-wrap:anywhere]"
         >
           {status.last_action} Start a new task with the missing details.
         </p>
@@ -433,7 +434,7 @@ export function PillWindow() {
       {visibleError && (
         <div
           role="alert"
-          className="openfall-floating animate-fade-in-up flex w-full max-w-[464px] items-start gap-2.5 rounded-2xl border border-rose-400/20 bg-[#1B1315] px-3.5 py-2.5 text-xs text-rose-200"
+          className="openfall-floating animate-sheet-in flex w-full max-w-[464px] items-start gap-2.5 rounded-2xl border border-rose-400/20 bg-[#1B1315] px-3.5 py-2.5 text-xs text-rose-200"
         >
           <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-rose-400" strokeWidth={1.5} />
           <span className="openfall-scroll max-h-20 min-w-0 flex-1 overflow-y-auto leading-relaxed [overflow-wrap:anywhere]">

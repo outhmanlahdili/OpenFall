@@ -106,7 +106,7 @@ export function OverlayWindow() {
                 left: `clamp(min(128px, 50vw), ${ripple.x}px, max(50vw, 100vw - 128px))`,
                 top: ripple.y < 40 ? ripple.y + 14 : ripple.y - 28,
               }}
-              className="animate-label-pop fixed max-w-[min(240px,90vw)] truncate rounded-lg border border-white/[0.12] bg-[#141416] px-2.5 py-1 text-[11px] font-medium text-[#F5F5F7] shadow-[inset_0_0.5px_0_rgba(255,255,255,0.1),0_4px_12px_rgba(0,0,0,0.42)]"
+              className="animate-label-pop fixed max-w-[min(240px,90vw)] truncate rounded-lg border border-white/[0.12] bg-[#131316] px-2.5 py-1 text-[11px] font-medium text-[#F5F5F7] shadow-[inset_0_1px_0_rgba(255,255,255,0.1),0_4px_12px_rgba(0,0,0,0.48)]"
             >
               {ripple.label}
             </span>
