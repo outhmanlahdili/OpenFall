@@ -84,7 +84,10 @@ export function PillWindow() {
   const dismissError = useAgentStore((s) => s.dismissError);
 
   useEffect(() => {
-    return initListeners();
+    return initListeners((message) => {
+      setLocalError(message);
+      setLocalErrorSource("other");
+    });
   }, [initListeners]);
 
   // Dynamically resize the pill window when trace drawer, confirm modal, or error banner changes height.
@@ -127,15 +130,16 @@ export function PillWindow() {
     }
   }, [voiceTranscriptSeq, voice.state, voice.transcript, showControls]);
 
-  // Clear stale local errors when a new active task begins
+  const isRecording = voice.state === "recording";
+
+  // Clear stale errors when a task or recording starts.
   useEffect(() => {
-    if (isActive) {
+    if (isActive || isRecording) {
       setLocalError(null);
       setLocalErrorSource(null);
     }
-  }, [isActive]);
+  }, [isActive, isRecording]);
 
-  const isRecording = voice.state === "recording";
   const isTranscribing = voice.state === "transcribing";
   const canSubmit = Boolean(command.trim()) && !isRecording && !isTranscribing && !starting;
   const clampedLevel = Math.min(1, Math.max(0.08, voice.level || 0));

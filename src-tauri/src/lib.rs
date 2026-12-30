@@ -1062,19 +1062,8 @@ pub fn run() {
                         if let Some(app_state) = app.try_state::<AppState>() {
                             match app_state.voice.state() {
                                 VoiceState::Idle => {
-                                    if app_state
-                                        .voice
-                                        .start_recording(spawn_voice_level_callback(app.clone()))
-                                        .is_ok()
-                                    {
-                                        let _ = app.emit(
-                                            "voice:state",
-                                            VoiceStatePayload {
-                                                state: VoiceState::Recording,
-                                                level: 0.0,
-                                                transcript: None,
-                                            },
-                                        );
+                                    if let Err(err) = start_voice_recording(app.clone(), app_state) {
+                                        let _ = app.emit_to("pill", "voice:error", err);
                                     }
                                 }
                                 VoiceState::Recording => {
@@ -1083,7 +1072,7 @@ pub fn run() {
                                         if let Err(err) =
                                             finish_voice_recording_internal(&app_clone).await
                                         {
-                                            tracing::warn!("Voice transcription failed: {err}");
+                                            let _ = app_clone.emit_to("pill", "voice:error", err);
                                         }
                                     });
                                 }

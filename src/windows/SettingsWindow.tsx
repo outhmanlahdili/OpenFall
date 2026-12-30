@@ -83,6 +83,7 @@ export function SettingsWindow() {
   const [availableModels, setAvailableModels] = useState<ModelOption[]>([]);
   const [modelsLoading, setModelsLoading] = useState(false);
   const [modelsError, setModelsError] = useState<string | null>(null);
+  const [editingEndpoint, setEditingEndpoint] = useState(false);
   const modelsRequest = useRef(0);
   const lastModelScope = useRef<string>("");
 
@@ -115,6 +116,15 @@ export function SettingsWindow() {
 
   useEffect(() => {
     if (!hydrated) return;
+    if (editingEndpoint) {
+      // A partial hostname can already be a reachable endpoint. Wait for
+      // Refresh or Save before sending a credentialed discovery request.
+      ++modelsRequest.current;
+      setAvailableModels([]);
+      setModelsLoading(false);
+      setModelsError(null);
+      return;
+    }
     const baseUrl =
       settings.custom_base_url && settings.custom_base_url.trim().length > 0
         ? settings.custom_base_url.trim()
@@ -123,7 +133,7 @@ export function SettingsWindow() {
     const scopeChanged = lastModelScope.current !== scope;
     lastModelScope.current = scope;
     void loadModels(settings.active_provider_id, baseUrl, scopeChanged);
-  }, [hydrated, settings.active_provider_id, settings.custom_base_url, loadModels]);
+  }, [hydrated, settings.active_provider_id, settings.custom_base_url, editingEndpoint, loadModels]);
 
   // Blocklist input & feedback
   const [newKeyword, setNewKeyword] = useState("");
@@ -242,6 +252,7 @@ export function SettingsWindow() {
   }
 
   function handleSelectPreset(preset: ProviderPreset) {
+    setEditingEndpoint(preset.id === "custom-openai");
     setSettings((prev) => ({
       ...prev,
       active_provider_id: preset.id,
@@ -462,7 +473,10 @@ export function SettingsWindow() {
         mouse_speed_percent: normalizedSpeed,
       };
       await saveSettings(normalized);
+      // A new draft may have been entered while the save was pending.
+      if (settingsRef.current !== settings) return;
       setSettings(normalized);
+      setEditingEndpoint(false);
       setMaxStepsDraft(String(normalizedSteps));
       setDirty(false);
       setSaveFeedback({ kind: "ok", text: "Settings saved" });
@@ -764,11 +778,15 @@ export function SettingsWindow() {
                             setSaveFeedback(null);
                           }}
                           onRefresh={() => {
-                            const baseUrl =
-                              settings.custom_base_url && settings.custom_base_url.trim().length > 0
-                                ? settings.custom_base_url.trim()
-                                : null;
-                            void loadModels(settings.active_provider_id, baseUrl, false);
+                            if (customUrlInvalid) {
+                              setModelsError("Use a full http:// or https:// URL");
+                              return;
+                            }
+                            if (editingEndpoint) {
+                              setEditingEndpoint(false);
+                              return;
+                            }
+                            void loadModels(settings.active_provider_id, customUrlTrimmed || null);
                           }}
                         />
                       </div>
@@ -791,6 +809,7 @@ export function SettingsWindow() {
                             value={settings.custom_base_url ?? ""}
                             onChange={(e) => {
                               const val = e.target.value;
+                              setEditingEndpoint(true);
                               setSettings((prev) => ({
                                 ...prev,
                                 custom_base_url: val.length > 0 ? val : null,
@@ -809,6 +828,11 @@ export function SettingsWindow() {
                           {customUrlInvalid && (
                             <p role="alert" className="text-[11px] text-rose-400">
                               Use a full http:// or https:// URL
+                            </p>
+                          )}
+                          {editingEndpoint && !customUrlInvalid && (
+                            <p className="text-[11px] text-[#A1A1A6]">
+                              Refresh models or save settings to load models from this URL.
                             </p>
                           )}
                         </div>

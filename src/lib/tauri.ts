@@ -115,6 +115,7 @@ export interface OpenFallEventMap {
   "overlay:active": OverlayActivePayload;
   "overlay:ripple": OverlayRipplePayload;
   "voice:state": VoiceStatePayload;
+  "voice:error": string;
   "settings:updated": AppSettings;
 }
 

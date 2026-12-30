@@ -44,7 +44,7 @@ interface AgentStoreState {
   toggleTraceOpen: () => void;
   dismissError: () => void;
   hydrate: () => Promise<void>;
-  initListeners: () => () => void;
+  initListeners: (onVoiceError: (message: string) => void) => () => void;
 }
 
 export const useAgentStore = create<AgentStoreState>((set, get) => ({
@@ -146,7 +146,7 @@ export const useAgentStore = create<AgentStoreState>((set, get) => ({
     }
   },
 
-  initListeners: () => {
+  initListeners: (onVoiceError) => {
     let disposed = false;
     const unlisteners: Array<() => void> = [];
 
@@ -190,9 +190,10 @@ export const useAgentStore = create<AgentStoreState>((set, get) => ({
 
     register(
       onEvent("voice:state", (payload) => {
-        set({ voice: payload });
+        get().setVoice(payload);
       })
     );
+    register(onEvent("voice:error", onVoiceError));
 
     register(
       onEvent("settings:updated", (payload) => {

@@ -6,7 +6,6 @@ use std::thread::{self, JoinHandle};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{SampleFormat, StreamConfig};
 use hound::{SampleFormat as HoundSampleFormat, WavSpec, WavWriter};
-use tracing::warn;
 
 /// Target audio sample rate in Hz for speech-to-text encoding (16 kHz mono 16-bit PCM).
 pub const TARGET_SAMPLE_RATE: u32 = 16_000;
@@ -283,8 +282,9 @@ fn run_capture_thread(
             .saturating_mul(channels)
             .saturating_mul(MAX_RECORDING_SECS);
         let buffer: Arc<Mutex<Vec<f32>>> = Arc::new(Mutex::new(Vec::new()));
-        let err_fn = |err| {
-            warn!("Microphone input stream error: {err}");
+        let (error_tx, error_rx) = mpsc::sync_channel(1);
+        let err_fn = move |err| {
+            let _ = error_tx.try_send(err);
         };
 
         let stream = match sample_format {
@@ -353,10 +353,10 @@ fn run_capture_thread(
             .play()
             .map_err(|e| format!("Failed to start microphone capture: {e}"))?;
 
-        Ok((stream, buffer, src_rate, channels))
+        Ok((stream, buffer, src_rate, channels, error_rx))
     })();
 
-    let (stream, buffer, src_rate, channels) = match setup {
+    let (stream, buffer, src_rate, channels, error_rx) = match setup {
         Ok(parts) => parts,
         Err(err) => {
             let _ = ready_tx.send(Err(err.clone()));
@@ -372,6 +372,10 @@ fn run_capture_thread(
 
     // Drop the stream before encoding so callbacks cease before reading the buffer.
     drop(stream);
+
+    if let Ok(err) = error_rx.try_recv() {
+        return Err(format!("Microphone capture was interrupted: {err}. Please record again."));
+    }
 
     let captured = {
         let mut guard = buffer.lock().unwrap_or_else(|e| e.into_inner());
