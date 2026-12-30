@@ -1,17 +1,18 @@
 import { type FormEvent, type KeyboardEvent, type MouseEvent, useEffect, useRef, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
+import { HugeiconsIcon } from "@hugeicons/react";
 import {
-  AlertCircle,
-  ArrowUp,
-  Clock,
-  Loader2,
-  Mic,
-  Pause,
-  Play,
-  Settings,
-  Square,
-  X,
-} from "lucide-react";
+  AlertCircleIcon,
+  ArrowUp02Icon,
+  Cancel01Icon,
+  HistoryIcon,
+  Loading03Icon,
+  Mic01Icon,
+  PauseIcon,
+  PlayIcon,
+  Settings02Icon,
+  StopIcon,
+} from "@hugeicons/core-free-icons";
 import { ConfirmModal } from "../components/ConfirmModal";
 import { TraceDrawer } from "../components/TraceDrawer";
 import {
@@ -29,7 +30,7 @@ import type { AgentPhase, ConfirmDecision } from "../lib/types";
 import { useAgentStore } from "../store/agentStore";
 
 const PHASE_META: Record<AgentPhase, { label: string; dot: string }> = {
-  idle: { label: "Ready", dot: "bg-white/30" },
+  idle: { label: "Ready", dot: "bg-white/85" },
   listening: { label: "Listening", dot: "bg-sky-400 animate-live-dot" },
   observing: { label: "Observing", dot: "bg-sky-400" },
   thinking: { label: "Thinking", dot: "bg-amber-400" },
@@ -119,6 +120,7 @@ export function PillWindow() {
 
   const isRecording = voice.state === "recording";
   const isTranscribing = voice.state === "transcribing";
+  const canSubmit = Boolean(command.trim()) && !isRecording && !isTranscribing;
   const clampedLevel = Math.min(1, Math.max(0.08, voice.level || 0));
 
   const visibleError =
@@ -239,32 +241,22 @@ export function PillWindow() {
         aria-label={tooltip}
         onSubmit={(e) => void handleSubmit(e)}
         onMouseDown={startWindowDrag}
-        className="openfall-floating flex h-11 w-full max-w-[464px] items-center gap-2 rounded-full border border-white/[0.12] bg-[#131316] pl-3 pr-1.5 transition-[border-color] duration-150 focus-within:border-white/[0.24]"
+        data-expanded={Boolean(command || showControls || traceOpen || pendingConfirm || visibleError || isRecording || isTranscribing)}
+        className="island openfall-floating flex h-11 w-full items-center gap-2 rounded-full border border-white/[0.12] bg-[#09090B] pl-2.5 pr-1.5"
       >
-        {/* Tactile 2×3 drag grip + quiet status dot */}
         <div
-          className="group flex shrink-0 cursor-grab items-center gap-2.5 py-2 pr-0.5 select-none active:cursor-grabbing"
+          className="island-mark flex h-8 w-7 shrink-0 cursor-grab items-center justify-center gap-[2px] active:cursor-grabbing"
           data-tauri-drag-region
-          title={`Drag to move · ${tooltip}`}
+          title={`Drag to move - ${tooltip}`}
         >
-          <span
-            aria-hidden="true"
-            data-tauri-drag-region
-            className="grid grid-cols-2 gap-[2px]"
-          >
-            {[0, 1, 2, 3, 4, 5].map((dotIdx) => (
-              <span
-                key={dotIdx}
-                data-tauri-drag-region
-                className="h-[2px] w-[2px] rounded-full bg-white/25 transition-colors group-hover:bg-white/55"
-              />
-            ))}
-          </span>
-          <span
-            className={`h-1.5 w-1.5 rounded-full transition-colors ${meta.dot}`}
-            title={tooltip}
-            data-tauri-drag-region
-          />
+          {["h-1.5", "h-3", "h-4", "h-2.5", "h-1.5"].map((height, index) => (
+            <span
+              key={index}
+              aria-hidden="true"
+              data-tauri-drag-region
+              className={`w-0.5 rounded-full ${height} ${meta.dot}`}
+            />
+          ))}
         </div>
 
         {/* Command input */}
@@ -285,7 +277,7 @@ export function PillWindow() {
                   ? status.last_action || meta.label
                   : "Ask OpenFall"
           }
-          className={`min-w-0 flex-1 bg-transparent text-[13.5px] leading-none tracking-[-0.005em] text-[#F5F5F7] placeholder-[#7C7C82] outline-none ${
+          className={`min-w-0 flex-1 bg-transparent text-[13px] leading-5 tracking-[-0.005em] text-[#F5F5F7] placeholder-[#98989F] outline-none ${
             showControls || isRecording || isTranscribing
               ? "cursor-grab active:cursor-grabbing"
               : ""
@@ -297,7 +289,7 @@ export function PillWindow() {
           {showControls ? (
             <>
               <span
-                className="px-1.5 font-mono text-[11px] tabular-nums text-[#8E8E93]"
+                className="px-1.5 text-[11px] tabular-nums text-[#8E8E93]"
                 title={`Step ${status.steps_completed} of ${settings.max_steps || 25}`}
               >
                 {stepCurrent}/{stepLimit}
@@ -308,12 +300,12 @@ export function PillWindow() {
                 onClick={() => void handlePauseResume()}
                 aria-label={isPaused ? "Resume task" : "Pause task"}
                 title={isPaused ? "Resume task" : "Pause task"}
-                className={`flex h-7 w-7 items-center justify-center rounded-full text-[#A1A1A6] transition-[color,background-color,transform] duration-100 hover:bg-white/[0.08] hover:text-[#F5F5F7] active:scale-[0.94] disabled:opacity-40 ${FOCUS_RING}`}
+                className={`flex h-8 w-8 items-center justify-center rounded-full text-[#A1A1A6] transition-[color,background-color,transform] duration-100 hover:bg-white/[0.08] hover:text-[#F5F5F7] disabled:opacity-40 ${FOCUS_RING}`}
               >
                 {isPaused ? (
-                  <Play className="h-3.5 w-3.5" strokeWidth={1.6} />
+                  <HugeiconsIcon icon={PlayIcon} className="h-4 w-4" strokeWidth={1.6} />
                 ) : (
-                  <Pause className="h-3.5 w-3.5" strokeWidth={1.6} />
+                  <HugeiconsIcon icon={PauseIcon} className="h-4 w-4" strokeWidth={1.6} />
                 )}
               </button>
               <button
@@ -321,9 +313,9 @@ export function PillWindow() {
                 onClick={() => void handleStop()}
                 aria-label="Stop task"
                 title="Stop task (Esc twice)"
-                className={`flex h-7 w-7 items-center justify-center rounded-full text-rose-400 transition-[color,background-color,transform] duration-100 hover:bg-rose-400/15 active:scale-[0.94] ${FOCUS_RING}`}
+                className={`flex h-8 w-8 items-center justify-center rounded-full text-rose-400 transition-[color,background-color,transform] duration-100 hover:bg-rose-400/15 ${FOCUS_RING}`}
               >
-                <Square className="h-3.5 w-3.5" strokeWidth={1.6} />
+                <HugeiconsIcon icon={StopIcon} className="h-4 w-4" strokeWidth={1.6} />
               </button>
             </>
           ) : (
@@ -341,7 +333,7 @@ export function PillWindow() {
                       ? "Transcribing"
                       : `Voice input (${settings.ptt_hotkey || "Ctrl+Space"})`
                 }
-                className={`flex h-7 w-7 items-center justify-center rounded-full transition-[color,background-color,transform] duration-100 active:scale-[0.94] disabled:opacity-40 ${FOCUS_RING} ${
+                className={`flex h-8 w-8 items-center justify-center rounded-full transition-[color,background-color,transform] duration-100 disabled:opacity-40 ${FOCUS_RING} ${
                   isRecording
                     ? "bg-sky-400/15 text-sky-400"
                     : isTranscribing
@@ -362,28 +354,31 @@ export function PillWindow() {
                     ))}
                   </span>
                 ) : isTranscribing ? (
-                  <Loader2 className="h-3.5 w-3.5 animate-spin" strokeWidth={1.6} />
+                  <HugeiconsIcon icon={Loading03Icon} className="h-4 w-4 animate-spin" strokeWidth={1.6} />
                 ) : (
-                  <Mic className="h-3.5 w-3.5" strokeWidth={1.6} />
+                  <HugeiconsIcon icon={Mic01Icon} className="h-4 w-4" strokeWidth={1.6} />
                 )}
               </button>
 
               {/* Contextual submit button — appears only when text is entered */}
-              {command.trim().length > 0 && !isRecording && !isTranscribing && (
+              <div
+                className={`flex justify-center transition-[width,opacity,scale] duration-200 ease-out ${
+                  canSubmit ? "w-8 scale-100 opacity-100" : "pointer-events-none w-0 scale-75 opacity-0"
+                }`}
+              >
                 <button
+                  disabled={!canSubmit}
+                  aria-hidden={!canSubmit}
                   type="submit"
                   aria-label="Run task"
                   title="Run task (Enter)"
-                  className={`animate-pop-in flex h-7 w-7 items-center justify-center rounded-full bg-[#F5F5F7] text-[#0E0E10] shadow-[inset_0_0.5px_0_rgba(255,255,255,0.65)] transition-[background-color,transform] duration-100 hover:bg-white active:scale-[0.94] ${FOCUS_RING}`}
+                  className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[#F5F5F7] text-[#0E0E10] shadow-[inset_0_0.5px_0_rgba(255,255,255,0.65)] transition-[background-color,transform] duration-100 hover:bg-white ${FOCUS_RING}`}
                 >
-                  <ArrowUp className="h-3.5 w-3.5" strokeWidth={2} />
+                  <HugeiconsIcon icon={ArrowUp02Icon} className="h-4 w-4" strokeWidth={2} />
                 </button>
-              )}
+              </div>
             </>
           )}
-
-          {/* Subtle divider separating task controls from utilities */}
-          <span aria-hidden="true" className="mx-1 h-3.5 w-px bg-white/[0.08]" />
 
           {/* Trace drawer toggle */}
           <button
@@ -392,20 +387,13 @@ export function PillWindow() {
             aria-label={traceOpen ? "Hide action trace" : "Show action trace"}
             aria-expanded={traceOpen}
             title={traceOpen ? "Hide action trace" : "Show action trace"}
-            className={`flex h-7 items-center justify-center gap-1 rounded-full transition-[color,background-color,transform] duration-100 active:scale-[0.94] ${FOCUS_RING} ${
-              steps.length > 0 ? "px-2" : "w-7"
-            } ${
+            className={`flex h-8 w-8 items-center justify-center rounded-full ${FOCUS_RING} ${
               traceOpen
                 ? "bg-white/[0.10] text-[#F5F5F7]"
                 : "text-[#A1A1A6] hover:bg-white/[0.08] hover:text-[#F5F5F7]"
             }`}
           >
-            <Clock className="h-3.5 w-3.5 shrink-0" strokeWidth={1.6} />
-            {steps.length > 0 && (
-              <span className="font-mono text-[11px] tabular-nums text-[#A1A1A6]">
-                {steps.length > 99 ? "99+" : steps.length}
-              </span>
-            )}
+            <HugeiconsIcon icon={HistoryIcon} className="h-4 w-4 shrink-0" strokeWidth={1.6} />
           </button>
 
           {/* Settings button */}
@@ -414,9 +402,9 @@ export function PillWindow() {
             onClick={() => void handleOpenSettings()}
             aria-label="Open settings"
             title="Open settings"
-            className={`flex h-7 w-7 items-center justify-center rounded-full text-[#A1A1A6] transition-[color,background-color,transform] duration-100 hover:bg-white/[0.08] hover:text-[#F5F5F7] active:scale-[0.94] ${FOCUS_RING}`}
+            className={`flex h-8 w-8 items-center justify-center rounded-full text-[#A1A1A6] transition-[color,background-color,transform] duration-100 hover:bg-white/[0.08] hover:text-[#F5F5F7] ${FOCUS_RING}`}
           >
-            <Settings className="h-3.5 w-3.5" strokeWidth={1.6} />
+            <HugeiconsIcon icon={Settings02Icon} className="h-4 w-4" strokeWidth={1.6} />
           </button>
         </div>
       </form>
@@ -436,7 +424,7 @@ export function PillWindow() {
           role="alert"
           className="openfall-floating animate-sheet-in flex w-full max-w-[464px] items-start gap-2.5 rounded-2xl border border-rose-400/20 bg-[#1B1315] px-3.5 py-2.5 text-xs text-rose-200"
         >
-          <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-rose-400" strokeWidth={1.5} />
+          <HugeiconsIcon icon={AlertCircleIcon} className="mt-0.5 h-4 w-4 shrink-0 text-rose-400" strokeWidth={1.5} />
           <span className="openfall-scroll max-h-20 min-w-0 flex-1 overflow-y-auto leading-relaxed [overflow-wrap:anywhere]">
             {visibleError === "double_esc" || visibleError === "user_stopped"
               ? "Task stopped. Enter a command to start again."
@@ -459,7 +447,7 @@ export function PillWindow() {
             title="Dismiss error"
             className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-rose-300/70 transition-colors hover:bg-white/[0.06] hover:text-rose-100 ${FOCUS_RING}`}
           >
-            <X className="h-3.5 w-3.5" strokeWidth={1.6} />
+            <HugeiconsIcon icon={Cancel01Icon} className="h-4 w-4" strokeWidth={1.6} />
           </button>
         </div>
       )}

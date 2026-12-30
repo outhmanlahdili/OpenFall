@@ -1,5 +1,8 @@
 import { useState } from "react";
-import { ShieldAlert } from "lucide-react";
+import { HugeiconsIcon } from "@hugeicons/react";
+import {
+  SecurityCheckIcon,
+} from "@hugeicons/core-free-icons";
 import type { ConfirmDecision, ConfirmRequest } from "../lib/types";
 
 interface ConfirmModalProps {
@@ -42,7 +45,7 @@ export function ConfirmModal({ request, onDecision }: ConfirmModalProps) {
         className="openfall-scroll flex max-h-40 items-start gap-3 overflow-y-auto [overflow-wrap:anywhere]"
       >
         <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-amber-400/10 text-amber-400">
-          <ShieldAlert className="h-4 w-4" strokeWidth={1.5} />
+          <HugeiconsIcon icon={SecurityCheckIcon} className="h-4 w-4" strokeWidth={1.5} />
         </div>
 
         <div className="min-w-0 flex-1 space-y-2">
@@ -59,7 +62,7 @@ export function ConfirmModal({ request, onDecision }: ConfirmModalProps) {
           </div>
 
           {request.detail && (
-            <p className="whitespace-pre-wrap break-words rounded-lg border border-white/[0.06] bg-[#0B0B0D] px-3 py-2 font-mono text-[11.5px] leading-relaxed text-[#E5E5EA]">
+            <p className="whitespace-pre-wrap break-words rounded-lg border border-white/[0.06] bg-[#0B0B0D] px-3 py-2 text-[11.5px] leading-relaxed text-[#E5E5EA]">
               {request.detail}
             </p>
           )}

@@ -1,5 +1,15 @@
 import { type CSSProperties, type FormEvent, type KeyboardEvent, useCallback, useEffect, useRef, useState } from "react";
-import { Check, Cpu, Loader2, Mic, Plus, Shield, Trash2, X } from "lucide-react";
+import { HugeiconsIcon } from "@hugeicons/react";
+import {
+  Cancel01Icon,
+  CpuIcon,
+  Delete02Icon,
+  Loading03Icon,
+  Mic01Icon,
+  PlusSignIcon,
+  Shield01Icon,
+  Tick02Icon,
+} from "@hugeicons/core-free-icons";
 import {
   DEFAULT_PRESETS,
   DEFAULT_SETTINGS,
@@ -40,10 +50,10 @@ function splitHotkey(hotkey: string): string[] {
 
 type SettingsSection = "models" | "voice" | "safety";
 
-const NAV_ITEMS: Array<{ id: SettingsSection; label: string; icon: typeof Cpu }> = [
-  { id: "models", label: "Models", icon: Cpu },
-  { id: "voice", label: "Voice", icon: Mic },
-  { id: "safety", label: "Safety", icon: Shield },
+const NAV_ITEMS: Array<{ id: SettingsSection; label: string; icon: typeof CpuIcon }> = [
+  { id: "models", label: "Models", icon: CpuIcon },
+  { id: "voice", label: "Voice", icon: Mic01Icon },
+  { id: "safety", label: "Safety", icon: Shield01Icon },
 ];
 
 export function SettingsWindow() {
@@ -405,19 +415,18 @@ export function SettingsWindow() {
         className="flex h-full w-full flex-col sm:flex-row"
       >
         {/* Left structural sidebar (top segmented strip on narrow viewports) */}
-        <aside className="flex w-full shrink-0 flex-col border-b border-white/[0.06] bg-[#111113] sm:w-[208px] sm:border-r sm:border-b-0">
+        <aside className="flex w-full shrink-0 flex-col border-b border-white/[0.06] bg-[#111113] sm:w-[176px] sm:border-r sm:border-b-0">
           <div className="hidden items-center justify-between px-4 pt-5 pb-4 sm:flex">
-            <span className="text-[14px] font-medium tracking-[-0.01em] text-[#F5F5F7]">
+            <span className="text-[15px] font-semibold tracking-[-0.03em] text-[#F5F5F7]">
               OpenFall
             </span>
-            <span className="font-mono text-[11px] tabular-nums text-[#7C7C82]">0.2.0</span>
           </div>
 
           <nav
             role="tablist"
             aria-label="Settings sections"
             aria-orientation="vertical"
-            className="flex gap-1 p-2.5 sm:flex-col sm:gap-0.5 sm:px-2.5 sm:py-0"
+            className="flex gap-1 p-2.5 sm:flex-col sm:gap-1 sm:px-2.5 sm:py-0"
           >
             {NAV_ITEMS.map(({ id, label, icon: Icon }, idx) => {
               const active = activeSection === id;
@@ -438,9 +447,9 @@ export function SettingsWindow() {
                       : "text-[#A1A1A6] hover:bg-white/[0.04] hover:text-[#F5F5F7]"
                   }`}
                 >
-                  <Icon
+                  <HugeiconsIcon icon={Icon}
                     className={`h-[15px] w-[15px] shrink-0 ${
-                      active ? "text-[#F5F5F7]" : "text-[#8E8E93]"
+                      active ? "text-sky-400" : "text-[#8E8E93]"
                     }`}
                     strokeWidth={1.6}
                   />
@@ -452,9 +461,9 @@ export function SettingsWindow() {
 
           {/* Compact live model status & history reset */}
           <div className="mt-auto hidden flex-col gap-3 border-t border-white/[0.06] p-3.5 sm:flex">
-            <div className="space-y-1 rounded-[10px] bg-white/[0.03] px-3 py-2.5">
+            <div className="space-y-1 px-1 py-1">
               <div
-                className="truncate font-mono text-[11px] tracking-[0.01em] text-[#E5E5EA]"
+                className="truncate text-[11px] tracking-[0.01em] text-[#E5E5EA]"
                 title={settings.active_model || selectedPreset.default_model}
               >
                 {settings.active_model || selectedPreset.default_model}
@@ -487,7 +496,7 @@ export function SettingsWindow() {
                 onClick={() => void handleResetHistory()}
                 className={`inline-flex items-center gap-1.5 rounded-md py-0.5 text-xs text-[#8E8E93] transition-colors hover:text-[#F5F5F7] disabled:opacity-40 ${FOCUS_RING}`}
               >
-                {resetting && <Loader2 className="h-3.5 w-3.5 animate-spin" strokeWidth={1.6} />}
+                {resetting && <HugeiconsIcon icon={Loading03Icon} className="h-3.5 w-3.5 animate-spin" strokeWidth={1.6} />}
                 Reset history
               </button>
               {resetFeedback && (
@@ -502,30 +511,29 @@ export function SettingsWindow() {
         {/* Right detail pane */}
         <div className="flex min-h-0 min-w-0 flex-1 flex-col bg-[#0E0E10]">
           <main className="openfall-scroll flex-1 overflow-y-auto px-6 pt-6 pb-8 [scrollbar-gutter:stable]">
-            <div className="mx-auto w-full max-w-[500px]">
+            <div className="mx-auto w-full max-w-[600px]">
               {/* Models tab panel */}
               {activeSection === "models" && (
                 <section
                   id="settings-panel-models"
                   role="tabpanel"
                   aria-labelledby="settings-tab-models"
-                  className="animate-fade-in-up space-y-5"
+                  className="animate-fade-in-up space-y-4"
                 >
                   <header className="px-0.5">
-                    <h1 className="text-[20px] leading-[1.2] font-medium tracking-[-0.02em] text-[#F5F5F7]">
+                    <h1 className="text-[21px] leading-[1.25] font-semibold tracking-[-0.035em] text-[#F5F5F7]">
                       Models
                     </h1>
                     <p className="mt-1 text-[13px] leading-[1.45] text-[#8E8E93]">
-                      Choose your vision provider and store API keys locally in Windows Credential
-                      Manager.
+                      API keys stay on this device in Windows Credential Manager.
                     </p>
                   </header>
 
                   {/* Grouped Card A: Provider preset radiogroup */}
                   <div
                     role="radiogroup"
-                    aria-label="Vision provider presets"
-                    className="openfall-card divide-y divide-white/[0.06] overflow-hidden rounded-[14px] border border-white/[0.07] bg-[#161618]"
+                    aria-label="Providers"
+                    className="divide-y divide-white/[0.06] overflow-hidden rounded-[14px] border border-white/[0.07] bg-[#151517]"
                   >
                     {presets.map((preset) => {
                       const selected = preset.id === selectedPreset.id;
@@ -567,43 +575,42 @@ export function SettingsWindow() {
                           }}
                           aria-checked={selected}
                           onClick={() => !selected && handleSelectPreset(preset)}
-                          className={`flex w-full items-center gap-3 px-4 py-3 text-left transition-[background-color,transform] duration-100 active:scale-[0.995] disabled:opacity-50 ${FOCUS_RING} ${
-                            selected ? "bg-[#1F1F24]" : "hover:bg-white/[0.025]"
+                          className={`flex w-full items-center gap-3 px-4 py-2.5 text-left transition-[background-color,transform] duration-100 active:scale-[0.995] disabled:opacity-50 ${FOCUS_RING} ${
+                            selected ? "bg-white/[0.045]" : "hover:bg-white/[0.025]"
                           }`}
                         >
                           <span
                             aria-hidden="true"
-                            className={`flex h-[18px] w-[18px] shrink-0 items-center justify-center rounded-full transition-colors duration-150 ${
+                            className={`flex h-4 w-4 shrink-0 items-center justify-center rounded-full transition-colors duration-150 ${
                               selected
                                 ? "bg-sky-400 text-[#0E0E10]"
                                 : "border border-white/20 bg-transparent"
                             }`}
                           >
-                            {selected && <Check className="h-3 w-3" strokeWidth={2.5} />}
+                            {selected && <HugeiconsIcon icon={Tick02Icon} className="h-3 w-3" strokeWidth={2.5} />}
                           </span>
 
-                          <div className="min-w-0 flex-1">
-                            <div className="truncate text-[13px] font-medium text-[#F5F5F7]">
-                              {preset.name}
-                            </div>
-                            <p className="mt-0.5 text-xs leading-relaxed text-[#8E8E93] [overflow-wrap:anywhere]">
-                              {preset.notes}
-                            </p>
-                          </div>
-
-                          <span className="shrink-0 rounded-md bg-white/[0.05] px-2 py-0.5 font-mono text-[11px] tracking-[0.01em] text-[#A1A1A6]">
-                            {preset.tier_badge}
+                          <span className="min-w-0 flex-1 text-[13px] font-medium tracking-[-0.01em] text-[#F5F5F7] [overflow-wrap:anywhere]">
+                            {preset.name}
+                            <span className="sr-only">. {preset.notes}</span>
+                          </span>
+                          <span className="shrink-0 text-[11px] text-[#A1A1A6]">
+                            {preset.supports_vision ? preset.tier_badge : "Voice only"}
                           </span>
                         </button>
                       );
                     })}
                   </div>
 
+                  <p className="px-1 text-xs leading-5 text-[#A1A1A6]" aria-live="polite">
+                    {selectedPreset.notes}
+                  </p>
+
                   {/* Grouped Card B: Model & API Key */}
-                  <div className="openfall-card divide-y divide-white/[0.06] rounded-[14px] border border-white/[0.07] bg-[#161618]">
+                  <div className="divide-y divide-white/[0.06] rounded-[14px] border border-white/[0.07] bg-[#151517]">
                     {/* Row 1: Model ID & Base URL */}
-                    <div className="grid gap-3 p-4 sm:grid-cols-2">
-                      <div className="space-y-1.5">
+                    <div className={`grid gap-3 p-4 ${selectedPreset.id === "custom-openai" ? "sm:grid-cols-2" : "grid-cols-1"}`}>
+                      <div className="min-w-0 space-y-1.5">
                         <label
                           htmlFor="openfall-model"
                           className="block text-xs font-medium text-[#A1A1A6]"
@@ -633,33 +640,33 @@ export function SettingsWindow() {
                         />
                       </div>
 
-                      <div className="space-y-1.5">
-                        <label
-                          htmlFor="openfall-base-url"
-                          className="block text-xs font-medium text-[#A1A1A6]"
-                        >
-                          Custom base URL <span className="text-[#8E8E93]">(optional)</span>
-                        </label>
-                        <input
-                          id="openfall-base-url"
-                          disabled={
-                            selectedPreset.id !== "custom-openai" || connTest.status === "testing"
-                          }
-                          type="url"
-                          value={settings.custom_base_url ?? ""}
-                          onChange={(e) => {
-                            const val = e.target.value;
-                            setSettings((prev) => ({
-                              ...prev,
-                              custom_base_url: val.length > 0 ? val : null,
-                            }));
-                            setDirty(true);
-                            setSaveFeedback(null);
-                          }}
-                          placeholder={selectedPreset.base_url}
-                          className="h-9 w-full rounded-[9px] border border-white/[0.08] bg-[#0B0B0D] px-3 font-mono text-xs text-[#F5F5F7] placeholder-[#6E6E73] outline-none transition-colors focus:border-white/25 disabled:cursor-not-allowed disabled:opacity-60"
-                        />
-                      </div>
+                      {selectedPreset.id === "custom-openai" && (
+                        <div className="space-y-1.5">
+                          <label
+                            htmlFor="openfall-base-url"
+                            className="block text-xs font-medium text-[#A1A1A6]"
+                          >
+                            Custom base URL <span className="text-[#8E8E93]">(optional)</span>
+                          </label>
+                          <input
+                            id="openfall-base-url"
+                            disabled={connTest.status === "testing"}
+                            type="url"
+                            value={settings.custom_base_url ?? ""}
+                            onChange={(e) => {
+                              const val = e.target.value;
+                              setSettings((prev) => ({
+                                ...prev,
+                                custom_base_url: val.length > 0 ? val : null,
+                              }));
+                              setDirty(true);
+                              setSaveFeedback(null);
+                            }}
+                            placeholder={selectedPreset.base_url}
+                            className="h-9 w-full rounded-[9px] border border-white/[0.08] bg-[#0B0B0D] px-3 text-xs text-[#F5F5F7] placeholder-[#6E6E73] outline-none transition-colors focus:border-white/25 disabled:cursor-not-allowed disabled:opacity-60"
+                          />
+                        </div>
+                      )}
                     </div>
 
                     {/* Row 2: API key management */}
@@ -721,7 +728,7 @@ export function SettingsWindow() {
                           className={`flex h-9 shrink-0 items-center gap-1.5 rounded-[9px] border border-white/[0.08] bg-[#1F1F24] px-3 text-xs font-medium text-[#F5F5F7] transition-[background-color,transform] duration-100 hover:bg-[#27272C] active:scale-[0.97] disabled:opacity-40 ${FOCUS_RING}`}
                         >
                           {keyBusy && (
-                            <Loader2 className="h-3.5 w-3.5 animate-spin" strokeWidth={1.6} />
+                            <HugeiconsIcon icon={Loading03Icon} className="h-3.5 w-3.5 animate-spin" strokeWidth={1.6} />
                           )}
                           Save key
                         </button>
@@ -735,7 +742,7 @@ export function SettingsWindow() {
                             title="Delete saved key"
                             className={`flex h-9 shrink-0 items-center gap-1.5 rounded-[9px] border border-white/[0.08] bg-transparent px-3 text-xs text-rose-400 transition-[color,background-color,border-color,transform] duration-100 hover:border-rose-400/30 hover:bg-rose-400/10 active:scale-[0.97] disabled:opacity-40 ${FOCUS_RING}`}
                           >
-                            <Trash2 className="h-3.5 w-3.5" strokeWidth={1.6} />
+                            <HugeiconsIcon icon={Delete02Icon} className="h-3.5 w-3.5" strokeWidth={1.6} />
                             Delete
                           </button>
                         )}
@@ -769,7 +776,7 @@ export function SettingsWindow() {
                         className={`flex h-8 min-w-[132px] shrink-0 items-center justify-center gap-1.5 rounded-[9px] border border-white/[0.08] bg-[#1F1F24] px-3 text-xs font-medium text-[#F5F5F7] transition-[background-color,transform] duration-100 hover:bg-[#27272C] active:scale-[0.97] disabled:opacity-50 ${FOCUS_RING}`}
                       >
                         {connTest.status === "testing" && (
-                          <Loader2
+                          <HugeiconsIcon icon={Loading03Icon}
                             className="h-3.5 w-3.5 animate-spin text-sky-400"
                             strokeWidth={1.6}
                           />
@@ -787,7 +794,7 @@ export function SettingsWindow() {
                         <p className="min-w-0 flex-1 break-words text-xs text-emerald-400">
                           {connTest.message}
                           {connTest.latencyMs !== null && (
-                            <span className="ml-2 font-mono text-[11px] tabular-nums text-[#8E8E93]">
+                            <span className="ml-2 text-[11px] tabular-nums text-[#8E8E93]">
                               {connTest.latencyMs}ms
                             </span>
                           )}
@@ -798,7 +805,7 @@ export function SettingsWindow() {
                         <p className="min-w-0 flex-1 break-words text-xs text-rose-400">
                           {connTest.message}
                           {connTest.latencyMs !== null && (
-                            <span className="ml-2 font-mono text-[11px] tabular-nums text-[#8E8E93]">
+                            <span className="ml-2 text-[11px] tabular-nums text-[#8E8E93]">
                               {connTest.latencyMs}ms
                             </span>
                           )}
@@ -815,10 +822,10 @@ export function SettingsWindow() {
                   id="settings-panel-voice"
                   role="tabpanel"
                   aria-labelledby="settings-tab-voice"
-                  className="animate-fade-in-up space-y-5"
+                  className="animate-fade-in-up space-y-4"
                 >
                   <header className="px-0.5">
-                    <h1 className="text-[20px] leading-[1.2] font-medium tracking-[-0.02em] text-[#F5F5F7]">
+                    <h1 className="text-[21px] leading-[1.25] font-semibold tracking-[-0.035em] text-[#F5F5F7]">
                       Voice
                     </h1>
                     <p className="mt-1 text-[13px] leading-[1.45] text-[#8E8E93]">
@@ -826,7 +833,7 @@ export function SettingsWindow() {
                     </p>
                   </header>
 
-                  <div className="openfall-card divide-y divide-white/[0.06] overflow-hidden rounded-[14px] border border-white/[0.07] bg-[#161618]">
+                  <div className="divide-y divide-white/[0.06] overflow-hidden rounded-[14px] border border-white/[0.07] bg-[#151517]">
                     <div className="flex flex-wrap items-center justify-between gap-4 px-4 py-3.5">
                       <div className="min-w-0">
                         <label
@@ -854,7 +861,7 @@ export function SettingsWindow() {
                             <option
                               key={opt.id}
                               value={opt.id}
-                              className="bg-[#161618] text-[#F5F5F7]"
+                              className="bg-[#151517] text-[#F5F5F7]"
                             >
                               {opt.label}
                             </option>
@@ -874,7 +881,7 @@ export function SettingsWindow() {
                         {hotkeyParts.map((part, idx) => (
                           <span key={`${part}-${idx}`} className="inline-flex items-center gap-1.5">
                             {idx > 0 && <span className="text-xs text-[#8E8E93]">+</span>}
-                            <kbd className="rounded-[6px] border border-white/[0.12] bg-[#0B0B0D] px-2 py-1 font-mono text-[11px] text-[#F5F5F7] shadow-[inset_0_-1px_0_rgba(255,255,255,0.06)]">
+                            <kbd className="rounded-[6px] border border-white/[0.12] bg-[#0B0B0D] px-2 py-1 text-[11px] text-[#F5F5F7] shadow-[inset_0_-1px_0_rgba(255,255,255,0.06)]">
                               {part}
                             </kbd>
                           </span>
@@ -904,10 +911,10 @@ export function SettingsWindow() {
                   id="settings-panel-safety"
                   role="tabpanel"
                   aria-labelledby="settings-tab-safety"
-                  className="animate-fade-in-up space-y-5"
+                  className="animate-fade-in-up space-y-4"
                 >
                   <header className="px-0.5">
-                    <h1 className="text-[20px] leading-[1.2] font-medium tracking-[-0.02em] text-[#F5F5F7]">
+                    <h1 className="text-[21px] leading-[1.25] font-semibold tracking-[-0.035em] text-[#F5F5F7]">
                       Safety
                     </h1>
                     <p className="mt-1 text-[13px] leading-[1.45] text-[#8E8E93]">
@@ -915,7 +922,7 @@ export function SettingsWindow() {
                     </p>
                   </header>
 
-                  <div className="openfall-card divide-y divide-white/[0.06] overflow-hidden rounded-[14px] border border-white/[0.07] bg-[#161618]">
+                  <div className="divide-y divide-white/[0.06] overflow-hidden rounded-[14px] border border-white/[0.07] bg-[#151517]">
                     <div className="flex items-center justify-between gap-4 px-4 py-3.5">
                       <div className="min-w-0">
                         <div className="text-[13px] font-medium text-[#F5F5F7]">
@@ -980,7 +987,7 @@ export function SettingsWindow() {
                           }}
                           className="openfall-range w-36"
                         />
-                        <span className="w-10 text-right font-mono text-xs tabular-nums text-[#F5F5F7]">
+                        <span className="w-10 text-right text-xs tabular-nums text-[#F5F5F7]">
                           {settings.mouse_speed_percent}%
                         </span>
                       </div>
@@ -1012,7 +1019,7 @@ export function SettingsWindow() {
                           setDirty(true);
                           setSaveFeedback(null);
                         }}
-                        className="openfall-number h-9 w-24 shrink-0 rounded-[9px] border border-white/[0.08] bg-[#0B0B0D] px-3 text-right font-mono text-xs tabular-nums text-[#F5F5F7] outline-none transition-colors focus:border-white/25"
+                        className="openfall-number h-9 w-24 shrink-0 rounded-[9px] border border-white/[0.08] bg-[#0B0B0D] px-3 text-right text-xs tabular-nums text-[#F5F5F7] outline-none transition-colors focus:border-white/25"
                       />
                     </div>
 
@@ -1043,7 +1050,7 @@ export function SettingsWindow() {
                           disabled={!newKeyword.trim()}
                           className={`flex h-9 shrink-0 items-center gap-1 rounded-[9px] border border-white/[0.08] bg-[#1F1F24] px-3 text-xs font-medium text-[#F5F5F7] transition-[background-color,transform] duration-100 hover:bg-[#27272C] active:scale-[0.97] disabled:opacity-40 ${FOCUS_RING}`}
                         >
-                          <Plus className="h-3.5 w-3.5" strokeWidth={1.6} />
+                          <HugeiconsIcon icon={PlusSignIcon} className="h-3.5 w-3.5" strokeWidth={1.6} />
                           Add
                         </button>
                       </div>
@@ -1062,7 +1069,7 @@ export function SettingsWindow() {
                                 aria-label={`Remove ${kw}`}
                                 className={`rounded p-0.5 text-[#8E8E93] transition-colors hover:bg-[#1F1F24] hover:text-[#F5F5F7] ${FOCUS_RING}`}
                               >
-                                <X className="h-3 w-3" strokeWidth={1.6} />
+                                <HugeiconsIcon icon={Cancel01Icon} className="h-3 w-3" strokeWidth={1.6} />
                               </button>
                             </span>
                           ))}
@@ -1073,11 +1080,11 @@ export function SettingsWindow() {
 
                   <p className="rounded-[12px] border border-white/[0.06] bg-[#141416] px-4 py-3 text-xs text-[#A1A1A6]">
                     Press{" "}
-                    <kbd className="rounded-[5px] border border-white/[0.12] bg-[#0B0B0D] px-1.5 py-0.5 font-mono text-[11px] text-[#F5F5F7] shadow-[inset_0_-1px_0_rgba(255,255,255,0.06)]">
+                    <kbd className="rounded-[5px] border border-white/[0.12] bg-[#0B0B0D] px-1.5 py-0.5 text-[11px] text-[#F5F5F7] shadow-[inset_0_-1px_0_rgba(255,255,255,0.06)]">
                       Esc
                     </kbd>{" "}
                     twice within{" "}
-                    <span className="font-mono tabular-nums text-[#F5F5F7]">
+                    <span className="tabular-nums text-[#F5F5F7]">
                       {settings.double_esc_window_ms}ms
                     </span>{" "}
                     or move your mouse at any time to pause immediately.
@@ -1088,8 +1095,8 @@ export function SettingsWindow() {
           </main>
 
           {/* Translucent bottom action bar */}
-          <footer className="openfall-translucent shrink-0 border-t border-white/[0.06] bg-[#0E0E10]/85 px-6 py-3 backdrop-blur-xl backdrop-saturate-150">
-            <div className="mx-auto flex w-full max-w-[500px] items-center justify-between gap-3 [overflow-wrap:anywhere]">
+          <footer className="shrink-0 border-t border-white/[0.06] bg-[#0E0E10] px-6 py-3">
+            <div className="mx-auto flex w-full max-w-[600px] items-center justify-between gap-3 [overflow-wrap:anywhere]">
               <div className="flex min-w-0 items-center gap-3">
                 <button
                   type="button"
@@ -1098,7 +1105,7 @@ export function SettingsWindow() {
                   className={`inline-flex items-center gap-1.5 rounded-md py-0.5 text-xs text-[#8E8E93] transition-colors hover:text-[#F5F5F7] disabled:opacity-40 sm:hidden ${FOCUS_RING}`}
                 >
                   {resetting && (
-                    <Loader2 className="h-3.5 w-3.5 animate-spin" strokeWidth={1.6} />
+                    <HugeiconsIcon icon={Loading03Icon} className="h-3.5 w-3.5 animate-spin" strokeWidth={1.6} />
                   )}
                   Reset history
                 </button>
@@ -1130,7 +1137,7 @@ export function SettingsWindow() {
                 disabled={saving}
                 className={`flex h-8 shrink-0 items-center gap-1.5 rounded-[9px] bg-[#F5F5F7] px-4 text-xs font-medium text-[#0E0E10] shadow-[inset_0_0.5px_0_rgba(255,255,255,0.65)] transition-[background-color,transform] duration-100 hover:bg-white active:scale-[0.97] disabled:opacity-50 ${FOCUS_RING}`}
               >
-                {saving && <Loader2 className="h-3.5 w-3.5 animate-spin" strokeWidth={1.6} />}
+                {saving && <HugeiconsIcon icon={Loading03Icon} className="h-3.5 w-3.5 animate-spin" strokeWidth={1.6} />}
                 Save settings
               </button>
             </div>

@@ -41,7 +41,7 @@ export function TraceDrawer({ running, steps, onClear }: TraceDrawerProps) {
       <div className="flex items-center justify-between border-b border-white/[0.06] px-4 py-2.5">
         <div className="flex items-center gap-2 text-xs">
           <span className="font-medium text-[#F5F5F7]">Action trace</span>
-          <span className="rounded-md bg-white/[0.06] px-1.5 py-0.5 font-mono text-[11px] tabular-nums text-[#A1A1A6]">
+          <span className="rounded-md bg-white/[0.06] px-1.5 py-0.5 text-[11px] tabular-nums text-[#A1A1A6]">
             {steps.length}
           </span>
         </div>
@@ -79,7 +79,7 @@ export function TraceDrawer({ running, steps, onClear }: TraceDrawerProps) {
               key={`${item.step}-${item.timestamp_ms}-${idx}`}
               className="flex items-start gap-3 px-4 py-2.5 transition-colors hover:bg-white/[0.03]"
             >
-              <span className="w-5 shrink-0 pt-0.5 text-right font-mono text-[11px] tabular-nums text-[#8E8E93]">
+              <span className="w-5 shrink-0 pt-0.5 text-right text-[11px] tabular-nums text-[#8E8E93]">
                 {String(item.step).padStart(2, "0")}
               </span>
               <div className="min-w-0 flex-1">
@@ -87,7 +87,7 @@ export function TraceDrawer({ running, steps, onClear }: TraceDrawerProps) {
                   <span className="truncate text-xs font-medium text-[#F5F5F7]">
                     {item.action_label}
                   </span>
-                  <span className="shrink-0 font-mono text-[11px] tabular-nums text-[#8E8E93]">
+                  <span className="shrink-0 text-[11px] tabular-nums text-[#8E8E93]">
                     {formatRelativeTime(item.timestamp_ms, nowMs)}
                   </span>
                 </div>

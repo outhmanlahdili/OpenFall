@@ -1,5 +1,12 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Check, ChevronDown, Loader2, RefreshCw, Search } from "lucide-react";
+import { HugeiconsIcon } from "@hugeicons/react";
+import {
+  ArrowDown01Icon,
+  Loading03Icon,
+  RefreshIcon,
+  Search01Icon,
+  Tick02Icon,
+} from "@hugeicons/core-free-icons";
 import type { ModelOption } from "../lib/types";
 
 interface ModelPickerProps {
@@ -91,16 +98,16 @@ export function ModelPicker({
           onClick={() => setOpen((prev) => !prev)}
           className={`flex h-9 min-w-0 flex-1 items-center justify-between gap-2 rounded-[9px] border border-white/[0.08] bg-[#0B0B0D] px-3 text-left transition-colors hover:border-white/20 disabled:cursor-not-allowed disabled:opacity-60 ${FOCUS_RING}`}
         >
-          <span className="min-w-0 flex-1 truncate font-mono text-xs text-[#F5F5F7]">
+          <span className="min-w-0 flex-1 truncate text-xs text-[#F5F5F7]">
             {value || placeholder}
           </span>
           <span className="flex shrink-0 items-center gap-1.5">
             {activeOption?.is_free && (
-              <span className="rounded bg-emerald-400/10 px-1.5 py-0.5 font-mono text-[10px] text-emerald-400">
+              <span className="rounded bg-emerald-400/10 px-1.5 py-0.5 text-[10px] text-emerald-400">
                 Free
               </span>
             )}
-            <ChevronDown
+            <HugeiconsIcon icon={ArrowDown01Icon}
               className={`h-3.5 w-3.5 text-[#8E8E93] transition-transform duration-150 ${
                 open ? "rotate-180" : ""
               }`}
@@ -118,9 +125,9 @@ export function ModelPicker({
           className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-[9px] border border-white/[0.08] bg-[#0B0B0D] text-[#A1A1A6] transition-colors hover:border-white/20 hover:text-[#F5F5F7] disabled:cursor-not-allowed disabled:opacity-50 ${FOCUS_RING}`}
         >
           {loading ? (
-            <Loader2 className="h-3.5 w-3.5 animate-spin" strokeWidth={1.75} />
+            <HugeiconsIcon icon={Loading03Icon} className="h-3.5 w-3.5 animate-spin" strokeWidth={1.75} />
           ) : (
-            <RefreshCw className="h-3.5 w-3.5" strokeWidth={1.75} />
+            <HugeiconsIcon icon={RefreshIcon} className="h-3.5 w-3.5" strokeWidth={1.75} />
           )}
         </button>
       </div>
@@ -128,7 +135,7 @@ export function ModelPicker({
       {open && (
         <div className="absolute left-0 right-0 z-30 mt-1.5 overflow-hidden rounded-[12px] border border-white/[0.1] bg-[#161618]">
           <div className="flex items-center gap-2 border-b border-white/[0.06] px-3 py-2">
-            <Search className="h-3.5 w-3.5 shrink-0 text-[#8E8E93]" strokeWidth={1.75} />
+            <HugeiconsIcon icon={Search01Icon} className="h-3.5 w-3.5 shrink-0 text-[#8E8E93]" strokeWidth={1.75} />
             <input
               ref={searchRef}
               type="text"
@@ -152,7 +159,7 @@ export function ModelPicker({
           <div role="listbox" className="max-h-60 overflow-y-auto py-1">
             {loading && models.length === 0 && (
               <div className="flex items-center gap-2 px-3 py-3 text-xs text-[#8E8E93]">
-                <Loader2 className="h-3.5 w-3.5 animate-spin" strokeWidth={1.75} />
+                <HugeiconsIcon icon={Loading03Icon} className="h-3.5 w-3.5 animate-spin" strokeWidth={1.75} />
                 Loading models from provider...
               </div>
             )}
@@ -177,26 +184,26 @@ export function ModelPicker({
                   }`}
                 >
                   <span className="flex h-4 w-4 shrink-0 items-center justify-center">
-                    {selected && <Check className="h-3.5 w-3.5 text-sky-400" strokeWidth={2.25} />}
+                    {selected && <HugeiconsIcon icon={Tick02Icon} className="h-3.5 w-3.5 text-sky-400" strokeWidth={2.25} />}
                   </span>
                   <div className="min-w-0 flex-1">
                     <div className="truncate text-xs font-medium text-[#F5F5F7]">
                       {model.label}
                     </div>
                     {model.label !== model.id && (
-                      <div className="truncate font-mono text-[10px] text-[#8E8E93]">
+                      <div className="truncate text-[10px] text-[#8E8E93]">
                         {model.id}
                       </div>
                     )}
                   </div>
                   <div className="flex shrink-0 items-center gap-1">
                     {model.is_free && (
-                      <span className="rounded bg-emerald-400/10 px-1.5 py-0.5 font-mono text-[10px] text-emerald-400">
+                      <span className="rounded bg-emerald-400/10 px-1.5 py-0.5 text-[10px] text-emerald-400">
                         Free
                       </span>
                     )}
                     {!model.supports_vision && (
-                      <span className="rounded bg-white/[0.05] px-1.5 py-0.5 font-mono text-[10px] text-[#8E8E93]">
+                      <span className="rounded bg-white/[0.05] px-1.5 py-0.5 text-[10px] text-[#8E8E93]">
                         Text
                       </span>
                     )}
@@ -217,8 +224,8 @@ export function ModelPicker({
                 onClick={() => selectModel(trimmedQuery)}
                 className="flex w-full items-center gap-2 border-t border-white/[0.06] px-3 py-2 text-left text-xs text-[#F5F5F7] transition-colors hover:bg-white/[0.04]"
               >
-                <span className="font-mono text-[11px] text-sky-400">Use</span>
-                <span className="truncate font-mono text-xs">{trimmedQuery}</span>
+                <span className="text-[11px] text-sky-400">Use</span>
+                <span className="truncate text-xs">{trimmedQuery}</span>
               </button>
             )}
           </div>
