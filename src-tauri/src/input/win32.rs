@@ -21,8 +21,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetCursorPos, GetForegroundWindow, GetSystemMetrics, GetWindowLongW, GetWindowTextLengthW,
-    GetWindowTextW, IsZoomed, ShowWindow, GWL_STYLE, SM_CXSCREEN, SM_CYSCREEN, SW_MAXIMIZE,
-    WS_MAXIMIZEBOX,
+    GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsZoomed, ShowWindow, GWL_STYLE,
+    SM_CXSCREEN, SM_CYSCREEN, SW_MAXIMIZE, WS_MAXIMIZEBOX,
 };
 
 const UNICODE_BATCH_EVENTS: usize = 64;
@@ -252,12 +252,27 @@ pub(crate) fn hotkey(keys: &[String]) -> Result<(), String> {
         .split_last()
         .ok_or_else(|| "Hotkey requires at least one key".to_string())?;
 
+    let release_modifiers = || -> Result<(), String> {
+        if modifiers.is_empty() {
+            return Ok(());
+        }
+        let ups: Vec<INPUT> = modifiers
+            .iter()
+            .rev()
+            .map(|&vk| key_input(vk, 0, key_flags_for_vk(vk, true)))
+            .collect();
+        send_inputs(&ups)
+    };
+
     if !modifiers.is_empty() {
         let downs: Vec<INPUT> = modifiers
             .iter()
             .map(|&vk| key_input(vk, 0, key_flags_for_vk(vk, false)))
             .collect();
-        send_inputs(&downs)?;
+        if let Err(down_err) = send_inputs(&downs) {
+            let _ = release_modifiers();
+            return Err(down_err);
+        }
         thread::sleep(Duration::from_millis(12));
     }
 
@@ -268,12 +283,7 @@ pub(crate) fn hotkey(keys: &[String]) -> Result<(), String> {
 
     if !modifiers.is_empty() {
         thread::sleep(Duration::from_millis(12));
-        let ups: Vec<INPUT> = modifiers
-            .iter()
-            .rev()
-            .map(|&vk| key_input(vk, 0, key_flags_for_vk(vk, true)))
-            .collect();
-        let up_res = send_inputs(&ups);
+        let up_res = release_modifiers();
         return tap_res.and(up_res);
     }
 
@@ -469,6 +479,11 @@ pub(crate) fn maximize_foreground_if_resizable() -> bool {
         if hwnd.is_invalid() {
             return false;
         }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == std::process::id() {
+            return false;
+        }
         let len = GetWindowTextLengthW(hwnd);
         if len > 0 {
             let mut buf = vec![0u16; (len as usize).saturating_add(1)];
@@ -484,7 +499,10 @@ pub(crate) fn maximize_foreground_if_resizable() -> bool {
             }
         }
         let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
-        if (style & WS_MAXIMIZEBOX.0) == 0 || IsZoomed(hwnd).as_bool() {
+        if (style & WS_MAXIMIZEBOX.0) == 0
+            || IsZoomed(hwnd).as_bool()
+            || IsIconic(hwnd).as_bool()
+        {
             return false;
         }
         let _ = ShowWindow(hwnd, SW_MAXIMIZE);

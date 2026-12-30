@@ -285,7 +285,7 @@ impl AgentOrchestrator {
         }
 
         let mut step_started = std::time::Instant::now();
-        let mut observed = match env.observe() {
+        let mut observed = match observe_blocking(&env).await {
             Ok(screen) => screen,
             Err(err) => return Err(self.finish_error(env.as_ref(), err)),
         };
@@ -305,7 +305,9 @@ impl AgentOrchestrator {
             }
 
             if self.needs_refresh.swap(false, Ordering::SeqCst) {
-                observed = env.observe().map_err(|e| self.finish_error(env.as_ref(), e))?;
+                observed = observe_blocking(&env)
+                    .await
+                    .map_err(|e| self.finish_error(env.as_ref(), e))?;
                 loop_detector.reset();
                 stuck_hint = None;
             }
@@ -350,7 +352,9 @@ impl AgentOrchestrator {
                 {
                     consecutive_recoverable_errors += 1;
                     warn!("Recoverable parse error on step {step}");
-                    observed = env.observe().map_err(|e| self.finish_error(env.as_ref(), e))?;
+                    observed = observe_blocking(&env)
+                        .await
+                        .map_err(|e| self.finish_error(env.as_ref(), e))?;
                     stuck_hint = Some(
                         "Your previous response was not valid JSON matching an AgentAction schema. Respond with ONE valid action or tool call."
                             .to_string(),
@@ -434,26 +438,36 @@ impl AgentOrchestrator {
                 ));
             }
 
-            if loop_detector.would_repeat_launch(&action, &observed.foreground_title)
-                && consecutive_recoverable_errors < 2
-            {
-                consecutive_recoverable_errors += 1;
-                stuck_hint = Some(
-                    "That app or URL was already launched and is active. Do NOT relaunch it — verify the current window and proceed with the next unfinished step or return done."
-                        .to_string(),
-                );
-                continue;
+            if loop_detector.would_repeat_launch(&action, &observed.foreground_title) {
+                if consecutive_recoverable_errors < 2 {
+                    consecutive_recoverable_errors += 1;
+                    stuck_hint = Some(
+                        "That app or URL was already launched and is active. Do NOT relaunch it — verify the current window and proceed with the next unfinished step or return done."
+                            .to_string(),
+                    );
+                    continue;
+                }
+                return Err(self.finish_error(
+                    env.as_ref(),
+                    "Stopped to avoid repeatedly relaunching an already-active app or URL."
+                        .into(),
+                ));
             }
 
-            if loop_detector.would_duplicate_submission(&action, &observed.foreground_title)
-                && consecutive_recoverable_errors < 2
-            {
-                consecutive_recoverable_errors += 1;
-                stuck_hint = Some(
-                    "That exact text was already entered in this window. Do NOT type it again — verify the screen and call done if satisfied, or advance to the next step."
-                        .to_string(),
-                );
-                continue;
+            if loop_detector.would_duplicate_submission(&action, &observed.foreground_title) {
+                if consecutive_recoverable_errors < 2 {
+                    consecutive_recoverable_errors += 1;
+                    stuck_hint = Some(
+                        "That exact text was already entered in this window. Do NOT type it again — verify the screen and call done if satisfied, or advance to the next step."
+                            .to_string(),
+                    );
+                    continue;
+                }
+                return Err(self.finish_error(
+                    env.as_ref(),
+                    "Stopped to avoid duplicating the same text submission in the active window."
+                        .into(),
+                ));
             }
 
             let target_label = resolve_target_label(&action, &observed.elements);
@@ -461,7 +475,12 @@ impl AgentOrchestrator {
             if confirm_high_risk && !allow_task_risk {
                 if let Some(reason) = env.check_risk(&action, target_label.as_deref()) {
                     let decision = self
-                        .await_confirmation(env.as_ref(), &action, reason)
+                        .await_confirmation(
+                            env.as_ref(),
+                            &action,
+                            target_label.as_deref(),
+                            reason,
+                        )
                         .await;
                     match decision {
                         Some(ConfirmDecision::AllowOnce) => {}
@@ -497,7 +516,7 @@ impl AgentOrchestrator {
                 st.last_action = action_display.clone();
             });
 
-            let execution = env.execute(&action, &observed.elements, speed_percent);
+            let execution = execute_blocking(&env, &action, &observed.elements, speed_percent).await;
             if execution.is_err() && self.should_abort(env.as_ref()) {
                 return Ok(self.finish_aborted(env.as_ref()));
             }
@@ -513,7 +532,9 @@ impl AgentOrchestrator {
                         st.phase = AgentPhase::Observing;
                         st.last_action = format!("Retrying: {err}");
                     });
-                    observed = env.observe().map_err(|e| self.finish_error(env.as_ref(), e))?;
+                    observed = observe_blocking(&env)
+                        .await
+                        .map_err(|e| self.finish_error(env.as_ref(), e))?;
                     stuck_hint = Some(format!(
                         "Your previous action failed: {err}. Check for completion first and fix the argument (for Chrome/Edge profiles use open_app with --profile-directory=\"<Name>\" or open plain \"chrome\" and click the profile card; for websites inside an active browser use Ctrl+L + type_text). Never bypass a failed target check with a guessed coordinate."
                     ));
@@ -551,7 +572,7 @@ impl AgentOrchestrator {
 
             info!(step, elapsed_ms = step_started.elapsed().as_millis() as u64, "Agent step complete");
             step_started = std::time::Instant::now();
-            let next_observed = match env.observe() {
+            let next_observed = match observe_blocking(&env).await {
                 Ok(screen) => screen,
                 Err(err) => {
                     self.record_step_with_change(
@@ -593,14 +614,16 @@ impl AgentOrchestrator {
         &self,
         env: &dyn AgentEnvironment,
         action: &AgentAction,
+        target_label: Option<&str>,
         reason: String,
     ) -> Option<ConfirmDecision> {
         let seq = self.confirm_counter.fetch_add(1, Ordering::Relaxed);
         let request_id = format!("confirm-{seq}");
+        let detail = format_action_detail(action, target_label);
         let req = ConfirmRequest {
             request_id: request_id.clone(),
             action_label: action.label().to_string(),
-            detail: action.detail(),
+            detail: detail.clone(),
             reason,
         };
 
@@ -615,7 +638,7 @@ impl AgentOrchestrator {
 
         self.update_status(env, |st| {
             st.phase = AgentPhase::Confirming;
-            st.last_action = format!("Awaiting confirmation: {}", action.detail());
+            st.last_action = format!("Awaiting confirmation: {detail}");
         });
         env.on_confirm_request(&req);
 
@@ -733,6 +756,27 @@ impl AgentOrchestrator {
     }
 }
 
+async fn observe_blocking(env: &Arc<dyn AgentEnvironment>) -> Result<ObservedScreen, String> {
+    let env = Arc::clone(env);
+    tokio::task::spawn_blocking(move || env.observe())
+        .await
+        .map_err(|e| format!("Observation worker failed: {e}"))?
+}
+
+async fn execute_blocking(
+    env: &Arc<dyn AgentEnvironment>,
+    action: &AgentAction,
+    elements: &[UiElement],
+    speed_percent: u8,
+) -> Result<Option<(i32, i32)>, String> {
+    let env = Arc::clone(env);
+    let action = action.clone();
+    let elements = elements.to_vec();
+    tokio::task::spawn_blocking(move || env.execute(&action, &elements, speed_percent))
+        .await
+        .map_err(|e| format!("Execution worker failed: {e}"))?
+}
+
 // Generalized, conservative completion check for read-only navigation goals
 // (e.g. "open bluetooth settings without changing anything",
 // "open advanced display and locate refresh rate", "open notepad").
@@ -764,12 +808,15 @@ fn goal_visibly_satisfied(goal: &str, screen: &ObservedScreen) -> Option<String>
     .find_map(|prefix| cleaned.strip_prefix(prefix));
     let body = is_nav_prefix?;
 
-    // Reject any mutating or non-navigation intent anywhere in the goal.
+    // Reject any mutating, interactive, or creative intent anywhere in the goal.
     let mutating_verbs = [
         "change", "set", "toggle", "enable", "disable", "turn on", "turn off", "type", "write",
         "enter", "send", "delete", "remove", "create", "save", "close", "install", "download",
         "click", "press", "scroll", "rename", "copy", "move", "paste", "switch to", "adjust",
         "increase", "decrease", "submit", "post", "buy", "pay", "clear", "reset", "update",
+        "draw", "sketch", "paint", "play", "search", "ask", "select", "choose", "pick", "drag",
+        "edit", "fill", "run", "start", "check", "read", "watch", "reply", "compose", "maximize",
+        "minimize", "resize", "zoom", "sign", "login", "logout",
     ];
     if body
         .split(|c: char| !c.is_alphanumeric())
@@ -783,12 +830,15 @@ fn goal_visibly_satisfied(goal: &str, screen: &ObservedScreen) -> Option<String>
     }
 
     // Support "open <container> and locate/find/show <target>" read-only goals.
+    // Reject other multi-step goals joined by "and" / "then" so we never finish prematurely.
     let (container_clause, target_clause) = if let Some((left, right)) = body
         .split_once(" and locate ")
         .or_else(|| body.split_once(" and find "))
         .or_else(|| body.split_once(" and show "))
     {
         (Some(left.trim()), right.trim())
+    } else if body.contains(" and ") || body.contains(" then ") {
+        return None;
     } else if let Some((left, right)) = body
         .rsplit_once(" in the ")
         .or_else(|| body.rsplit_once(" in "))
@@ -1626,5 +1676,105 @@ mod tests {
         assert!(err.contains("Failed to parse valid AgentAction JSON"));
         assert_eq!(orch.status().phase, AgentPhase::Error);
         assert_eq!(provider.seen_hints().len(), 3);
+    }
+
+    #[test]
+    fn goal_visibly_satisfied_rejects_creative_and_compound_goals() {
+        let mut paint = MockEnv::new().observe().unwrap();
+        paint.foreground_title = "Untitled - Paint".into();
+        assert!(goal_visibly_satisfied("open paint and draw a house", &paint).is_none());
+        assert!(goal_visibly_satisfied("open paint and sketch a cat", &paint).is_none());
+
+        let mut chrome = MockEnv::new().observe().unwrap();
+        chrome.foreground_title = "New Tab - Google Chrome".into();
+        assert!(goal_visibly_satisfied("open chrome and search weather", &chrome).is_none());
+        assert!(goal_visibly_satisfied("open chrome and visit gemini", &chrome).is_none());
+        assert!(goal_visibly_satisfied("open chrome then maximize", &chrome).is_none());
+    }
+
+    #[tokio::test]
+    async fn confirmation_request_includes_resolved_target_label() {
+        let orch = Arc::new(AgentOrchestrator::new());
+        let provider = Arc::new(MockProvider::new(vec![
+            AgentAction::ClickElement { id: 2 },
+            AgentAction::Done {
+                summary: "Done".into(),
+            },
+        ]));
+        let env = Arc::new(MockEnv::new().with_risk_keyword("Delete"));
+
+        let orch_responder = orch.clone();
+        let env_responder = env.clone();
+        let responder = tokio::spawn(async move {
+            loop {
+                let req = env_responder.confirm_requests.lock().unwrap().first().cloned();
+                if let Some(req) = req {
+                    orch_responder
+                        .respond_confirmation(&req.request_id, ConfirmDecision::AllowOnce)
+                        .expect("respond should succeed");
+                    break;
+                }
+                tokio::select! {
+                    _ = env_responder.confirm_notify.notified() => {}
+                    _ = tokio::time::sleep(Duration::from_millis(10)) => {}
+                }
+            }
+        });
+
+        let _ = orch
+            .run_task(
+                "Delete item".into(),
+                provider,
+                env.clone(),
+                "gemini-flash".into(),
+                "gemini-2.5-flash".into(),
+                true,
+                70,
+                5,
+            )
+            .await
+            .expect("task should complete");
+        responder.await.unwrap();
+
+        let reqs = env.confirm_requests.lock().unwrap();
+        assert_eq!(reqs.len(), 1);
+        assert!(
+            reqs[0].detail.contains("Delete All"),
+            "expected resolved label in confirmation detail, got: {}",
+            reqs[0].detail
+        );
+    }
+
+    #[tokio::test]
+    async fn stops_instead_of_executing_third_duplicate_submission() {
+        let orch = AgentOrchestrator::new();
+        let dup = AgentAction::TypeText {
+            text: "same text".into(),
+            press_enter: true,
+        };
+        let provider = Arc::new(MockProvider::new(vec![
+            dup.clone(),
+            dup.clone(),
+            dup.clone(),
+            dup.clone(),
+        ]));
+        let env = Arc::new(MockEnv::new());
+
+        let err = orch
+            .run_task(
+                "Submit once".into(),
+                provider,
+                env.clone(),
+                "gemini-flash".into(),
+                "gemini-2.5-flash".into(),
+                false,
+                70,
+                10,
+            )
+            .await
+            .expect_err("repeated duplicate submission should stop with error");
+
+        assert!(err.contains("duplicating the same text submission"));
+        assert_eq!(env.executed.lock().unwrap().len(), 1);
     }
 }

@@ -317,7 +317,11 @@ impl AgentEnvironment for WindowsAgentEnv {
     ) -> Result<Option<(i32, i32)>, String> {
         let (w, h) = capture::get_screen_dimensions();
         let view = *self.observed_view.lock().unwrap_or_else(|e| e.into_inner());
-        if view != (capture::foreground_id(), w, h) {
+        let requires_same_view = !matches!(
+            action,
+            AgentAction::OpenApp { .. } | AgentAction::OpenUrl { .. } | AgentAction::Wait { .. }
+        );
+        if requires_same_view && view != (capture::foreground_id(), w, h) {
             return Err("Observed window or display not found in current view".into());
         }
         match action {
@@ -958,11 +962,13 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
             }
             "pause_resume" => {
                 if let Some(state) = app.try_state::<AppState>() {
-                    if state.orchestrator.status().phase == AgentPhase::Paused {
-                        state.watchdog.reset_abort();
-                        state.orchestrator.resume();
-                    } else {
-                        state.orchestrator.pause();
+                    if state.orchestrator.is_running() {
+                        if state.orchestrator.status().phase == AgentPhase::Paused {
+                            state.watchdog.reset_abort();
+                            state.orchestrator.resume();
+                        } else {
+                            state.orchestrator.pause();
+                        }
                     }
                 }
             }

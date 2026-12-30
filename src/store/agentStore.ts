@@ -62,16 +62,26 @@ export const useAgentStore = create<AgentStoreState>((set, get) => ({
   dismissedError: null,
 
   setStatus: (status) =>
-    set((state) => ({
-      status,
-      // Clear dismissal when a new error message arrives or error clears
-      dismissedError:
-        !status.error_message || status.error_message !== state.dismissedError
-          ? null
-          : state.dismissedError,
-      // Auto-clear stale pending confirmation if agent moved away from confirming
-      pendingConfirm: status.phase === "confirming" ? state.pendingConfirm : null,
-    })),
+    set((state) => {
+      const startingFreshTask =
+        status.phase === "observing" &&
+        status.steps_completed === 0 &&
+        (state.status.phase === "idle" ||
+          state.status.phase === "done" ||
+          state.status.phase === "error" ||
+          state.status.phase === "paused");
+      return {
+        status,
+        steps: startingFreshTask ? [] : state.steps,
+        // Clear dismissal when a new error message arrives or error clears
+        dismissedError:
+          !status.error_message || status.error_message !== state.dismissedError
+            ? null
+            : state.dismissedError,
+        // Auto-clear stale pending confirmation if agent moved away from confirming
+        pendingConfirm: status.phase === "confirming" ? state.pendingConfirm : null,
+      };
+    }),
 
   addStep: (step) =>
     set((state) => {

@@ -440,9 +440,11 @@ export function PillWindow() {
           <span className="openfall-scroll max-h-20 min-w-0 flex-1 overflow-y-auto leading-relaxed [overflow-wrap:anywhere]">
             {visibleError === "double_esc" || visibleError === "user_stopped"
               ? "Task stopped. Enter a command to start again."
-              : visibleError === "mouse_takeover"
-                ? "Mouse movement stopped the task. Enter a command to start again."
-                : visibleError}
+              : visibleError === "voice_stop"
+                ? "Stopped by voice command. Enter a command to start again."
+                : visibleError === "mouse_takeover"
+                  ? "Mouse movement stopped the task. Enter a command to start again."
+                  : visibleError}
           </span>
           <button
             type="button"

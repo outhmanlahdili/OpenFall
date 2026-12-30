@@ -814,7 +814,21 @@ impl GeminiLiveProvider {
         if api_key.trim().is_empty() {
             return Err("Gemini Live API key must not be empty".to_string());
         }
-        let config = GeminiLiveConfig::new(model).with_host(base_url_or_host);
+        let trimmed_host = base_url_or_host.trim();
+        if !trimmed_host.is_empty() {
+            let candidate = if trimmed_host.contains("://") {
+                trimmed_host.to_string()
+            } else {
+                format!("https://{trimmed_host}")
+            };
+            let normalized_for_check = candidate
+                .strip_prefix("wss://")
+                .map(|rest| format!("https://{rest}"))
+                .or_else(|| candidate.strip_prefix("ws://").map(|rest| format!("http://{rest}")))
+                .unwrap_or(candidate);
+            crate::providers::openai_compat::validate_base_url(&normalized_for_check)?;
+        }
+        let config = GeminiLiveConfig::new(model).with_host(trimmed_host);
         Ok(Self {
             fallback: GeminiNativeProvider::new(
                 format!("https://{}", config.host), api_key.clone(), "gemini-2.5-flash",
@@ -1485,5 +1499,19 @@ mod tests {
         assert!(media2.is_none());
         assert!(primary2.get("clientContent").is_some());
         assert!(primary2.get("toolResponse").is_none());
+    }
+
+    #[test]
+    fn live_provider_rejects_credentialed_or_query_base_urls() {
+        let host = "example.org";
+        for bad in [
+            format!("https://{host}?key=leak"),
+            format!("https://user:pass@{host}"),
+            format!("https://{host}#frag"),
+        ] {
+            let err = GeminiLiveProvider::new(&bad, "AIzaSecretKey".into(), "gemini-live-1".into())
+                .unwrap_err();
+            assert!(!err.contains("AIzaSecretKey"));
+        }
     }
 }

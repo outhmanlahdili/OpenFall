@@ -26,6 +26,7 @@ use windows::Win32::UI::Accessibility::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     FindWindowW, GetForegroundWindow, GetWindowTextLengthW, GetWindowTextW,
+    GetWindowThreadProcessId,
 };
 
 const MAX_DEPTH: usize = 16;
@@ -438,6 +439,10 @@ pub(crate) fn capture_foreground_elements(
     let mut next_id = 1u32;
 
     if !fg_hwnd.is_invalid() {
+        let mut fg_pid = 0u32;
+        unsafe {
+            GetWindowThreadProcessId(fg_hwnd, Some(&mut fg_pid));
+        }
         let title = unsafe {
             let len = GetWindowTextLengthW(fg_hwnd);
             if len > 0 {
@@ -452,11 +457,12 @@ pub(crate) fn capture_foreground_elements(
                 String::new()
             }
         };
-        // Never walk OpenFall's own WebView2 windows.
-        let is_self = matches!(
-            title.trim(),
-            "OpenFall" | "OpenFall Overlay" | "OpenFall Settings"
-        );
+        // Never walk OpenFall's own process or WebView2 windows.
+        let is_self = fg_pid == std::process::id()
+            || matches!(
+                title.trim(),
+                "OpenFall" | "OpenFall Overlay" | "OpenFall Settings"
+            );
         if !is_self {
             collect_elements_from_hwnd(
                 &automation,

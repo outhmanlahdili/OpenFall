@@ -48,14 +48,14 @@ export const DEFAULT_PRESETS: ProviderPreset[] = [
   },
   {
     id: "groq-whisper",
-    name: "Groq Whisper / Vision",
+    name: "Groq Whisper (Voice STT)",
     kind: "openai_compatible",
     base_url: "https://api.groq.com/openai/v1",
-    default_model: "llama-3.2-11b-vision-preview",
+    default_model: "whisper-large-v3-turbo",
     tier_badge: "Free tier",
-    supports_vision: true,
+    supports_vision: false,
     supports_live_audio: false,
-    notes: "Ultra-low latency inference and Whisper voice transcription.",
+    notes: "Ultra-low latency Whisper voice transcription.",
   },
   {
     id: "ollama-local",
@@ -68,6 +68,17 @@ export const DEFAULT_PRESETS: ProviderPreset[] = [
     supports_live_audio: false,
     notes: "Private offline computer use. Zero API keys required.",
   },
+  {
+    id: "custom-openai",
+    name: "Custom OpenAI-Compatible",
+    kind: "openai_compatible",
+    base_url: "http://localhost:1234/v1",
+    default_model: "gpt-4o-mini",
+    tier_badge: "BYOK / Local",
+    supports_vision: true,
+    supports_live_audio: false,
+    notes: "LM Studio, vLLM, OpenAI, or any custom /v1/chat/completions endpoint.",
+  },
 ];
 
 export const DEFAULT_SETTINGS: AppSettings = {
@@ -78,9 +89,9 @@ export const DEFAULT_SETTINGS: AppSettings = {
   confirm_high_risk: true,
   mouse_speed_percent: 70,
   ptt_hotkey: "Ctrl+Space",
-  double_esc_window_ms: 450,
-  max_steps: 40,
-  blocked_window_keywords: ["1Password", "Bitwarden", "KeePass", "Bank", "Wallet"],
+  double_esc_window_ms: 500,
+  max_steps: 25,
+  blocked_window_keywords: [],
 };
 
 export const DEFAULT_STATUS: AgentStatus = {

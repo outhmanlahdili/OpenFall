@@ -1,7 +1,9 @@
 use crate::agent::AgentAction;
+use crate::providers::openai_compat::validate_base_url;
 use crate::providers::prompts::{build_user_prompt, parse_action_json, SYSTEM_PROMPT};
 use crate::providers::{backoff_delay, http_failure, BoxFuture, ModelRequest, VisionProvider};
 use serde_json::{json, Value};
+use std::fmt;
 use std::time::{Duration, Instant};
 
 const MAX_ATTEMPTS: u32 = 3;
@@ -14,6 +16,16 @@ pub struct GeminiNativeProvider {
     client: reqwest::Client,
 }
 
+impl fmt::Debug for GeminiNativeProvider {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GeminiNativeProvider")
+            .field("base_url", &self.base_url)
+            .field("api_key", &"[REDACTED]")
+            .field("model", &self.model)
+            .finish()
+    }
+}
+
 impl GeminiNativeProvider {
     pub fn new(
         base_url: impl Into<String>,
@@ -23,6 +35,19 @@ impl GeminiNativeProvider {
         let base_url = base_url.into().trim().trim_end_matches('/').to_string();
         if base_url.is_empty() {
             return Err("Gemini base_url must not be empty".to_string());
+        }
+        let url = validate_base_url(&base_url)?;
+        let local = url.host_str().is_some_and(|host| {
+            host == "localhost"
+                || host
+                    .trim_matches(['[', ']'])
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback())
+        });
+        if url.scheme() != "https" && !(url.scheme() == "http" && local) {
+            return Err(
+                "Use HTTPS for remote Gemini endpoints. HTTP is limited to localhost.".into(),
+            );
         }
         let api_key = api_key.into().trim().to_string();
         if api_key.is_empty() {
@@ -130,7 +155,10 @@ fn extract_gemini_text(body: &Value) -> Result<String, String> {
         return Err("Gemini blocked this request. Review the goal and visible content.".into());
     }
 
-    Err("Gemini response did not contain candidate text parts".to_string())
+    Err(
+        "Failed to parse valid AgentAction JSON: Gemini response did not contain candidate text parts"
+            .to_string(),
+    )
 }
 
 impl VisionProvider for GeminiNativeProvider {
@@ -187,5 +215,53 @@ impl VisionProvider for GeminiNativeProvider {
             let elapsed_ms = started.elapsed().as_millis();
             Ok(format!("Connected to {} in {elapsed_ms}ms", self.model))
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_base_url_and_redacts_debug() {
+        let host = "example.org";
+        for bad in [
+            format!("http://{host}"),
+            format!("https://{host}?key=secret"),
+            format!("https://user:pass@{host}"),
+        ] {
+            let err = GeminiNativeProvider::new(bad, "AIzaSecretKey", "gemini-2.5-flash")
+                .unwrap_err();
+            assert!(!err.contains("AIzaSecretKey"));
+        }
+
+        let provider = GeminiNativeProvider::new(
+            "https://generativelanguage.googleapis.com",
+            "AIzaSecretKey",
+            "gemini-2.5-flash",
+        )
+        .expect("valid https url should succeed");
+        let dbg = format!("{provider:?}");
+        assert!(!dbg.contains("AIzaSecretKey"));
+        assert!(dbg.contains("[REDACTED]"));
+
+        assert!(GeminiNativeProvider::new(
+            "http://localhost:8080",
+            "AIzaSecretKey",
+            "gemini-2.5-flash",
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn empty_gemini_candidates_returns_recoverable_parse_error() {
+        let empty = json!({"candidates": [{"content": {"parts": []}}]});
+        let err = extract_gemini_text(&empty).unwrap_err();
+        assert!(err.contains("Failed to parse valid AgentAction JSON"));
+
+        let blocked = json!({"promptFeedback": {"blockReason": "SAFETY"}});
+        let blocked_err = extract_gemini_text(&blocked).unwrap_err();
+        assert!(blocked_err.contains("blocked"));
+        assert!(!blocked_err.contains("Failed to parse valid AgentAction JSON"));
     }
 }

@@ -196,14 +196,24 @@ pub fn parse_action_json(raw: &str) -> Result<AgentAction, String> {
         }
     }
 
+    let mut wrapped_actions = Vec::new();
     for obj in extract_json_objects(trimmed) {
         if let Ok(value) = serde_json::from_str::<serde_json::Value>(obj) {
             if let Some(inner) = value.get("action") {
                 if let Ok(action) = serde_json::from_value::<AgentAction>(inner.clone()) {
-                    return validate_action(action);
+                    wrapped_actions.push(action);
                 }
             }
         }
+    }
+    if wrapped_actions.len() == 1 {
+        return validate_action(wrapped_actions.remove(0));
+    }
+    if wrapped_actions.len() > 1 {
+        return Err(
+            "Failed to parse valid AgentAction JSON: multiple actions returned; expected exactly one action"
+                .into(),
+        );
     }
 
     Err("Failed to parse valid AgentAction JSON: no valid action JSON found".into())
@@ -306,6 +316,11 @@ mod tests {
         assert!(parse_action_json(r#"[{"type":"press_key","key":"a"},{"type":"press_key","key":"b"}]"#)
             .unwrap_err()
             .contains("multiple actions"));
+        assert!(parse_action_json(
+            r#"{"action":{"type":"press_key","key":"a"}} {"action":{"type":"press_key","key":"b"}}"#
+        )
+        .unwrap_err()
+        .contains("multiple actions"));
     }
 
     #[test]

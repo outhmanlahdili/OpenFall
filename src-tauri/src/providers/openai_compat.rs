@@ -2,6 +2,7 @@ use crate::agent::AgentAction;
 use crate::providers::prompts::{build_user_prompt, parse_action_json, SYSTEM_PROMPT};
 use crate::providers::{backoff_delay, http_failure, BoxFuture, ModelRequest, VisionProvider};
 use serde_json::{json, Value};
+use std::fmt;
 use std::time::{Duration, Instant};
 
 const MAX_ATTEMPTS: u32 = 3;
@@ -12,6 +13,19 @@ pub struct OpenAiCompatProvider {
     api_key: Option<String>,
     model: String,
     client: reqwest::Client,
+}
+
+impl fmt::Debug for OpenAiCompatProvider {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OpenAiCompatProvider")
+            .field("base_url", &self.base_url)
+            .field(
+                "api_key",
+                &self.api_key.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("model", &self.model)
+            .finish()
+    }
 }
 
 pub(crate) fn validate_base_url(base_url: &str) -> Result<reqwest::Url, String> {
@@ -127,9 +141,15 @@ impl OpenAiCompatProvider {
 }
 
 fn extract_openai_message_content(body: &Value) -> Result<String, String> {
-    let content = &body["choices"][0]["message"]["content"];
+    let message = &body["choices"][0]["message"];
+    if let Some(refusal) = message["refusal"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+        return Err(format!("Provider refused this request: {refusal}"));
+    }
+    let content = &message["content"];
     if let Some(text) = content.as_str() {
-        return Ok(text.to_string());
+        if !text.trim().is_empty() {
+            return Ok(text.to_string());
+        }
     }
     if let Some(parts) = content.as_array() {
         let mut out = String::new();
@@ -140,11 +160,14 @@ fn extract_openai_message_content(body: &Value) -> Result<String, String> {
                 }
             }
         }
-        if !out.is_empty() {
+        if !out.trim().is_empty() {
             return Ok(out);
         }
     }
-    Err("OpenAI-compatible response did not contain choices[0].message.content text".to_string())
+    Err(
+        "Failed to parse valid AgentAction JSON: OpenAI-compatible response did not contain choices[0].message.content text"
+            .to_string(),
+    )
 }
 
 #[test]
@@ -153,6 +176,32 @@ fn protects_custom_provider_keys() {
         let result = OpenAiCompatProvider::new(url, Some("secret".into()), "model");
         assert!(result.is_err_and(|err| !err.contains("secret")));
     }
+
+    let provider = OpenAiCompatProvider::new(
+        "https://api.openai.com/v1",
+        Some("sk-super-secret".into()),
+        "gpt-4o-mini",
+    )
+    .expect("valid provider");
+    let dbg = format!("{provider:?}");
+    assert!(!dbg.contains("sk-super-secret"));
+    assert!(dbg.contains("[REDACTED]"));
+}
+
+#[test]
+fn empty_openai_content_is_recoverable_and_refusal_is_reported() {
+    let null_content = json!({"choices": [{"message": {"content": null}}]});
+    let err = extract_openai_message_content(&null_content).unwrap_err();
+    assert!(err.contains("Failed to parse valid AgentAction JSON"));
+
+    let whitespace_content = json!({"choices": [{"message": {"content": "   "}}]});
+    let err_ws = extract_openai_message_content(&whitespace_content).unwrap_err();
+    assert!(err_ws.contains("Failed to parse valid AgentAction JSON"));
+
+    let refusal = json!({"choices": [{"message": {"content": null, "refusal": "Policy refusal"}}]});
+    let err_ref = extract_openai_message_content(&refusal).unwrap_err();
+    assert!(err_ref.contains("Policy refusal"));
+    assert!(!err_ref.contains("Failed to parse valid AgentAction JSON"));
 }
 
 impl VisionProvider for OpenAiCompatProvider {
