@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { HugeiconsIcon } from "@hugeicons/react";
 import {
+  Loading03Icon,
   SecurityCheckIcon,
 } from "@hugeicons/core-free-icons";
 import type { ConfirmDecision, ConfirmRequest } from "../lib/types";
@@ -29,9 +30,11 @@ export function ConfirmModal({ request, onDecision }: ConfirmModalProps) {
   return (
     <div
       role="alertdialog"
+      aria-busy={submitting !== null}
       onKeyDown={(event) => {
         if (event.key === "Escape") {
           event.preventDefault();
+          event.stopPropagation();
           void handleChoose("cancel");
         }
       }}
@@ -80,10 +83,14 @@ export function ConfirmModal({ request, onDecision }: ConfirmModalProps) {
         <button
           autoFocus
           type="button"
+          title="Cancel (Esc)"
           disabled={submitting !== null}
           onClick={() => void handleChoose("cancel")}
-          className={`h-8 shrink-0 rounded-lg border border-white/[0.08] bg-transparent px-2.5 text-xs font-medium text-rose-400 transition-[color,background-color,border-color,transform] duration-100 hover:border-rose-400/30 hover:bg-rose-400/10 active:scale-[0.97] disabled:opacity-40 ${FOCUS_RING}`}
+          className={`inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border border-white/[0.08] bg-transparent px-2.5 text-xs font-medium text-rose-400 transition-[color,background-color,border-color,transform] duration-100 hover:border-rose-400/30 hover:bg-rose-400/10 active:scale-[0.97] disabled:opacity-40 ${FOCUS_RING}`}
         >
+          {submitting === "cancel" && (
+            <HugeiconsIcon icon={Loading03Icon} className="h-3.5 w-3.5 animate-spin" strokeWidth={1.75} />
+          )}
           Cancel
         </button>
 
@@ -92,8 +99,11 @@ export function ConfirmModal({ request, onDecision }: ConfirmModalProps) {
             type="button"
             disabled={submitting !== null}
             onClick={() => void handleChoose("allow_task")}
-            className={`h-8 shrink-0 rounded-lg border border-white/[0.08] bg-[#1F1F24] px-2.5 text-xs font-medium text-[#F5F5F7] transition-[background-color,transform] duration-100 hover:bg-[#27272C] active:scale-[0.97] disabled:opacity-40 ${FOCUS_RING}`}
+            className={`inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border border-white/[0.08] bg-[#1F1F24] px-2.5 text-xs font-medium text-[#F5F5F7] transition-[background-color,transform] duration-100 hover:bg-[#27272C] active:scale-[0.97] disabled:opacity-40 ${FOCUS_RING}`}
           >
+            {submitting === "allow_task" && (
+              <HugeiconsIcon icon={Loading03Icon} className="h-3.5 w-3.5 animate-spin" strokeWidth={1.75} />
+            )}
             Allow for task
           </button>
 
@@ -101,8 +111,11 @@ export function ConfirmModal({ request, onDecision }: ConfirmModalProps) {
             type="button"
             disabled={submitting !== null}
             onClick={() => void handleChoose("allow_once")}
-            className={`h-8 shrink-0 rounded-lg bg-[#F5F5F7] px-3 text-xs font-medium text-[#0E0E10] shadow-[inset_0_0.5px_0_rgba(255,255,255,0.65)] transition-[background-color,transform] duration-100 hover:bg-white active:scale-[0.97] disabled:opacity-40 ${FOCUS_RING}`}
+            className={`inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg bg-[#F5F5F7] px-3 text-xs font-medium text-[#0E0E10] shadow-[inset_0_0.5px_0_rgba(255,255,255,0.65)] transition-[background-color,transform] duration-100 hover:bg-white active:scale-[0.97] disabled:opacity-40 ${FOCUS_RING}`}
           >
+            {submitting === "allow_once" && (
+              <HugeiconsIcon icon={Loading03Icon} className="h-3.5 w-3.5 animate-spin" strokeWidth={1.75} />
+            )}
             Allow once
           </button>
         </div>

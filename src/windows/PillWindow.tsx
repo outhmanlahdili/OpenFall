@@ -58,15 +58,21 @@ function startWindowDrag(e: MouseEvent<HTMLElement>) {
 
 export function PillWindow() {
   const [command, setCommand] = useState("");
+  const [lastPrompt, setLastPrompt] = useState<string | null>(null);
   const [localError, setLocalError] = useState<string | null>(null);
+  const [localErrorSource, setLocalErrorSource] = useState<"task" | "other" | null>(null);
+  const [starting, setStarting] = useState(false);
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const traceButtonRef = useRef<HTMLButtonElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const lastTranscriptSeqRef = useRef(0);
 
   const status = useAgentStore((s) => s.status);
   const running = useAgentStore((s) => s.overlayActive);
   const steps = useAgentStore((s) => s.steps);
   const pendingConfirm = useAgentStore((s) => s.pendingConfirm);
   const voice = useAgentStore((s) => s.voice);
+  const voiceTranscriptSeq = useAgentStore((s) => s.voiceTranscriptSeq);
   const settings = useAgentStore((s) => s.settings);
   const traceOpen = useAgentStore((s) => s.traceOpen);
   const dismissedError = useAgentStore((s) => s.dismissedError);
@@ -99,14 +105,6 @@ export function PillWindow() {
     return () => observer.disconnect();
   }, []);
 
-  // Populate input whenever a voice transcript arrives
-  useEffect(() => {
-    if (voice.state === "idle" && voice.transcript && voice.transcript.trim()) {
-      setCommand(voice.transcript.trim());
-      inputRef.current?.focus();
-    }
-  }, [voice.state, voice.transcript]);
-
   const phase = status.phase;
   const meta = PHASE_META[phase];
   const isActive =
@@ -118,9 +116,28 @@ export function PillWindow() {
   const isPaused = phase === "paused" && running;
   const showControls = isActive || isPaused;
 
+  // Populate input whenever a new voice transcript arrives while idle
+  useEffect(() => {
+    if (voiceTranscriptSeq === lastTranscriptSeqRef.current) return;
+    if (voice.state !== "idle" || !voice.transcript?.trim()) return;
+    lastTranscriptSeqRef.current = voiceTranscriptSeq;
+    if (!showControls) {
+      setCommand(voice.transcript.trim());
+      inputRef.current?.focus();
+    }
+  }, [voiceTranscriptSeq, voice.state, voice.transcript, showControls]);
+
+  // Clear stale local errors when a new active task begins
+  useEffect(() => {
+    if (isActive) {
+      setLocalError(null);
+      setLocalErrorSource(null);
+    }
+  }, [isActive]);
+
   const isRecording = voice.state === "recording";
   const isTranscribing = voice.state === "transcribing";
-  const canSubmit = Boolean(command.trim()) && !isRecording && !isTranscribing;
+  const canSubmit = Boolean(command.trim()) && !isRecording && !isTranscribing && !starting;
   const clampedLevel = Math.min(1, Math.max(0.08, voice.level || 0));
 
   const visibleError =
@@ -129,23 +146,54 @@ export function PillWindow() {
       ? status.error_message
       : null);
 
+  const isStopNotice =
+    visibleError === "double_esc" ||
+    visibleError === "user_stopped" ||
+    visibleError === "voice_stop" ||
+    visibleError === "mouse_takeover";
+
+  const errorSuggestsSettings =
+    Boolean(visibleError) &&
+    !isStopNotice &&
+    /api[_\s-]?key|credential|unauthorized|401|403|provider|settings|model\b.*not found/i.test(
+      visibleError ?? ""
+    );
+
+  const canRetryError = Boolean(
+    visibleError &&
+      !isStopNotice &&
+      !showControls &&
+      lastPrompt &&
+      !starting &&
+      (!localError || localErrorSource === "task")
+  );
+
   const stepCurrent = String(status.steps_completed).padStart(2, "0");
   const stepLimit = String(settings.max_steps || 25).padStart(2, "0");
 
-  async function handleSubmit(e: FormEvent<HTMLFormElement>) {
-    e.preventDefault();
-    const prompt = command.trim();
-    if (!prompt || showControls || isRecording || isTranscribing) return;
+  async function runPrompt(prompt: string) {
+    if (!prompt || showControls || isRecording || isTranscribing || starting) return;
+    setStarting(true);
     setLocalError(null);
+    setLocalErrorSource(null);
+    setLastPrompt(prompt);
     setCommand("");
     inputRef.current?.blur();
     try {
       await startTask(prompt);
     } catch (err) {
       setLocalError(err instanceof Error ? err.message : String(err));
+      setLocalErrorSource("task");
       setCommand(prompt);
       inputRef.current?.focus();
+    } finally {
+      setStarting(false);
     }
+  }
+
+  async function handleSubmit(e: FormEvent<HTMLFormElement>) {
+    e.preventDefault();
+    await runPrompt(command.trim());
   }
 
   function handleInputKeyDown(e: KeyboardEvent<HTMLInputElement>) {
@@ -163,6 +211,7 @@ export function PillWindow() {
 
   async function handleVoiceToggle() {
     setLocalError(null);
+    setLocalErrorSource(null);
     try {
       if (isRecording) {
         const transcript = await stopVoiceRecording();
@@ -175,11 +224,13 @@ export function PillWindow() {
       }
     } catch (err) {
       setLocalError(err instanceof Error ? err.message : String(err));
+      setLocalErrorSource("other");
     }
   }
 
   async function handlePauseResume() {
     setLocalError(null);
+    setLocalErrorSource(null);
     try {
       if (isPaused) {
         await resumeTask();
@@ -188,34 +239,41 @@ export function PillWindow() {
       }
     } catch (err) {
       setLocalError(err instanceof Error ? err.message : String(err));
+      setLocalErrorSource("other");
     }
   }
 
   async function handleStop() {
     setLocalError(null);
+    setLocalErrorSource(null);
     try {
       await stopTask();
     } catch (err) {
       setLocalError(err instanceof Error ? err.message : String(err));
+      setLocalErrorSource("other");
     }
   }
 
   async function handleConfirmDecision(requestId: string, decision: ConfirmDecision) {
     setLocalError(null);
+    setLocalErrorSource(null);
     try {
       await respondConfirmation(requestId, decision);
       setPendingConfirm(null);
     } catch (err) {
       setLocalError(err instanceof Error ? err.message : String(err));
+      setLocalErrorSource("other");
     }
   }
 
   async function handleOpenSettings() {
     setLocalError(null);
+    setLocalErrorSource(null);
     try {
       await openSettingsWindow();
     } catch (err) {
       setLocalError(err instanceof Error ? err.message : String(err));
+      setLocalErrorSource("other");
     }
   }
 
@@ -231,7 +289,11 @@ export function PillWindow() {
         if (event.key === "Escape" && traceOpen && !pendingConfirm && !event.nativeEvent.isComposing) {
           event.preventDefault();
           toggleTraceOpen();
-          inputRef.current?.focus();
+          if (showControls || isRecording || isTranscribing) {
+            traceButtonRef.current?.focus();
+          } else {
+            inputRef.current?.focus();
+          }
         }
       }}
       className="openfall-scroll flex max-h-[480px] w-full flex-col items-center gap-2 overflow-y-auto p-2 [&>*]:shrink-0"
@@ -270,9 +332,9 @@ export function PillWindow() {
           onKeyDown={handleInputKeyDown}
           placeholder={
             isRecording
-              ? "Listening"
+              ? "Listening..."
               : isTranscribing
-                ? "Transcribing"
+                ? "Transcribing..."
                 : showControls
                   ? status.last_action || meta.label
                   : "Ask OpenFall"
@@ -324,13 +386,14 @@ export function PillWindow() {
               <button
                 type="button"
                 onClick={() => void handleVoiceToggle()}
-                disabled={isTranscribing}
-                aria-label={isRecording ? "Stop recording" : "Voice input"}
+                disabled={isTranscribing || starting}
+                aria-busy={isTranscribing}
+                aria-label={isRecording ? "Stop recording" : isTranscribing ? "Transcribing audio" : "Voice input"}
                 title={
                   isRecording
                     ? "Stop recording"
                     : isTranscribing
-                      ? "Transcribing"
+                      ? "Transcribing..."
                       : `Voice input (${settings.ptt_hotkey || "Ctrl+Space"})`
                 }
                 className={`flex h-8 w-8 items-center justify-center rounded-full transition-[color,background-color,transform] duration-100 disabled:opacity-40 ${FOCUS_RING} ${
@@ -382,13 +445,21 @@ export function PillWindow() {
 
           {/* Trace drawer toggle */}
           <button
+            ref={traceButtonRef}
             type="button"
+            disabled={Boolean(pendingConfirm)}
             onClick={toggleTraceOpen}
-            aria-label={traceOpen ? "Hide action trace" : "Show action trace"}
-            aria-expanded={traceOpen}
-            title={traceOpen ? "Hide action trace" : "Show action trace"}
-            className={`flex h-8 w-8 items-center justify-center rounded-full ${FOCUS_RING} ${
-              traceOpen
+            aria-label={traceOpen && !pendingConfirm ? "Hide action trace" : "Show action trace"}
+            aria-expanded={traceOpen && !pendingConfirm}
+            title={
+              pendingConfirm
+                ? "Resolve confirmation to view trace"
+                : traceOpen
+                  ? "Hide action trace (Esc)"
+                  : "Show action trace"
+            }
+            className={`flex h-8 w-8 items-center justify-center rounded-full disabled:opacity-40 ${FOCUS_RING} ${
+              traceOpen && !pendingConfirm
                 ? "bg-white/[0.10] text-[#F5F5F7]"
                 : "text-[#A1A1A6] hover:bg-white/[0.08] hover:text-[#F5F5F7]"
             }`}
@@ -425,20 +496,45 @@ export function PillWindow() {
           className="openfall-floating animate-sheet-in flex w-full max-w-[464px] items-start gap-2.5 rounded-2xl border border-rose-400/20 bg-[#1B1315] px-3.5 py-2.5 text-xs text-rose-200"
         >
           <HugeiconsIcon icon={AlertCircleIcon} className="mt-0.5 h-4 w-4 shrink-0 text-rose-400" strokeWidth={1.5} />
-          <span className="openfall-scroll max-h-20 min-w-0 flex-1 overflow-y-auto leading-relaxed [overflow-wrap:anywhere]">
-            {visibleError === "double_esc" || visibleError === "user_stopped"
-              ? "Task stopped. Enter a command to start again."
-              : visibleError === "voice_stop"
-                ? "Stopped by voice command. Enter a command to start again."
-                : visibleError === "mouse_takeover"
-                  ? "Mouse movement stopped the task. Enter a command to start again."
-                  : visibleError}
-          </span>
+          <div className="min-w-0 flex-1 space-y-2">
+            <span className="openfall-scroll block max-h-20 overflow-y-auto leading-relaxed [overflow-wrap:anywhere]">
+              {visibleError === "double_esc" || visibleError === "user_stopped"
+                ? "Task stopped. Enter a command to start again."
+                : visibleError === "voice_stop"
+                  ? "Stopped by voice command. Enter a command to start again."
+                  : visibleError === "mouse_takeover"
+                    ? "Mouse movement stopped the task. Enter a command to start again."
+                    : visibleError}
+            </span>
+            {(canRetryError || errorSuggestsSettings) && (
+              <div className="flex items-center gap-2">
+                {canRetryError && (
+                  <button
+                    type="button"
+                    onClick={() => void runPrompt(lastPrompt!)}
+                    className={`rounded-md border border-white/[0.1] bg-[#1F1F24] px-2 py-1 text-[11px] font-medium text-[#F5F5F7] transition-colors hover:bg-[#27272C] ${FOCUS_RING}`}
+                  >
+                    Retry
+                  </button>
+                )}
+                {errorSuggestsSettings && (
+                  <button
+                    type="button"
+                    onClick={() => void handleOpenSettings()}
+                    className={`rounded-md px-1.5 py-1 text-[11px] font-medium text-sky-400 transition-colors hover:bg-white/[0.05] hover:text-sky-300 ${FOCUS_RING}`}
+                  >
+                    Open settings
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
           <button
             type="button"
             onClick={() => {
               if (localError) {
                 setLocalError(null);
+                setLocalErrorSource(null);
               } else {
                 dismissError();
               }
@@ -471,9 +567,11 @@ export function PillWindow() {
             steps={steps}
             onClear={() => {
               setLocalError(null);
-              void clearSteps().catch((err) =>
-                setLocalError(err instanceof Error ? err.message : String(err))
-              );
+              setLocalErrorSource(null);
+              void clearSteps().catch((err) => {
+                setLocalError(err instanceof Error ? err.message : String(err));
+                setLocalErrorSource("other");
+              });
             }}
           />
         </div>

@@ -65,6 +65,7 @@ export function SettingsWindow() {
   // Per-provider API key UI state (never logged or persisted beyond submit)
   const [apiKeyInput, setApiKeyInput] = useState("");
   const [keySaved, setKeySaved] = useState<boolean>(false);
+  const [keyChecking, setKeyChecking] = useState<boolean>(false);
   const [keyBusy, setKeyBusy] = useState(false);
   const [keyFeedback, setKeyFeedback] = useState<{ kind: "ok" | "error"; text: string } | null>(
     null
@@ -76,31 +77,41 @@ export function SettingsWindow() {
     message: null,
     latencyMs: null,
   });
+  const connTestRequest = useRef(0);
 
   // Live model picker state
   const [availableModels, setAvailableModels] = useState<ModelOption[]>([]);
   const [modelsLoading, setModelsLoading] = useState(false);
   const [modelsError, setModelsError] = useState<string | null>(null);
   const modelsRequest = useRef(0);
+  const lastModelScope = useRef<string>("");
 
-  const loadModels = useCallback(async (providerId: string, baseUrl: string | null) => {
-    const reqId = ++modelsRequest.current;
-    setModelsLoading(true);
-    setModelsError(null);
-    try {
-      const list = await listProviderModels(providerId, baseUrl);
-      if (reqId !== modelsRequest.current) return;
-      setAvailableModels(list);
-    } catch (err) {
-      if (reqId !== modelsRequest.current) return;
-      setAvailableModels([]);
-      setModelsError(err instanceof Error ? err.message : String(err));
-    } finally {
-      if (reqId === modelsRequest.current) {
-        setModelsLoading(false);
+  const loadModels = useCallback(
+    async (providerId: string, baseUrl: string | null, clearExisting = false) => {
+      const reqId = ++modelsRequest.current;
+      setModelsLoading(true);
+      setModelsError(null);
+      if (clearExisting) {
+        setAvailableModels([]);
       }
-    }
-  }, []);
+      try {
+        const list = await listProviderModels(providerId, baseUrl);
+        if (reqId !== modelsRequest.current) return;
+        setAvailableModels(list);
+      } catch (err) {
+        if (reqId !== modelsRequest.current) return;
+        if (clearExisting) {
+          setAvailableModels([]);
+        }
+        setModelsError(err instanceof Error ? err.message : String(err));
+      } finally {
+        if (reqId === modelsRequest.current) {
+          setModelsLoading(false);
+        }
+      }
+    },
+    []
+  );
 
   useEffect(() => {
     if (!hydrated) return;
@@ -108,15 +119,18 @@ export function SettingsWindow() {
       settings.custom_base_url && settings.custom_base_url.trim().length > 0
         ? settings.custom_base_url.trim()
         : null;
-    void loadModels(settings.active_provider_id, baseUrl);
+    const scope = `${settings.active_provider_id}::${baseUrl ?? ""}`;
+    const scopeChanged = lastModelScope.current !== scope;
+    lastModelScope.current = scope;
+    void loadModels(settings.active_provider_id, baseUrl, scopeChanged);
   }, [hydrated, settings.active_provider_id, settings.custom_base_url, loadModels]);
 
-  useEffect(() => {
-    setConnTest({ status: "idle", message: null, latencyMs: null });
-  }, [settings.active_model, settings.custom_base_url]);
-
-  // Blocklist input
+  // Blocklist input & feedback
   const [newKeyword, setNewKeyword] = useState("");
+  const [keywordFeedback, setKeywordFeedback] = useState<string | null>(null);
+
+  // Max steps string draft so typing/backspacing stays natural
+  const [maxStepsDraft, setMaxStepsDraft] = useState(String(DEFAULT_SETTINGS.max_steps));
 
   // Save and reset states
   const [saving, setSaving] = useState(false);
@@ -126,6 +140,15 @@ export function SettingsWindow() {
   );
   const [resetting, setResetting] = useState(false);
   const [resetFeedback, setResetFeedback] = useState<string | null>(null);
+  const resetTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (resetTimerRef.current !== null) {
+        window.clearTimeout(resetTimerRef.current);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     let active = true;
@@ -146,6 +169,7 @@ export function SettingsWindow() {
 
       if (settingsRes.status === "fulfilled") {
         setSettings(settingsRes.value);
+        setMaxStepsDraft(String(settingsRes.value.max_steps || DEFAULT_SETTINGS.max_steps));
       }
       setHydrated(true);
     }
@@ -159,17 +183,23 @@ export function SettingsWindow() {
   const keyRequest = useRef(0);
   const refreshKeyStatus = useCallback(async (providerId: string) => {
     const request = ++keyRequest.current;
+    setKeyChecking(true);
     const exists = await hasApiKey(providerId).catch(() => null);
     if (request !== keyRequest.current) return;
+    setKeyChecking(false);
     setKeySaved(exists === true);
     if (exists === null) {
-      setKeyFeedback({ kind: "error", text: "Could not read Windows Credential Manager. Check access and retry." });
+      setKeyFeedback({
+        kind: "error",
+        text: "Could not read Windows Credential Manager. Check access and retry.",
+      });
     }
   }, []);
 
   useEffect(() => {
     if (!hydrated) return;
     setKeyFeedback(null);
+    ++connTestRequest.current;
     setConnTest({ status: "idle", message: null, latencyMs: null });
     void refreshKeyStatus(settings.active_provider_id);
   }, [hydrated, settings.active_provider_id, refreshKeyStatus]);
@@ -177,11 +207,18 @@ export function SettingsWindow() {
   // Re-sync settings and key status whenever the Settings window regains focus.
   useEffect(() => {
     const onFocus = () => {
+      if (keyBusy || connTest.status === "testing") return;
       void refreshKeyStatus(settings.active_provider_id);
-      if (!dirty && !apiKeyInput && !keyBusy && connTest.status !== "testing") {
+      if (!dirty && !apiKeyInput) {
         getSettings()
           // A keyboard selection may have changed the draft while IPC was pending.
-          .then((fresh) => setSettings((current) => current === settings ? fresh : current))
+          .then((fresh) => {
+            setSettings((current) => {
+              if (current !== settings) return current;
+              setMaxStepsDraft(String(fresh.max_steps || DEFAULT_SETTINGS.max_steps));
+              return fresh;
+            });
+          })
           .catch(() => {});
       }
     };
@@ -192,6 +229,17 @@ export function SettingsWindow() {
   const selectedPreset =
     presets.find((p) => p.id === settings.active_provider_id) ?? presets[0];
 
+  const customUrlTrimmed = (settings.custom_base_url ?? "").trim();
+  const customUrlInvalid =
+    selectedPreset.id === "custom-openai" &&
+    customUrlTrimmed.length > 0 &&
+    !/^https?:\/\/\S+$/i.test(customUrlTrimmed);
+
+  function resetConnTest() {
+    ++connTestRequest.current;
+    setConnTest({ status: "idle", message: null, latencyMs: null });
+  }
+
   function handleSelectPreset(preset: ProviderPreset) {
     setSettings((prev) => ({
       ...prev,
@@ -199,7 +247,9 @@ export function SettingsWindow() {
       active_model: preset.default_model,
       custom_base_url: null,
     }));
+    resetConnTest();
     setKeySaved(false);
+    setKeyChecking(true);
     setApiKeyInput("");
     setDirty(true);
     setSaveFeedback(null);
@@ -208,14 +258,18 @@ export function SettingsWindow() {
   async function handleSaveKey() {
     const trimmed = apiKeyInput.trim();
     if (!trimmed) return;
-    ++keyRequest.current;
-    setConnTest({ status: "idle", message: null, latencyMs: null });
+    const providerId = settings.active_provider_id;
+    const reqId = ++keyRequest.current;
+    resetConnTest();
     setKeyBusy(true);
+    setKeyChecking(false);
     setKeyFeedback(null);
     try {
-      await saveApiKey(settings.active_provider_id, trimmed);
+      await saveApiKey(providerId, trimmed);
+      if (reqId !== keyRequest.current) return;
       setApiKeyInput("");
-      const verified = await hasApiKey(settings.active_provider_id);
+      const verified = await hasApiKey(providerId);
+      if (reqId !== keyRequest.current) return;
       setKeySaved(verified);
       if (verified) {
         setKeyFeedback({ kind: "ok", text: "Key stored in Windows Credential Manager" });
@@ -226,48 +280,81 @@ export function SettingsWindow() {
         });
       }
     } catch (err) {
+      if (reqId !== keyRequest.current) return;
       setKeyFeedback({
         kind: "error",
         text: err instanceof Error ? err.message : String(err),
       });
     } finally {
-      setKeyBusy(false);
+      if (reqId === keyRequest.current) {
+        setKeyBusy(false);
+      }
     }
   }
 
   async function handleDeleteKey() {
-    ++keyRequest.current;
-    setConnTest({ status: "idle", message: null, latencyMs: null });
+    const providerId = settings.active_provider_id;
+    const reqId = ++keyRequest.current;
+    resetConnTest();
     setKeyBusy(true);
+    setKeyChecking(false);
     setKeyFeedback(null);
     try {
-      await deleteApiKey(settings.active_provider_id);
-      const shared = await hasApiKey(settings.active_provider_id);
+      await deleteApiKey(providerId);
+      if (reqId !== keyRequest.current) return;
+      const shared = await hasApiKey(providerId);
+      if (reqId !== keyRequest.current) return;
       setKeySaved(shared);
       setApiKeyInput("");
-      setKeyFeedback({ kind: "ok", text: shared ? "Using the other Gemini preset’s saved key" : "Saved key removed" });
+      setKeyFeedback({
+        kind: "ok",
+        text: shared ? "Using the other Gemini preset’s saved key" : "Saved key removed",
+      });
     } catch (err) {
+      if (reqId !== keyRequest.current) return;
       setKeyFeedback({
         kind: "error",
         text: err instanceof Error ? err.message : String(err),
       });
     } finally {
-      setKeyBusy(false);
+      if (reqId === keyRequest.current) {
+        setKeyBusy(false);
+      }
     }
   }
 
   async function handleTestConnection() {
-    ++keyRequest.current;
+    if (customUrlInvalid) {
+      setConnTest({
+        status: "error",
+        message: "Base URL must start with http:// or https://",
+        latencyMs: null,
+      });
+      return;
+    }
+    const providerId = settings.active_provider_id;
+    const model = settings.active_model.trim() || selectedPreset.default_model;
+    const baseUrl =
+      settings.custom_base_url && settings.custom_base_url.trim().length > 0
+        ? settings.custom_base_url.trim()
+        : null;
+    const keyReqId = ++keyRequest.current;
+    const testReqId = ++connTestRequest.current;
+    setKeyChecking(false);
     setConnTest({ status: "testing", message: null, latencyMs: null });
     const started = performance.now();
     try {
       // Auto-save any newly typed key before testing so the user does not hit a missing-key error.
       const pendingKey = apiKeyInput.trim();
       if (pendingKey.length > 0) {
-        await saveApiKey(settings.active_provider_id, pendingKey);
+        await saveApiKey(providerId, pendingKey);
+        if (testReqId !== connTestRequest.current) return;
         setApiKeyInput("");
-        const verified = await hasApiKey(settings.active_provider_id);
-        setKeySaved(verified);
+        const verified = await hasApiKey(providerId);
+        if (testReqId !== connTestRequest.current) return;
+        if (keyReqId === keyRequest.current) {
+          setKeySaved(verified);
+        }
         if (!verified) {
           throw new Error("Key could not be verified in Windows Credential Manager");
         }
@@ -277,15 +364,8 @@ export function SettingsWindow() {
         });
       }
 
-      const baseUrl =
-        settings.custom_base_url && settings.custom_base_url.trim().length > 0
-          ? settings.custom_base_url.trim()
-          : null;
-      const response = await testProviderConnection(
-        settings.active_provider_id,
-        settings.active_model.trim() || selectedPreset.default_model,
-        baseUrl
-      );
+      const response = await testProviderConnection(providerId, model, baseUrl);
+      if (testReqId !== connTestRequest.current) return;
       const latencyMs = Math.round(performance.now() - started);
       setConnTest({
         status: "ok",
@@ -293,6 +373,7 @@ export function SettingsWindow() {
         latencyMs,
       });
     } catch (err) {
+      if (testReqId !== connTestRequest.current) return;
       const latencyMs = Math.round(performance.now() - started);
       setConnTest({
         status: "error",
@@ -305,23 +386,25 @@ export function SettingsWindow() {
   function handleAddKeyword() {
     const trimmed = newKeyword.trim();
     if (!trimmed) return;
-    setSettings((prev) => {
-      const exists = prev.blocked_window_keywords.some(
-        (item) => item.toLowerCase() === trimmed.toLowerCase()
-      );
-      if (exists) return prev;
-      return {
-        ...prev,
-        blocked_window_keywords: [...prev.blocked_window_keywords, trimmed],
-      };
-    });
+    const exists = settings.blocked_window_keywords.some(
+      (item) => item.toLowerCase() === trimmed.toLowerCase()
+    );
+    if (exists) {
+      setKeywordFeedback(`"${trimmed}" is already in the blocklist`);
+      return;
+    }
+    setSettings((prev) => ({
+      ...prev,
+      blocked_window_keywords: [...prev.blocked_window_keywords, trimmed],
+    }));
     setNewKeyword("");
+    setKeywordFeedback(null);
     setDirty(true);
     setSaveFeedback(null);
   }
 
   function handleKeywordKeyDown(e: KeyboardEvent<HTMLInputElement>) {
-    if (e.key === "Enter") {
+    if (e.key === "Enter" && !e.nativeEvent.isComposing) {
       e.preventDefault();
       handleAddKeyword();
     }
@@ -332,6 +415,7 @@ export function SettingsWindow() {
       ...prev,
       blocked_window_keywords: prev.blocked_window_keywords.filter((k) => k !== keyword),
     }));
+    setKeywordFeedback(null);
     setDirty(true);
     setSaveFeedback(null);
   }
@@ -339,9 +423,27 @@ export function SettingsWindow() {
   async function handleSaveSettings(e?: FormEvent<HTMLFormElement>) {
     if (e) e.preventDefault();
     if (!selectedPreset.supports_vision) {
-      setSaveFeedback({ kind: "error", text: "Choose a vision preset after saving your voice key." });
+      setSaveFeedback({
+        kind: "error",
+        text: "Choose a vision preset after saving your voice key.",
+      });
       return;
     }
+    if (customUrlInvalid) {
+      setSaveFeedback({
+        kind: "error",
+        text: "Custom base URL must start with http:// or https://",
+      });
+      return;
+    }
+    const parsedSteps = Number(maxStepsDraft);
+    const normalizedSteps = Number.isFinite(parsedSteps)
+      ? Math.max(1, Math.min(200, Math.round(parsedSteps)))
+      : DEFAULT_SETTINGS.max_steps;
+    const normalizedSpeed = Number.isFinite(settings.mouse_speed_percent)
+      ? Math.max(10, Math.min(100, Math.round(settings.mouse_speed_percent)))
+      : DEFAULT_SETTINGS.mouse_speed_percent;
+
     setSaving(true);
     setSaveFeedback(null);
     try {
@@ -352,14 +454,12 @@ export function SettingsWindow() {
           settings.custom_base_url && settings.custom_base_url.trim().length > 0
             ? settings.custom_base_url.trim()
             : null,
-        max_steps: Math.max(1, Math.min(200, Math.round(settings.max_steps || 40))),
-        mouse_speed_percent: Math.max(
-          10,
-          Math.min(100, Math.round(settings.mouse_speed_percent || 70))
-        ),
+        max_steps: normalizedSteps,
+        mouse_speed_percent: normalizedSpeed,
       };
       await saveSettings(normalized);
       setSettings(normalized);
+      setMaxStepsDraft(String(normalizedSteps));
       setDirty(false);
       setSaveFeedback({ kind: "ok", text: "Settings saved" });
     } catch (err) {
@@ -375,10 +475,17 @@ export function SettingsWindow() {
   async function handleResetHistory() {
     setResetting(true);
     setResetFeedback(null);
+    if (resetTimerRef.current !== null) {
+      window.clearTimeout(resetTimerRef.current);
+      resetTimerRef.current = null;
+    }
     try {
       await resetAgentHistory();
       setResetFeedback("History cleared");
-      window.setTimeout(() => setResetFeedback(null), 2800);
+      resetTimerRef.current = window.setTimeout(() => {
+        resetTimerRef.current = null;
+        setResetFeedback(null);
+      }, 2800);
     } catch (err) {
       setResetFeedback(err instanceof Error ? err.message : String(err));
     } finally {
@@ -392,10 +499,15 @@ export function SettingsWindow() {
   const rangePct = `${Math.max(0, Math.min(100, ((settings.mouse_speed_percent - 10) / 90) * 100))}%`;
 
   function handleNavKeyDown(e: KeyboardEvent<HTMLButtonElement>, currentIndex: number) {
-    if (!["ArrowDown", "ArrowUp", "ArrowRight", "ArrowLeft"].includes(e.key)) return;
+    if (!["ArrowDown", "ArrowUp", "ArrowRight", "ArrowLeft", "Home", "End"].includes(e.key)) return;
     e.preventDefault();
-    const dir = ["ArrowDown", "ArrowRight"].includes(e.key) ? 1 : -1;
-    const nextIdx = (currentIndex + dir + NAV_ITEMS.length) % NAV_ITEMS.length;
+    let nextIdx = currentIndex;
+    if (e.key === "Home") nextIdx = 0;
+    else if (e.key === "End") nextIdx = NAV_ITEMS.length - 1;
+    else {
+      const dir = ["ArrowDown", "ArrowRight"].includes(e.key) ? 1 : -1;
+      nextIdx = (currentIndex + dir + NAV_ITEMS.length) % NAV_ITEMS.length;
+    }
     const next = NAV_ITEMS[nextIdx];
     setActiveSection(next.id);
     const tabs = e.currentTarget.parentElement?.querySelectorAll<HTMLButtonElement>('[role="tab"]');
@@ -474,17 +586,21 @@ export function SettingsWindow() {
                   className={`h-1.5 w-1.5 rounded-full ${
                     isLocalProvider
                       ? "bg-sky-400"
-                      : keySaved
-                        ? "bg-emerald-400"
-                        : "bg-amber-400/80"
+                      : keyChecking
+                        ? "bg-zinc-500"
+                        : keySaved
+                          ? "bg-emerald-400"
+                          : "bg-amber-400/80"
                   }`}
                 />
                 <span>
                   {isLocalProvider
                     ? "Local model"
-                    : keySaved
-                      ? "Key saved"
-                      : "API key needed"}
+                    : keyChecking
+                      ? "Checking key..."
+                      : keySaved
+                        ? "Key saved"
+                        : "API key needed"}
                 </span>
               </div>
             </div>
@@ -500,7 +616,11 @@ export function SettingsWindow() {
                 Reset history
               </button>
               {resetFeedback && (
-                <span className="truncate text-[11px] text-[#A1A1A6]" title={resetFeedback}>
+                <span
+                  role="status"
+                  className="truncate text-[11px] text-[#A1A1A6]"
+                  title={resetFeedback}
+                >
                   {resetFeedback}
                 </span>
               )}
@@ -551,7 +671,7 @@ export function SettingsWindow() {
                           tabIndex={selected ? 0 : -1}
                           onKeyDown={(event) => {
                             if (
-                              !["ArrowDown", "ArrowRight", "ArrowUp", "ArrowLeft"].includes(
+                              !["ArrowDown", "ArrowRight", "ArrowUp", "ArrowLeft", "Home", "End"].includes(
                                 event.key
                               )
                             )
@@ -562,14 +682,22 @@ export function SettingsWindow() {
                                 "button:enabled"
                               )
                             );
-                            const direction = ["ArrowDown", "ArrowRight"].includes(event.key)
-                              ? 1
-                              : -1;
-                            const next =
-                              radios[
-                                (radios.indexOf(event.currentTarget) + direction + radios.length) %
-                                  radios.length
-                              ];
+                            if (radios.length === 0) return;
+                            let next: HTMLButtonElement;
+                            if (event.key === "Home") {
+                              next = radios[0];
+                            } else if (event.key === "End") {
+                              next = radios[radios.length - 1];
+                            } else {
+                              const direction = ["ArrowDown", "ArrowRight"].includes(event.key)
+                                ? 1
+                                : -1;
+                              next =
+                                radios[
+                                  (radios.indexOf(event.currentTarget) + direction + radios.length) %
+                                    radios.length
+                                ];
+                            }
                             next.focus();
                             next.click();
                           }}
@@ -627,6 +755,7 @@ export function SettingsWindow() {
                           error={modelsError}
                           onChange={(modelId) => {
                             setSettings((prev) => ({ ...prev, active_model: modelId }));
+                            resetConnTest();
                             setDirty(true);
                             setSaveFeedback(null);
                           }}
@@ -635,7 +764,7 @@ export function SettingsWindow() {
                               settings.custom_base_url && settings.custom_base_url.trim().length > 0
                                 ? settings.custom_base_url.trim()
                                 : null;
-                            void loadModels(settings.active_provider_id, baseUrl);
+                            void loadModels(settings.active_provider_id, baseUrl, false);
                           }}
                         />
                       </div>
@@ -652,6 +781,9 @@ export function SettingsWindow() {
                             id="openfall-base-url"
                             disabled={connTest.status === "testing"}
                             type="url"
+                            spellCheck={false}
+                            autoComplete="off"
+                            aria-invalid={customUrlInvalid || undefined}
                             value={settings.custom_base_url ?? ""}
                             onChange={(e) => {
                               const val = e.target.value;
@@ -659,12 +791,22 @@ export function SettingsWindow() {
                                 ...prev,
                                 custom_base_url: val.length > 0 ? val : null,
                               }));
+                              resetConnTest();
                               setDirty(true);
                               setSaveFeedback(null);
                             }}
                             placeholder={selectedPreset.base_url}
-                            className="h-9 w-full rounded-[9px] border border-white/[0.08] bg-[#0B0B0D] px-3 text-xs text-[#F5F5F7] placeholder-[#6E6E73] outline-none transition-colors focus:border-white/25 disabled:cursor-not-allowed disabled:opacity-60"
+                            className={`h-9 w-full rounded-[9px] border bg-[#0B0B0D] px-3 text-xs text-[#F5F5F7] placeholder-[#6E6E73] outline-none transition-colors disabled:cursor-not-allowed disabled:opacity-60 ${
+                              customUrlInvalid
+                                ? "border-rose-400/50 focus:border-rose-400"
+                                : "border-white/[0.08] focus:border-white/25"
+                            }`}
                           />
+                          {customUrlInvalid && (
+                            <p role="alert" className="text-[11px] text-rose-400">
+                              Use a full http:// or https:// URL
+                            </p>
+                          )}
                         </div>
                       )}
                     </div>
@@ -680,16 +822,24 @@ export function SettingsWindow() {
                         </label>
                         <span
                           className={`inline-flex items-center gap-1.5 text-xs ${
-                            keySaved ? "text-emerald-400" : "text-[#8E8E93]"
+                            keyChecking
+                              ? "text-[#8E8E93]"
+                              : keySaved
+                                ? "text-emerald-400"
+                                : "text-[#8E8E93]"
                           }`}
                         >
                           <span
                             aria-hidden="true"
                             className={`h-1.5 w-1.5 rounded-full ${
-                              keySaved ? "bg-emerald-400" : "bg-zinc-600"
+                              keyChecking
+                                ? "bg-zinc-500"
+                                : keySaved
+                                  ? "bg-emerald-400"
+                                  : "bg-zinc-600"
                             }`}
                           />
-                          {keySaved ? "Key saved" : "Not set"}
+                          {keyChecking ? "Checking..." : keySaved ? "Key saved" : "Not set"}
                         </span>
                       </div>
 
@@ -705,11 +855,12 @@ export function SettingsWindow() {
                           }}
                           type="password"
                           autoComplete="off"
+                          spellCheck={false}
                           value={apiKeyInput}
                           onChange={(e) => {
                             setApiKeyInput(e.target.value);
                             setKeyFeedback(null);
-                            setConnTest({ status: "idle", message: null, latencyMs: null });
+                            resetConnTest();
                           }}
                           placeholder={
                             isLocalProvider
@@ -749,14 +900,26 @@ export function SettingsWindow() {
                       </div>
 
                       {keyFeedback && (
-                        <p
-                          role="status"
-                          className={`text-xs ${
+                        <div
+                          role={keyFeedback.kind === "error" ? "alert" : "status"}
+                          className={`flex items-start justify-between gap-2 text-xs ${
                             keyFeedback.kind === "ok" ? "text-emerald-400" : "text-rose-400"
                           }`}
                         >
-                          {keyFeedback.text}
-                        </p>
+                          <span className="min-w-0 flex-1 [overflow-wrap:anywhere]">
+                            {keyFeedback.text}
+                          </span>
+                          {keyFeedback.kind === "error" && (
+                            <button
+                              type="button"
+                              aria-label="Dismiss key error"
+                              onClick={() => setKeyFeedback(null)}
+                              className={`shrink-0 rounded p-0.5 text-rose-300/70 transition-colors hover:bg-white/[0.06] hover:text-rose-100 ${FOCUS_RING}`}
+                            >
+                              <HugeiconsIcon icon={Cancel01Icon} className="h-3.5 w-3.5" strokeWidth={1.6} />
+                            </button>
+                          )}
+                        </div>
                       )}
                     </div>
 
@@ -802,14 +965,24 @@ export function SettingsWindow() {
                       )}
 
                       {connTest.status === "error" && (
-                        <p className="min-w-0 flex-1 break-words text-xs text-rose-400">
-                          {connTest.message}
-                          {connTest.latencyMs !== null && (
-                            <span className="ml-2 text-[11px] tabular-nums text-[#8E8E93]">
-                              {connTest.latencyMs}ms
-                            </span>
-                          )}
-                        </p>
+                        <div role="alert" className="flex min-w-0 flex-1 items-start gap-2">
+                          <p className="min-w-0 flex-1 break-words text-xs text-rose-400">
+                            {connTest.message}
+                            {connTest.latencyMs !== null && (
+                              <span className="ml-2 text-[11px] tabular-nums text-[#8E8E93]">
+                                {connTest.latencyMs}ms
+                              </span>
+                            )}
+                          </p>
+                          <button
+                            type="button"
+                            aria-label="Dismiss connection error"
+                            onClick={resetConnTest}
+                            className={`shrink-0 rounded p-0.5 text-rose-300/70 transition-colors hover:bg-white/[0.06] hover:text-rose-100 ${FOCUS_RING}`}
+                          >
+                            <HugeiconsIcon icon={Cancel01Icon} className="h-3.5 w-3.5" strokeWidth={1.6} />
+                          </button>
+                        </div>
                       )}
                     </div>
                   </div>
@@ -855,7 +1028,7 @@ export function SettingsWindow() {
                             setDirty(true);
                             setSaveFeedback(null);
                           }}
-                          className="h-9 w-full rounded-[9px] border border-white/[0.08] bg-[#0B0B0D] px-3 py-2 text-xs text-[#F5F5F7] outline-none transition-colors focus:border-white/25"
+                          className={`h-9 w-full cursor-pointer rounded-[9px] border border-white/[0.08] bg-[#0B0B0D] px-3 py-2 text-xs text-[#F5F5F7] outline-none transition-colors focus:border-white/25 ${FOCUS_RING}`}
                         >
                           {STT_OPTIONS.map((opt) => (
                             <option
@@ -1010,14 +1183,24 @@ export function SettingsWindow() {
                         type="number"
                         min={1}
                         max={200}
-                        value={settings.max_steps}
+                        value={maxStepsDraft}
                         onChange={(e) => {
-                          setSettings((prev) => ({
-                            ...prev,
-                            max_steps: Number(e.target.value),
-                          }));
+                          const raw = e.target.value;
+                          setMaxStepsDraft(raw);
+                          const parsed = Number(raw);
+                          if (raw.trim() !== "" && Number.isFinite(parsed)) {
+                            setSettings((prev) => ({ ...prev, max_steps: parsed }));
+                          }
                           setDirty(true);
                           setSaveFeedback(null);
+                        }}
+                        onBlur={() => {
+                          const parsed = Number(maxStepsDraft);
+                          const clamped = Number.isFinite(parsed) && maxStepsDraft.trim() !== ""
+                            ? Math.max(1, Math.min(200, Math.round(parsed)))
+                            : DEFAULT_SETTINGS.max_steps;
+                          setMaxStepsDraft(String(clamped));
+                          setSettings((prev) => ({ ...prev, max_steps: clamped }));
                         }}
                         className="openfall-number h-9 w-24 shrink-0 rounded-[9px] border border-white/[0.08] bg-[#0B0B0D] px-3 text-right text-xs tabular-nums text-[#F5F5F7] outline-none transition-colors focus:border-white/25"
                       />
@@ -1038,8 +1221,12 @@ export function SettingsWindow() {
                       <div className="flex items-center gap-2">
                         <input
                           type="text"
+                          aria-label="New blocked window keyword"
                           value={newKeyword}
-                          onChange={(e) => setNewKeyword(e.target.value)}
+                          onChange={(e) => {
+                            setNewKeyword(e.target.value);
+                            if (keywordFeedback) setKeywordFeedback(null);
+                          }}
                           onKeyDown={handleKeywordKeyDown}
                           placeholder="Add keyword, e.g. 1Password or PayPal"
                           className="h-9 min-w-0 flex-1 rounded-[9px] border border-white/[0.08] bg-[#0B0B0D] px-3 text-xs text-[#F5F5F7] placeholder-[#6E6E73] outline-none transition-colors focus:border-white/25"
@@ -1055,7 +1242,17 @@ export function SettingsWindow() {
                         </button>
                       </div>
 
-                      {settings.blocked_window_keywords.length > 0 && (
+                      {keywordFeedback && (
+                        <p role="status" className="text-xs text-amber-400">
+                          {keywordFeedback}
+                        </p>
+                      )}
+
+                      {settings.blocked_window_keywords.length === 0 ? (
+                        <p className="text-xs text-[#7C7C82]">
+                          No custom keywords added yet.
+                        </p>
+                      ) : (
                         <div className="flex flex-wrap gap-1.5">
                           {settings.blocked_window_keywords.map((kw) => (
                             <span
@@ -1094,7 +1291,7 @@ export function SettingsWindow() {
             </div>
           </main>
 
-          {/* Translucent bottom action bar */}
+          {/* Bottom action bar */}
           <footer className="shrink-0 border-t border-white/[0.06] bg-[#0E0E10] px-6 py-3">
             <div className="mx-auto flex w-full max-w-[600px] items-center justify-between gap-3 [overflow-wrap:anywhere]">
               <div className="flex min-w-0 items-center gap-3">
@@ -1117,13 +1314,27 @@ export function SettingsWindow() {
                   </span>
                 )}
                 {saveFeedback && (
-                  <span
-                    className={`text-xs ${
+                  <div
+                    role={saveFeedback.kind === "error" ? "alert" : "status"}
+                    className={`inline-flex min-w-0 items-center gap-1.5 text-xs ${
                       saveFeedback.kind === "ok" ? "text-emerald-400" : "text-rose-400"
                     }`}
                   >
-                    {saveFeedback.text}
-                  </span>
+                    {saveFeedback.kind === "ok" && (
+                      <HugeiconsIcon icon={Tick02Icon} className="h-3.5 w-3.5 shrink-0" strokeWidth={2} />
+                    )}
+                    <span className="min-w-0 [overflow-wrap:anywhere]">{saveFeedback.text}</span>
+                    {saveFeedback.kind === "error" && (
+                      <button
+                        type="button"
+                        aria-label="Dismiss save error"
+                        onClick={() => setSaveFeedback(null)}
+                        className={`shrink-0 rounded p-0.5 text-rose-300/70 transition-colors hover:bg-white/[0.06] hover:text-rose-100 ${FOCUS_RING}`}
+                      >
+                        <HugeiconsIcon icon={Cancel01Icon} className="h-3.5 w-3.5" strokeWidth={1.6} />
+                      </button>
+                    )}
+                  </div>
                 )}
                 {!dirty && !saveFeedback && (
                   <span className="hidden text-xs text-[#7C7C82] sm:inline">

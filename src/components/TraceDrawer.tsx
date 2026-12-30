@@ -19,6 +19,7 @@ function formatRelativeTime(timestampMs: number, nowMs: number): string {
 
 export function TraceDrawer({ running, steps, onClear }: TraceDrawerProps) {
   const [nowMs, setNowMs] = useState(() => Date.now());
+  const [atBottom, setAtBottom] = useState(true);
   const listRef = useRef<HTMLOListElement | null>(null);
 
   const followLatest = useRef(true);
@@ -32,12 +33,29 @@ export function TraceDrawer({ running, steps, onClear }: TraceDrawerProps) {
 
   useEffect(() => {
     const list = listRef.current;
-    if (!list) followLatest.current = true;
-    else if (followLatest.current) list.scrollTop = list.scrollHeight;
+    if (!list) {
+      followLatest.current = true;
+      setAtBottom(true);
+    } else if (followLatest.current) {
+      list.scrollTop = list.scrollHeight;
+      setAtBottom(true);
+    }
   }, [steps]);
 
+  function jumpToLatest() {
+    const list = listRef.current;
+    if (!list) return;
+    followLatest.current = true;
+    list.scrollTop = list.scrollHeight;
+    setAtBottom(true);
+  }
+
   return (
-    <div className="openfall-floating animate-sheet-in w-full overflow-hidden rounded-2xl border border-white/[0.11] bg-[#141416]">
+    <div
+      role="region"
+      aria-label="Action trace"
+      className="openfall-floating animate-sheet-in w-full overflow-hidden rounded-2xl border border-white/[0.11] bg-[#141416]"
+    >
       <div className="flex items-center justify-between border-b border-white/[0.06] px-4 py-2.5">
         <div className="flex items-center gap-2 text-xs">
           <span className="font-medium text-[#F5F5F7]">Action trace</span>
@@ -46,15 +64,30 @@ export function TraceDrawer({ running, steps, onClear }: TraceDrawerProps) {
           </span>
         </div>
 
-        <button
-          type="button"
-          onClick={onClear}
-          disabled={running || steps.length === 0}
-          title="Clear trace and reset agent history"
-          className="rounded-md px-2 py-1 text-xs text-[#A1A1A6] transition-colors hover:bg-white/[0.05] hover:text-[#F5F5F7] focus-visible:outline focus-visible:outline-1 focus-visible:outline-white/25 disabled:pointer-events-none disabled:opacity-40"
-        >
-          Clear
-        </button>
+        <div className="flex items-center gap-1">
+          {steps.length > 0 && !atBottom && (
+            <button
+              type="button"
+              onClick={jumpToLatest}
+              className="rounded-md px-2 py-1 text-xs text-sky-400 transition-colors hover:bg-white/[0.05] hover:text-sky-300 focus-visible:outline focus-visible:outline-1 focus-visible:outline-white/25"
+            >
+              Latest
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={onClear}
+            disabled={running || steps.length === 0}
+            title={
+              running
+                ? "Stop the current task before clearing trace"
+                : "Clear trace and reset agent history"
+            }
+            className="rounded-md px-2 py-1 text-xs text-[#A1A1A6] transition-colors hover:bg-white/[0.05] hover:text-[#F5F5F7] focus-visible:outline focus-visible:outline-1 focus-visible:outline-white/25 disabled:pointer-events-none disabled:opacity-40"
+          >
+            Clear
+          </button>
+        </div>
       </div>
 
       {steps.length === 0 ? (
@@ -70,9 +103,11 @@ export function TraceDrawer({ running, steps, onClear }: TraceDrawerProps) {
           tabIndex={0}
           aria-label="Action history"
           onScroll={({ currentTarget: list }) => {
-            followLatest.current = list.scrollHeight - list.clientHeight - list.scrollTop < 8;
+            const nearBottom = list.scrollHeight - list.clientHeight - list.scrollTop < 8;
+            followLatest.current = nearBottom;
+            setAtBottom(nearBottom);
           }}
-          className="openfall-scroll max-h-48 divide-y divide-white/[0.05] overflow-y-auto"
+          className="openfall-scroll max-h-48 divide-y divide-white/[0.05] overflow-y-auto focus-visible:outline focus-visible:outline-1 focus-visible:outline-inset focus-visible:outline-white/20"
         >
           {steps.map((item, idx) => (
             <li
@@ -87,7 +122,10 @@ export function TraceDrawer({ running, steps, onClear }: TraceDrawerProps) {
                   <span className="truncate text-xs font-medium text-[#F5F5F7]">
                     {item.action_label}
                   </span>
-                  <span className="shrink-0 text-[11px] tabular-nums text-[#8E8E93]">
+                  <span
+                    className="shrink-0 text-[11px] tabular-nums text-[#8E8E93]"
+                    title={new Date(item.timestamp_ms).toLocaleTimeString()}
+                  >
                     {formatRelativeTime(item.timestamp_ms, nowMs)}
                   </span>
                 </div>

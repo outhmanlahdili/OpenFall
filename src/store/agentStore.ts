@@ -30,6 +30,7 @@ interface AgentStoreState {
   overlayActive: boolean;
   traceOpen: boolean;
   dismissedError: string | null;
+  voiceTranscriptSeq: number;
 
   setStatus: (status: AgentStatus) => void;
   addStep: (step: StepRecord) => void;
@@ -60,6 +61,7 @@ export const useAgentStore = create<AgentStoreState>((set, get) => ({
   overlayActive: false,
   traceOpen: false,
   dismissedError: null,
+  voiceTranscriptSeq: 0,
 
   setStatus: (status) =>
     set((state) => {
@@ -98,7 +100,14 @@ export const useAgentStore = create<AgentStoreState>((set, get) => ({
   },
 
   setPendingConfirm: (pendingConfirm) => set({ pendingConfirm }),
-  setVoice: (voice) => set({ voice }),
+  setVoice: (voice) =>
+    set((state) => ({
+      voice,
+      voiceTranscriptSeq:
+        voice.state === "idle" && voice.transcript && voice.transcript.trim().length > 0
+          ? state.voiceTranscriptSeq + 1
+          : state.voiceTranscriptSeq,
+    })),
   setSettings: (settings) => set({ settings }),
   setPresets: (presets) => set({ presets }),
   setOverlayActive: (overlayActive) => set({ overlayActive }),
@@ -115,7 +124,11 @@ export const useAgentStore = create<AgentStoreState>((set, get) => ({
       listProviderPresets(),
     ]);
 
-    if (get().status === before.status && statusResult.status === "fulfilled") {
+    if (
+      get().status === before.status &&
+      get().pendingConfirm === before.pendingConfirm &&
+      statusResult.status === "fulfilled"
+    ) {
       get().setStatus(statusResult.value);
     }
     if (get().settings === before.settings && settingsResult.status === "fulfilled") {

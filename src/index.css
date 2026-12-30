@@ -257,13 +257,15 @@
   *, *::before, *::after {
     transition-duration: 0s !important;
     animation-duration: 0s !important;
+    scroll-behavior: auto !important;
   }
   .animate-fade-in-up,
   .animate-sheet-in,
   .animate-pop-in,
   .animate-live-dot,
   .animate-ripple-out,
-  .animate-label-pop {
+  .animate-label-pop,
+  .animate-spin {
     animation: none;
   }
   .animate-ripple-out {

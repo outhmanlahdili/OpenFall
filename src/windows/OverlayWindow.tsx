@@ -9,6 +9,7 @@ interface ClickRipple {
 }
 
 const RIPPLE_TTL_MS = 640;
+const MAX_ACTIVE_RIPPLES = 12;
 
 export function OverlayWindow() {
   const [active, setActive] = useState(false);
@@ -47,17 +48,23 @@ export function OverlayWindow() {
 
     register(
       onEvent("overlay:ripple", (payload) => {
-        const dpr = window.devicePixelRatio || 1;
+        const dpr = window.devicePixelRatio > 0 ? window.devicePixelRatio : 1;
+        const x = payload.x / dpr;
+        const y = payload.y / dpr;
+        if (!Number.isFinite(x) || !Number.isFinite(y)) return;
         const id = nextIdRef.current++;
-        setRipples((prev) => [
-          ...prev,
-          {
-            id,
-            x: payload.x / dpr,
-            y: payload.y / dpr,
-            label: payload.label ?? null,
-          },
-        ]);
+        setRipples((prev) => {
+          const next = [
+            ...prev,
+            {
+              id,
+              x,
+              y,
+              label: payload.label ?? null,
+            },
+          ];
+          return next.length > MAX_ACTIVE_RIPPLES ? next.slice(-MAX_ACTIVE_RIPPLES) : next;
+        });
 
         const timerId = window.setTimeout(() => {
           timersRef.current.delete(timerId);
@@ -81,7 +88,7 @@ export function OverlayWindow() {
   }, []);
 
   return (
-    <div className="pointer-events-none fixed inset-0 overflow-hidden select-none">
+    <div aria-hidden="true" className="pointer-events-none fixed inset-0 overflow-hidden select-none">
       {/* Perimeter hairline when agent is active */}
       <div
         className={`fixed inset-0 border-[1.5px] border-sky-400/50 transition-opacity duration-200 ${
@@ -106,7 +113,7 @@ export function OverlayWindow() {
                 left: `clamp(min(128px, 50vw), ${ripple.x}px, max(50vw, 100vw - 128px))`,
                 top: ripple.y < 40 ? ripple.y + 14 : ripple.y - 28,
               }}
-              className="animate-label-pop fixed max-w-[min(240px,90vw)] truncate rounded-lg border border-white/[0.12] bg-[#131316] px-2.5 py-1 text-[11px] font-medium text-[#F5F5F7] shadow-[inset_0_1px_0_rgba(255,255,255,0.1),0_4px_12px_rgba(0,0,0,0.48)]"
+              className="animate-label-pop openfall-floating fixed max-w-[min(240px,90vw)] truncate rounded-lg border border-white/[0.12] bg-[#131316] px-2.5 py-1 text-[11px] font-medium text-[#F5F5F7]"
             >
               {ripple.label}
             </span>
