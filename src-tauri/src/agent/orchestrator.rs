@@ -259,6 +259,7 @@ impl AgentOrchestrator {
         };
 
         let mut loop_detector = LoopDetector::new();
+        let goal_lower = prompt.to_lowercase();
         let mut stuck_hint: Option<String> = None;
         let mut allow_task_risk = false;
         let mut executed_actions: u32 = 0;
@@ -367,6 +368,11 @@ impl AgentOrchestrator {
                 break;
             }
 
+            if let Some(reason) = loop_detector.stall_reason() {
+                self.record_step(env.as_ref(), step, &AgentAction::Fail { reason: reason.into() });
+                return Err(self.finish_error(env.as_ref(), reason.into()));
+            }
+
             if loop_detector.would_repeat_without_progress(&action) {
                 return Err(self.finish_error(
                     env.as_ref(),
@@ -469,7 +475,7 @@ impl AgentOrchestrator {
             };
 
             self.record_step_with_change(env.as_ref(), step, &action, next_observed.changed);
-            stuck_hint = loop_detector.record_and_check(&action, next_observed.changed);
+            stuck_hint = loop_detector.observe_transition(&action, &goal_lower, &observed, &next_observed);
             if executed_actions == max_steps {
                 stuck_hint = Some("Action limit reached. Verify the full goal now. Return done if satisfied, otherwise fail with what remains.".into());
             }
@@ -881,6 +887,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stops_different_clicks_despite_hover_changes() {
+        let orch = AgentOrchestrator::new();
+        let actions = (1..=10).map(|i| AgentAction::ClickXy { x: i * 80, y: 350 }).collect();
+        let provider = Arc::new(MockProvider::new(actions));
+        let env = Arc::new(MockEnv::new().with_changed_seq(vec![true; 12]));
+        let result = orch.run_task(
+            "Open refresh rate".into(), provider.clone(), env.clone(), "test".into(),
+            "test".into(), false, 70, 25,
+        ).await;
+        assert!(result.unwrap_err().contains("six clicks"));
+        assert_eq!(env.executed.lock().unwrap().len(), 6);
+        assert_eq!(orch.history().last().unwrap().action_label, "fail");
+        assert!(provider.seen_hints()[2].as_deref().unwrap().contains("Settings search"));
+    }
+
+    #[tokio::test]
     async fn blocks_fourth_unchanged_click_and_over_budget_actions() {
         for (limit, expected) in [(1, 1), (10, 3)] {
             let orch = AgentOrchestrator::new();
@@ -928,7 +950,7 @@ mod tests {
         assert_eq!(hints.len(), 4);
         assert!(hints[0].is_none());
         assert!(hints[1].is_none());
-        assert!(hints[2].is_none());
+        assert!(hints[2].as_deref().unwrap().contains("Stop guessing"));
         assert!(hints[3].as_deref().unwrap().contains("click_element:1"));
     }
 

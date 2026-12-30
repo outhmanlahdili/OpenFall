@@ -1,6 +1,8 @@
 use super::{build_raw_capture, current_timestamp_ms, CapturedFrame, RawScreenCapture};
 use std::mem::size_of;
 use std::sync::Once;
+use windows::Win32::Foundation::HWND;
+use windows::Win32::UI::WindowsAndMessaging::{SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE, WDA_NONE};
 use windows::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits,
     ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP, HDC,
@@ -101,10 +103,30 @@ fn foreground_window_title() -> String {
     }
 }
 
+// Scope exclusion to the actual desktop copy, not resizing, UIA or inference.
+struct PillExclusion(HWND);
+
+impl Drop for PillExclusion {
+    fn drop(&mut self) {
+        if unsafe { SetWindowDisplayAffinity(self.0, WDA_NONE) }.is_err() {
+            tracing::warn!("Could not restore command bar capture visibility");
+        }
+    }
+}
+
 pub(crate) fn capture_raw_screen(
     prev_sample: Option<&[u8]>,
     max_width: u32,
     diff_threshold: f32,
+) -> Result<RawScreenCapture, String> {
+    capture_agent_screen(prev_sample, max_width, diff_threshold, HWND::default())
+}
+
+pub(crate) fn capture_agent_screen(
+    prev_sample: Option<&[u8]>,
+    max_width: u32,
+    diff_threshold: f32,
+    pill: HWND,
 ) -> Result<RawScreenCapture, String> {
     ensure_dpi_aware();
     let (width, height) = get_screen_dimensions();
@@ -148,8 +170,17 @@ pub(crate) fn capture_raw_screen(
             previous: prev_obj,
         };
 
+        let exclusion = if pill.is_invalid() {
+            None
+        } else {
+            SetWindowDisplayAffinity(pill, WDA_EXCLUDEFROMCAPTURE)
+                .map_err(|_| "Could not exclude OpenFall from the agent screenshot.")?;
+            Some(PillExclusion(pill))
+        };
         BitBlt(mem_dc.0, 0, 0, w_i32, h_i32, Some(screen_dc.0), 0, 0, SRCCOPY)
             .map_err(|e| format!("BitBlt failed: {e}"))?;
+
+        drop(exclusion);
 
         // Deselect bitmap before calling GetDIBits per Win32 documentation.
         drop(selected);

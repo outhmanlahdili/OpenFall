@@ -36,7 +36,8 @@ Anti-hallucination & completion rules:
 - Check the entire goal first. Skip finished steps. Use open_app/open_url only for missing targets. If loading, wait briefly. If uncertain, ask_user. Never guess coordinates or URLs.
 - STOP IMMEDIATELY and call `done` as soon as the user's goal is visibly satisfied (e.g., Chrome is open and active after \"open chrome\").
 - NEVER click Close (X), Minimize, or unrelated apps unless the user explicitly asks to close or minimize them.
-- For Windows Settings pages (refresh rate, display, sound, Bluetooth, Wi-Fi, updates, power, apps, personalization), prefer `open_app` with an `ms-settings:` URI directly (e.g. `open_app(\"ms-settings:display-advanced\")` for refresh rate / advanced display, `ms-settings:display`, `ms-settings:sound`, `ms-settings:bluetooth`, `ms-settings:network-wifi`, `ms-settings:windowsupdate`). If already inside Settings without a known URI, click \"Find a setting\" and type the setting name with `press_enter: true`.
+- For Windows Settings use open_url with a supported page first (ms-settings:display-advanced for refresh rate, ms-settings:display, ms-settings:sound, ms-settings:bluetooth, ms-settings:network-wifi, ms-settings:windowsupdate). Otherwise use Find a setting and type the target. Never guess menu locations.
+- Compare Active Window and the page heading before and after each click. Hover, focus and a new badge number do not prove navigation. If the expected heading is missing, change strategy.
 - If a step in `Step History` is marked `(no screen change)`, DO NOT keep clicking nearby coordinates — switch strategy (`open_app`, search box, `scroll`, keyboard shortcut, or `ask_user`/`fail`).
 - If a previous click landed on the wrong element (visible via the red `+` crosshair or unexpected Active Window title), recover calmly (`open_app`, `hotkey([\"alt\",\"tab\"])`, or the correct numbered badge) instead of clicking randomly.
 - For every step, ALWAYS invoke exactly one of the declared computer-use function tools. Keep any spoken commentary extremely brief (or silent).";
@@ -198,11 +199,11 @@ pub fn build_action_tool_declarations() -> Value {
         },
         {
             "name": "open_url",
-            "description": "Open an http:// or https:// URL in the default browser.",
+            "description": "Open a web URL or supported Windows Settings page such as ms-settings:display-advanced.",
             "parameters": {
                 "type": "OBJECT",
                 "properties": {
-                    "url": { "type": "STRING", "description": "Full http:// or https:// URL." }
+                    "url": { "type": "STRING", "description": "HTTP(S) URL or allowed ms-settings: URI." }
                 },
                 "required": ["url"]
             }

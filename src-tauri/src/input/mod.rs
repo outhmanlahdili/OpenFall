@@ -229,15 +229,25 @@ pub fn hotkey(keys: &[String]) -> Result<(), String> {
     }
 }
 
-/// Validates that a URL uses an allowed web scheme (`http://` or `https://`).
+/// Web URLs and a closed set of Windows Settings pages. Never accept URI parameters.
 pub fn validate_open_url(url: &str) -> Result<String, String> {
     let trimmed = url.trim();
     if trimmed.is_empty() {
         return Err("URL must not be empty".into());
     }
     let lower = trimmed.to_ascii_lowercase();
+    if let Some(page) = lower.strip_prefix("ms-settings:") {
+        if trimmed == url && matches!(page,
+            "" | "display" | "display-advanced" | "sound" | "bluetooth" | "network-wifi"
+            | "windowsupdate" | "powersleep" | "appsfeatures" | "personalization"
+            | "mousetouchpad" | "typing" | "privacy" | "storagesense" | "about"
+        ) {
+            return Ok(lower);
+        }
+        return Err("Unsupported Settings page. Use Find a setting instead.".into());
+    }
     if !(lower.starts_with("https://") || lower.starts_with("http://")) {
-        return Err("Only http:// and https:// URLs are allowed".into());
+        return Err("Use an HTTP(S) URL or a supported ms-settings: page".into());
     }
     if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return Err("URL contains invalid whitespace or control characters".into());
@@ -298,16 +308,8 @@ pub fn resolve_app_target(name: &str) -> Result<(String, Vec<String>), String> {
         "word" | "microsoft word" => ("winword.exe", vec![]),
         "excel" | "microsoft excel" => ("excel.exe", vec![]),
         _ => {
-            // Allow safe `ms-settings:<page>` deep links (lowercase letters, digits, hyphens).
-            if let Some(page) = lower.strip_prefix("ms-settings:") {
-                let is_safe_page = page.len() <= 64
-                    && page
-                        .chars()
-                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
-                if is_safe_page {
-                    return Ok((format!("ms-settings:{page}"), Vec::new()));
-                }
-                return Err(format!("Unsafe or unsupported settings URI: '{trimmed}'"));
+            if lower.starts_with("ms-settings:") {
+                return Ok((validate_open_url(name)?, Vec::new()));
             }
             // Allow safe alphanumeric executable / protocol names with no shell metacharacters.
             let is_safe = trimmed.len() <= 64
@@ -436,6 +438,21 @@ mod tests {
         );
         assert_eq!(physical_to_absolute_mouse(-50, 5000, 1920, 1080), (0, 65535));
         assert_eq!(physical_to_absolute_mouse(100, 100, 1, 1), (0, 0));
+    }
+
+    #[test]
+    fn only_known_settings_pages_can_be_launched() {
+        for uri in ["ms-settings:display", "ms-settings:display-advanced", "ms-settings:sound"] {
+            assert_eq!(validate_open_url(uri).unwrap(), uri);
+            assert_eq!(resolve_app_target(uri).unwrap().0, uri);
+        }
+        for suffix in ["unknown", "display&calc", "display|cmd", "display;cmd", "display\n",
+            "display%26cmd", "display?x=y", "//display", "https://example.org", "sound:other",
+            "display#foo", "display^", "display ", "display/../sound"] {
+            let uri = format!("ms-settings:{suffix}");
+            assert!(validate_open_url(&uri).is_err());
+            assert!(resolve_app_target(&uri).is_err());
+        }
     }
 
     #[test]

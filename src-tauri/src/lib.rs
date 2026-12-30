@@ -18,7 +18,7 @@ use audio::{
     classify_voice_intent, SttProvider, VoiceController, VoiceIntent, VoiceState,
     DEFAULT_GEMINI_BASE_URL, DEFAULT_GROQ_MODEL,
 };
-use capture::{capture_raw_screen, normalized_to_physical, physical_to_normalized};
+use capture::{normalized_to_physical, physical_to_normalized};
 use input::MouseButton;
 use providers::{build_provider, default_presets, GeminiLiveProvider, ProviderPreset, VisionProvider};
 use safety::{is_high_risk_action, SafetyWatchdog};
@@ -28,7 +28,7 @@ use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton as TrayMouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
-use uia::{capture_foreground_elements, UiElement};
+use uia::UiElement;
 
 #[derive(Debug, Clone, Serialize)]
 struct OverlayActivePayload {
@@ -61,6 +61,7 @@ pub struct AppState {
 }
 
 struct WindowsAgentEnv {
+    goal: String,
     observed_view: Mutex<(usize, u32, u32)>,
     app: AppHandle,
     settings_store: SettingsStore,
@@ -93,7 +94,16 @@ impl WindowsAgentEnv {
             .and_then(|g| g.clone());
 
         let foreground = capture::foreground_id();
-        let mut raw = capture_raw_screen(prev.as_deref(), 1024, 0.02)?;
+        let width = if uia::is_settings_goal(&self.goal) { 1440 } else { 1024 };
+        #[cfg(windows)]
+        let mut raw = {
+            let pill = self.app.get_webview_window("pill")
+                .ok_or("Cannot exclude the command bar from capture.")?;
+            let hwnd = pill.hwnd().map_err(|e| e.to_string())?;
+            capture::capture_agent_screen(prev.as_deref(), width, 0.02, hwnd)?
+        };
+        #[cfg(not(windows))]
+        let mut raw = capture::capture_raw_screen(prev.as_deref(), width, 0.02)?;
         let settings = self.settings_store.load();
         if let Some(kw) =
             safety::check_sensitive_window(&raw.foreground_title, &settings.blocked_window_keywords)
@@ -106,7 +116,7 @@ impl WindowsAgentEnv {
             ));
         }
 
-        let elements = capture_foreground_elements(raw.width, raw.height, 90)
+        let elements = uia::capture_for_goal(raw.width, raw.height, 96, &self.goal)
             .unwrap_or_default();
 
         if foreground != capture::foreground_id()
@@ -139,21 +149,36 @@ impl WindowsAgentEnv {
         }))
     }
 
-    fn wait_for_foreground_change(&self, prev_fg: usize, max_wait_ms: u64, settle_ms: u64) {
-        let mut waited = 0u64;
-        while waited < max_wait_ms && !self.is_aborted() {
-            if capture::foreground_id() != prev_fg {
+    fn settle(&self, foreground: usize, timeout_ms: u64, stable_ms: u64) {
+        let started = Instant::now();
+        let mut last = foreground;
+        let mut changed_at = None;
+        while !self.is_aborted() {
+            let current = capture::foreground_id();
+            if current != last {
+                changed_at = Some(Instant::now());
+                last = current;
+            }
+            if started.elapsed() >= Duration::from_millis(timeout_ms)
+                || changed_at.is_some_and(|t| t.elapsed() >= Duration::from_millis(stable_ms))
+            {
                 break;
             }
-            std::thread::sleep(Duration::from_millis(50));
-            waited += 50;
+            std::thread::sleep(Duration::from_millis(20));
         }
-        let mut remaining = settle_ms;
-        while remaining > 0 && !self.is_aborted() {
-            let slice = remaining.min(50);
-            std::thread::sleep(Duration::from_millis(slice));
-            remaining -= slice;
+    }
+
+    fn check_pill_hit(&self, x: i32, y: i32) -> Result<(), String> {
+        if let Some(pill) = self.app.get_webview_window("pill") {
+            if pill.is_visible().map_err(|e| e.to_string())? {
+                let pos = pill.outer_position().map_err(|e| e.to_string())?;
+                let size = pill.outer_size().map_err(|e| e.to_string())?;
+                if ((x - pos.x) as u32) < size.width && ((y - pos.y) as u32) < size.height {
+                    return Err("Target is behind OpenFall. Move the command bar and retry.".into());
+                }
+            }
         }
+        Ok(())
     }
 }
 
@@ -207,9 +232,10 @@ impl AgentEnvironment for WindowsAgentEnv {
                     MouseButton::Left
                 };
                 let double = matches!(action, AgentAction::DoubleClickXy { .. });
+                self.check_pill_hit(x, y)?;
                 input::click_at_cursor(x, y, button, double)?;
                 tracing::info!(w, h, x, y, "Verified physical click");
-                std::thread::sleep(Duration::from_millis(160));
+                self.settle(view.0, 120, 60);
                 Ok(Some((x, y)))
             }
             AgentAction::TypeText { text, press_enter } => {
@@ -220,25 +246,25 @@ impl AgentEnvironment for WindowsAgentEnv {
                         return Err("Text entered, but focus changed or the task stopped. Enter was cancelled.".into());
                     }
                     input::press_key("enter")?;
-                    std::thread::sleep(Duration::from_millis(180));
+                    self.settle(view.0, 180, 80);
                 } else {
-                    std::thread::sleep(Duration::from_millis(80));
+                    self.settle(view.0, 80, 40);
                 }
                 Ok(None)
             }
             AgentAction::PressKey { key } => {
                 input::press_key(key)?;
-                std::thread::sleep(Duration::from_millis(160));
+                self.settle(view.0, 120, 60);
                 Ok(None)
             }
             AgentAction::Hotkey { keys } => {
                 input::hotkey(keys)?;
-                std::thread::sleep(Duration::from_millis(160));
+                self.settle(view.0, 120, 60);
                 Ok(None)
             }
             AgentAction::Scroll { delta_y } => {
                 input::scroll(*delta_y)?;
-                std::thread::sleep(Duration::from_millis(120));
+                self.settle(view.0, 120, 60);
                 Ok(None)
             }
             AgentAction::Drag {
@@ -249,18 +275,20 @@ impl AgentEnvironment for WindowsAgentEnv {
             } => {
                 let (fx, fy) = normalized_to_physical(*from_x, *from_y, w, h);
                 let (tx, ty) = normalized_to_physical(*to_x, *to_y, w, h);
+                self.check_pill_hit(fx, fy)?;
+                self.check_pill_hit(tx, ty)?;
                 input::drag(fx, fy, tx, ty, speed_percent)?;
-                std::thread::sleep(Duration::from_millis(120));
+                self.settle(view.0, 120, 60);
                 Ok(Some((tx, ty)))
             }
             AgentAction::OpenApp { name } => {
                 input::open_app(name)?;
-                self.wait_for_foreground_change(view.0, 1000, 220);
+                self.settle(view.0, 1200, 180);
                 Ok(None)
             }
             AgentAction::OpenUrl { url } => {
                 input::open_url(url)?;
-                self.wait_for_foreground_change(view.0, 1000, 220);
+                self.settle(view.0, 1200, 180);
                 Ok(None)
             }
             AgentAction::Wait { ms } => {
@@ -670,6 +698,7 @@ async fn start_task(
     }
 
     let env = Arc::new(WindowsAgentEnv {
+        goal: trimmed.to_lowercase(),
         observed_view: Mutex::default(),
         app: app.clone(),
         settings_store: state.settings_store.clone(),

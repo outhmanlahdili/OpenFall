@@ -1,9 +1,35 @@
-use crate::agent::AgentAction;
-use std::collections::VecDeque;
+use crate::agent::{AgentAction, ObservedScreen};
+use std::collections::{BTreeSet, VecDeque};
 
 const DEFAULT_HISTORY_CAP: usize = 12;
 const REPEAT_THRESHOLD: usize = 3;
 const STALL_NO_CHANGE_THRESHOLD: usize = 6;
+const STALLED_CLICK_LIMIT: usize = 6;
+const SETTINGS_STEP_LIMIT: usize = 8;
+
+#[derive(Clone, Debug)]
+struct Page {
+    title: String,
+    controls: BTreeSet<(String, String)>,
+}
+
+impl Page {
+    fn from_screen(screen: &ObservedScreen) -> Self {
+        // Ignore badges, focus, hover geometry and the taskbar clock.
+        let controls = screen.elements.iter()
+            .filter(|e| e.bounds[1] < 930 && !e.name.is_empty())
+            .map(|e| (e.role.clone(), e.name.clone()))
+            .collect();
+        Self { title: screen.foreground_title.clone(), controls }
+    }
+
+    fn resembles(&self, other: &Self) -> bool {
+        let size = self.controls.len().max(other.controls.len());
+        self.title == other.title
+            && self.controls.symmetric_difference(&other.controls).count() <= size / 4
+    }
+}
+
 const XY_BUCKET_SIZE: u32 = 25;
 
 /// Quantizes `click_xy` / `double_click_xy` / `right_click_xy` to a 25-unit grid
@@ -29,6 +55,9 @@ fn action_bucket_signature(action: &AgentAction) -> String {
 pub struct LoopDetector {
     history: VecDeque<(String, bool)>,
     cap: usize,
+    pages: VecDeque<Page>,
+    stalled_clicks: usize,
+    stalled_settings_steps: usize,
 }
 
 impl Default for LoopDetector {
@@ -44,6 +73,9 @@ impl LoopDetector {
 
     pub fn with_capacity(cap: usize) -> Self {
         Self {
+            pages: VecDeque::new(),
+            stalled_clicks: 0,
+            stalled_settings_steps: 0,
             history: VecDeque::with_capacity(cap.max(REPEAT_THRESHOLD)),
             cap: cap.max(REPEAT_THRESHOLD),
         }
@@ -51,6 +83,9 @@ impl LoopDetector {
 
     pub fn reset(&mut self) {
         self.history.clear();
+        self.pages.clear();
+        self.stalled_settings_steps = 0;
+        self.stalled_clicks = 0;
     }
 
     pub fn len(&self) -> usize {
@@ -61,8 +96,71 @@ impl LoopDetector {
         self.history.is_empty()
     }
 
+    pub(super) fn stall_reason(&self) -> Option<&'static str> {
+        if self.stalled_clicks >= STALLED_CLICK_LIMIT {
+            Some("Stopped after six clicks without confirmed progress. Open the target section or specify the control to use.")
+        } else if self.stalled_settings_steps >= SETTINGS_STEP_LIMIT {
+            Some("Stopped after eight steps without locating a new Settings target. Specify the page or control to use.")
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn observe_transition(
+        &mut self,
+        action: &AgentAction,
+        goal: &str,
+        before: &ObservedScreen,
+        after: &ObservedScreen,
+    ) -> Option<String> {
+        if self.pages.is_empty() {
+            self.pages.push_back(Page::from_screen(before));
+        }
+        let page = Page::from_screen(after);
+        let new_page = !self.pages.iter().any(|old| old.resembles(&page));
+        // Navigating to unrelated Settings panes can replace every control.
+        // Only credit a previously unseen target label for Settings navigation.
+        let settings = crate::uia::is_settings_goal(goal);
+        let progress = if settings {
+            after.elements.iter().any(|el| {
+                el.bounds[1] < 930 && crate::uia::priority(el, goal) == 0
+                    && self.pages.iter().all(|old| !old.controls.iter().any(|(_, name)| name == &el.name))
+            })
+        } else {
+            new_page
+        };
+        if new_page || progress {
+            if self.pages.len() >= self.cap {
+                self.pages.pop_front();
+            }
+            self.pages.push_back(page);
+        }
+        if settings && !progress {
+            self.stalled_settings_steps += 1;
+        }
+        if progress {
+            self.stalled_settings_steps = 0;
+            self.stalled_clicks = 0;
+        } else if matches!(action, AgentAction::ClickElement { .. } | AgentAction::ClickXy { .. }
+            | AgentAction::DoubleClickXy { .. } | AgentAction::RightClickXy { .. }) {
+            self.stalled_clicks += 1;
+        }
+        let hint = self.record_and_check(action, after.changed || new_page);
+        if self.stall_reason().is_some() {
+            return Some("Navigation limit reached. Return done only if the full goal is visible, otherwise ask_user or fail. No more actions.".into());
+        }
+        if self.stalled_clicks >= 2 || self.stalled_settings_steps >= 3 {
+            let recovery = "No progress toward the target confirmed. Stop guessing clicks. Compare the page heading with the goal. If satisfied return done. Otherwise use Settings search, Ctrl+F where supported, Tab or scroll in the relevant pane. If unsure ask_user or fail.";
+            return Some(match hint {
+                Some(h) => format!("{h} {recovery}"),
+                None => recovery.into(),
+            });
+        }
+        hint
+    }
+
     pub fn would_repeat_without_progress(&self, action: &AgentAction) -> bool {
-        // Stop thrashing across random coordinates/elements after 5 consecutive
+        // Stop thrashing across random coordinates/elements after six consecutive
         // non-wait actions produce zero visible screen change.
         if !matches!(action, AgentAction::Wait { .. }) {
             let mut unchanged_non_waits = 0usize;
@@ -127,6 +225,42 @@ impl LoopDetector {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settings_progress_requires_new_relevant_controls() {
+        let mut detector = LoopDetector::new();
+        let goal = "open refresh rate in settings";
+        let screen = |id: u32, label: &str| ObservedScreen {
+            width: 1920, height: 1080, jpeg_base64: String::new(),
+            foreground_title: "Settings".into(), changed: true,
+            elements: vec![crate::uia::UiElement {
+                id, name: label.into(), role: "hyperlink".into(), value: None,
+                bounds: [10, 10, 200, 50],
+            }],
+        };
+        let mut before = screen(1, "Home");
+        for (i, label) in ["Sound", "Bluetooth", "Apps", "Sound", "Network"].iter().enumerate() {
+            let after = screen(i as u32 + 2, label);
+            detector.observe_transition(&AgentAction::ClickElement { id: before.elements[0].id },
+                goal, &before, &after);
+            before = after;
+        }
+        assert_eq!(detector.stalled_clicks, 5);
+        let target = screen(8, "Advanced display");
+        detector.observe_transition(&AgentAction::Scroll { delta_y: -360 }, goal, &before, &target);
+        assert_eq!(detector.stalled_clicks, 0);
+        let renumbered = screen(12, "Advanced display");
+        detector.observe_transition(&AgentAction::ClickElement { id: 8 }, goal, &target, &renumbered);
+        assert_eq!(detector.stalled_clicks, 1);
+        assert!(detector.stall_reason().is_none());
+        for i in 1..SETTINGS_STEP_LIMIT {
+            detector.observe_transition(&AgentAction::Wait { ms: i as u64 * 100 },
+                goal, &renumbered, &renumbered);
+        }
+        assert!(detector.stall_reason().unwrap().contains("eight steps"));
+        detector.reset();
+        assert!(detector.stall_reason().is_none());
+    }
 
     #[test]
     fn stops_alternating_cycles_only_without_progress() {

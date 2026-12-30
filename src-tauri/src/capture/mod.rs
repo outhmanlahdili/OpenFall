@@ -6,6 +6,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub mod annotate;
 #[cfg(windows)]
 mod win32;
+#[cfg(windows)]
+pub(crate) use win32::capture_agent_screen;
 
 pub(crate) fn foreground_id() -> usize {
     #[cfg(windows)]
@@ -123,7 +125,8 @@ impl RawScreenCapture {
         }
 
         let mut jpeg_bytes = Vec::new();
-        let mut encoder = JpegEncoder::new_with_quality(&mut jpeg_bytes, JPEG_QUALITY);
+        let quality = if self.resized.width() > 1024 { 82 } else { JPEG_QUALITY };
+        let mut encoder = JpegEncoder::new_with_quality(&mut jpeg_bytes, quality);
         encoder
             .encode(
                 self.resized.as_raw(),

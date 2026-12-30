@@ -123,14 +123,18 @@ pub(crate) fn move_mouse_smooth(x: i32, y: i32, speed_percent: u8) -> Result<(),
         )
     };
     let (steps, delay_ms) = speed_to_motion_params(speed_percent);
+    let distance = start.0.abs_diff(x).max(start.1.abs_diff(y));
+    let steps = steps.min(distance.div_ceil(48).max(1));
     let path = lerp_cursor_path(start, (x, y), steps);
     let step_delay = Duration::from_millis(delay_ms);
 
     // Use SendInput so Windows marks the motion with LLMHF_INJECTED, allowing
     // WH_MOUSE_LL to distinguish OpenFall moves from human mouse takeover.
-    for (px, py) in path {
+    for (index, (px, py)) in path.into_iter().enumerate() {
+        if index > 0 {
+            thread::sleep(step_delay);
+        }
         send_inputs(&[mouse_move_absolute(px, py, screen_w, screen_h)])?;
-        thread::sleep(step_delay);
     }
     Ok(())
 }
@@ -369,6 +373,10 @@ pub(crate) fn find_installed_app_exe(app_key: &str) -> Option<PathBuf> {
 
 pub(crate) fn open_app(name: &str) -> Result<(), String> {
     let (program, args) = resolve_app_target(name)?;
+
+    if program.starts_with("ms-settings:") {
+        return open_url(&program);
+    }
 
     // 1. Prefer an explicit installed binary path spawned with no shell.
     if let Some(exe_path) = find_installed_app_exe(&program) {

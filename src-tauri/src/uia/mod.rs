@@ -53,16 +53,44 @@ pub fn capture_foreground_elements(
     screen_h: u32,
     max_elements: usize,
 ) -> Result<Vec<UiElement>, String> {
+    capture_for_goal(screen_w, screen_h, max_elements, "")
+}
+
+pub(crate) fn capture_for_goal(
+    screen_w: u32, screen_h: u32, max_elements: usize, goal: &str,
+) -> Result<Vec<UiElement>, String> {
     if screen_w == 0 || screen_h == 0 || max_elements == 0 {
         return Ok(Vec::new());
     }
     #[cfg(windows)]
     {
-        win32::capture_foreground_elements(screen_w, screen_h, max_elements)
+        win32::capture_foreground_elements(screen_w, screen_h, max_elements, goal)
     }
     #[cfg(not(windows))]
     {
         Ok(Vec::new())
+    }
+}
+
+pub(crate) fn is_settings_goal(goal: &str) -> bool {
+    goal.contains("settings") || goal.contains("refresh rate") || goal.contains("advanced display")
+}
+
+/// Lower ranks win. Rank before capping so deep controls survive crowded pages.
+pub(crate) fn priority(el: &UiElement, goal: &str) -> u8 {
+    let name = el.name.to_lowercase();
+    if goal.split(|c: char| !c.is_alphanumeric())
+        .any(|word| word.len() >= 3 && !matches!(word, "the" | "open" | "and" | "settings" | "windows" | "find" | "show" | "for")
+            && name.contains(word))
+        || (goal.contains("refresh rate") && name.contains("display"))
+    {
+        return 0;
+    }
+    match el.role.as_str() {
+        "edit" | "combo_box" => 1,
+        "hyperlink" | "list_item" | "text_button" if !name.is_empty() => 2,
+        _ if !name.is_empty() => 3,
+        _ => 4,
     }
 }
 
@@ -217,6 +245,21 @@ mod tests {
             value: value.map(str::to_string),
             bounds,
         }
+    }
+
+    #[test]
+    fn prioritizes_deep_settings_controls_before_capping() {
+        let mut raw = vec![
+            make_el(3, "button", "Help", None, [10, 10, 50, 50]),
+            make_el(7, "edit", "Find a setting", None, [100, 10, 200, 50]),
+            make_el(8, "hyperlink", "Advanced display", None, [300, 10, 400, 50]),
+            make_el(9, "combo_box", "Choose a refresh rate", None, [500, 10, 600, 50]),
+        ];
+        raw.sort_by_cached_key(|el| priority(el, "open refresh rate in the settings"));
+        let out = filter_and_dedup_elements(raw, 2);
+        assert_eq!(out[0].name, "Advanced display");
+        assert_eq!(out[1].name, "Choose a refresh rate");
+        assert_eq!(out[1].id, 2);
     }
 
     #[test]

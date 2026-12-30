@@ -15,15 +15,16 @@ use windows::Win32::UI::Accessibility::{
     UIA_HyperlinkControlTypeId, UIA_IsEnabledPropertyId, UIA_IsOffscreenPropertyId,
     UIA_ListItemControlTypeId, UIA_MenuItemControlTypeId, UIA_RadioButtonControlTypeId,
     UIA_SliderControlTypeId, UIA_SplitButtonControlTypeId, UIA_TabItemControlTypeId,
-    UIA_TreeItemControlTypeId, UIA_ValuePatternId,
+    UIA_TreeItemControlTypeId, UIA_ValuePatternId, UIA_TextControlTypeId, UIA_InvokePatternId,
+    UIA_IsInvokePatternAvailablePropertyId, UIA_NamePropertyId, UIA_BoundingRectanglePropertyId,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     FindWindowW, GetForegroundWindow, GetWindowTextLengthW, GetWindowTextW,
 };
 
 const MAX_DEPTH: usize = 16;
-const MAX_VISITED_NODES: usize = 600;
-const MAX_FIND_ALL_SCAN: usize = 450;
+const MAX_VISITED_NODES: usize = 900;
+const MAX_FIND_ALL_SCAN: usize = 600;
 const MAX_NAME_CHARS: usize = 120;
 const MAX_VALUE_CHARS: usize = 200;
 
@@ -77,6 +78,7 @@ impl Drop for ComGuard {
 #[allow(non_upper_case_globals)]
 fn interactive_role(control_type: UIA_CONTROLTYPE_ID) -> Option<&'static str> {
     match control_type {
+        UIA_TextControlTypeId => Some("text_button"),
         UIA_ButtonControlTypeId => Some("button"),
         UIA_EditControlTypeId => Some("edit"),
         UIA_HyperlinkControlTypeId => Some("hyperlink"),
@@ -109,16 +111,27 @@ fn try_read_value(element: &IUIAutomationElement) -> Option<String> {
     }
 }
 
-fn read_control(node: &IUIAutomationElement, id: u32, w: u32, h: u32) -> Option<UiElement> {
-    let role = interactive_role(unsafe { node.CurrentControlType() }.ok()?)?;
-    if unsafe { node.CurrentIsOffscreen() }.ok()?.as_bool()
-        || !unsafe { node.CurrentIsEnabled() }.ok()?.as_bool()
-    {
+fn read_control(node: &IUIAutomationElement, id: u32, w: u32, h: u32, cached: bool) -> Option<UiElement> {
+    let (role, rect, name) = unsafe {
+        if cached {
+            // FindAllBuildCache has already filtered out disabled and offscreen nodes.
+            (interactive_role(node.CachedControlType().ok()?)?,
+             node.CachedBoundingRectangle().ok()?, node.CachedName().ok()?)
+        } else {
+            let role = interactive_role(node.CurrentControlType().ok()?)?;
+            if (role == "text_button" && node.GetCurrentPattern(UIA_InvokePatternId).is_err())
+                || node.CurrentIsOffscreen().ok()?.as_bool() || !node.CurrentIsEnabled().ok()?.as_bool()
+            {
+                return None;
+            }
+            (role, node.CurrentBoundingRectangle().ok()?, node.CurrentName().ok()?)
+        }
+    };
+    let name = name.to_string();
+    if name.trim().is_empty() && !matches!(role, "edit" | "combo_box") {
         return None;
     }
-    let rect = unsafe { node.CurrentBoundingRectangle() }.ok()?;
     let bounds = normalize_rect(rect.left, rect.top, rect.right, rect.bottom, w, h)?;
-    let name = unsafe { node.CurrentName() }.ok()?.to_string();
     let value = if matches!(role, "edit" | "combo_box") {
         try_read_value(node)
     } else {
@@ -152,6 +165,14 @@ fn build_interactive_condition(
         or_cond = unsafe { automation.CreateOrCondition(&or_cond, &next) }
             .map_err(|e| format!("CreateOrCondition failed: {e}"))?;
     }
+    // Static labels are not click targets. Only include Text exposing Invoke.
+    let text_button = unsafe {
+        let text = automation.CreatePropertyCondition(UIA_ControlTypePropertyId, &VARIANT::from(UIA_TextControlTypeId.0));
+        let invoke = automation.CreatePropertyCondition(UIA_IsInvokePatternAvailablePropertyId, &VARIANT::from(true));
+        text.and_then(|t| invoke.and_then(|i| automation.CreateAndCondition(&t, &i)))
+            .and_then(|c| automation.CreateOrCondition(&or_cond, &c))
+    };
+    let or_cond = text_button.unwrap_or(or_cond);
     let enabled_cond = unsafe {
         automation.CreatePropertyCondition(UIA_IsEnabledPropertyId, &VARIANT::from(true))
     }
@@ -166,8 +187,8 @@ fn build_interactive_condition(
         .map_err(|e| format!("CreateAndCondition(interactive) failed: {e}"))
 }
 
-// Hit-test after hover. Tolerates 1px/minor bounds drift and WinUI 3 decorative
-// child overlays, while still blocking clicks that landed on a different named control.
+// Walk past decorative children, then require a live match at the first
+// interactive control. Allow only minor normalized bounds drift.
 pub(super) fn matches_control_at(
     expected: &UiElement,
     x: i32,
@@ -175,57 +196,29 @@ pub(super) fn matches_control_at(
     w: u32,
     h: u32,
 ) -> bool {
-    let Ok(_com) = ComGuard::init_sta() else {
-        return true;
-    };
+    let Ok(_com) = ComGuard::init_sta() else { return false };
     let Ok(automation): Result<IUIAutomation, _> =
         (unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) })
-    else {
-        return true;
-    };
+    else { return false };
     let point = windows::Win32::Foundation::POINT { x, y };
-    let Ok(mut node) = (unsafe { automation.ElementFromPoint(point) }) else {
-        return true;
-    };
-    let Ok(walker) = (unsafe { automation.ControlViewWalker() }) else {
-        return true;
-    };
-
-    let expected_center = expected.center();
-    let expected_name = expected.name.trim();
-    let mut saw_other_named_control = false;
+    let Ok(mut node) = (unsafe { automation.ElementFromPoint(point) }) else { return false };
+    let Ok(walker) = (unsafe { automation.ControlViewWalker() }) else { return false };
 
     for _ in 0..=MAX_DEPTH {
-        if let Ok(ct) = unsafe { node.CurrentControlType() } {
-            if interactive_role(ct).is_some() {
-                if let Some(cand) = read_control(&node, expected.id, w, h) {
-                    let cand_name = cand.name.trim();
-                    if cand.role == expected.role && cand_name.eq_ignore_ascii_case(expected_name) {
-                        return true;
-                    }
-                    let (cx, cy) = cand.center();
-                    let near_center = cx.abs_diff(expected_center.0) <= 20
-                        && cy.abs_diff(expected_center.1) <= 20;
-                    if near_center
-                        && (expected_name.is_empty()
-                            || cand_name.is_empty()
-                            || cand_name.eq_ignore_ascii_case(expected_name))
-                    {
-                        return true;
-                    }
-                    if !cand_name.is_empty() {
-                        saw_other_named_control = true;
-                    }
-                }
-            }
+        let Ok(ct) = (unsafe { node.CurrentControlType() }) else { return false };
+        if interactive_role(ct).is_some()
+            && (ct != UIA_TextControlTypeId || unsafe { node.GetCurrentPattern(UIA_InvokePatternId) }.is_ok())
+        {
+            return read_control(&node, expected.id, w, h, false).is_some_and(|current| {
+                current.role == expected.role && current.name == expected.name
+                    && current.value == expected.value
+                    && current.bounds.iter().zip(expected.bounds).all(|(a,b)| a.abs_diff(b) <= 3)
+            });
         }
-        match unsafe { walker.GetParentElement(&node) } {
-            Ok(parent) => node = parent,
-            Err(_) => break,
-        }
+        let Ok(parent) = (unsafe { walker.GetParentElement(&node) }) else { break };
+        node = parent;
     }
-
-    !saw_other_named_control
+    false
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -257,7 +250,16 @@ fn collect_elements_from_hwnd(
     // Prefer native server-side FindAll so deep WinUI 3 / Windows Settings panes
     // are captured quickly without BFS depth cutoff.
     if let Ok(cond) = build_interactive_condition(automation) {
-        if let Ok(array) = unsafe { root.FindAll(TreeScope_Descendants, &cond) } {
+        // Batch properties across process boundaries, including scroll-pane descendants.
+        let cached = unsafe {
+            automation.CreateCacheRequest().and_then(|cache| {
+                for property in [UIA_ControlTypePropertyId, UIA_NamePropertyId, UIA_BoundingRectanglePropertyId] {
+                    cache.AddProperty(property)?;
+                }
+                root.FindAllBuildCache(TreeScope_Descendants, &cond, &cache)
+            })
+        };
+        if let Ok(array) = cached {
             if let Ok(len) = unsafe { array.Length() } {
                 let scan_limit = len.max(0).min((budget.saturating_mul(4)).min(MAX_FIND_ALL_SCAN) as i32);
                 for idx in 0..scan_limit {
@@ -265,7 +267,7 @@ fn collect_elements_from_hwnd(
                         break;
                     }
                     if let Ok(el) = unsafe { array.GetElement(idx) } {
-                        if let Some(element) = read_control(&el, *next_id, screen_w, screen_h) {
+                        if let Some(element) = read_control(&el, *next_id, screen_w, screen_h, true) {
                             elements.push(element);
                             *next_id += 1;
                         }
@@ -289,7 +291,7 @@ fn collect_elements_from_hwnd(
         }
         visited += 1;
 
-        if let Some(element) = read_control(&node, *next_id, screen_w, screen_h) {
+        if let Some(element) = read_control(&node, *next_id, screen_w, screen_h, false) {
             elements.push(element);
             *next_id += 1;
             if elements.len() - start_len >= budget {
@@ -319,6 +321,7 @@ pub(crate) fn capture_foreground_elements(
     screen_w: u32,
     screen_h: u32,
     max_elements: usize,
+    goal: &str,
 ) -> Result<Vec<UiElement>, String> {
     if max_elements == 0 {
         return Ok(Vec::new());
@@ -354,7 +357,7 @@ pub(crate) fn capture_foreground_elements(
 
     // Gather with a generous raw budget so noise filtering still yields up to `max_elements`.
     let has_taskbar = !taskbar_hwnd.is_invalid() && taskbar_hwnd != fg_hwnd;
-    let fg_raw_budget = max_elements.saturating_mul(3).max(max_elements);
+    let fg_raw_budget = max_elements.saturating_mul(5).min(MAX_FIND_ALL_SCAN);
     let mut fg_elements = Vec::with_capacity(max_elements.min(75));
     let mut next_id = 1u32;
 
@@ -409,7 +412,9 @@ pub(crate) fn capture_foreground_elements(
         );
     }
 
-    let taskbar_clean = filter_and_dedup_elements(taskbar_elements, 25.min(max_elements));
+    fg_elements.sort_by_cached_key(|el| super::priority(el, goal));
+    taskbar_elements.retain(|el| !el.name.starts_with("OpenFall"));
+    let taskbar_clean = filter_and_dedup_elements(taskbar_elements, 12.min(max_elements / 4));
     let fg_cap = max_elements.saturating_sub(taskbar_clean.len());
     let mut elements = filter_and_dedup_elements(fg_elements, fg_cap);
     elements.extend(taskbar_clean);

@@ -338,7 +338,7 @@ async fn stuck_loop_detection_injects_hint_for_repeated_actions_and_unchanged_fr
     assert_eq!(hints.len(), 7);
     assert!(hints[0].is_none());
     assert!(hints[1].is_none());
-    assert!(hints[2].is_none());
+    assert!(hints[2].as_deref().unwrap().contains("Stop guessing"));
     assert!(
         hints[3]
             .as_deref()
