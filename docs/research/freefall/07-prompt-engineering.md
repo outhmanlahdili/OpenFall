@@ -1,0 +1,7 @@
+# Prompting and verification semantics
+
+Freefall [src/freefall/brain/prompt.py:315–385](https://github.com/walidboulanouar/freefall/blob/fa158a33c32015ba89e0bc81e23e38678ca09824/src/freefall/brain/prompt.py#L315-L385) constructs a platform-aware instruction set and [src/freefall/brain/prompt.py:414–455](https://github.com/walidboulanouar/freefall/blob/fa158a33c32015ba89e0bc81e23e38678ca09824/src/freefall/brain/prompt.py#L414-L455) builds context. `StreamGuard` handles transport, not authorization. `done_recheck.retyped` handles completion evidence independently of model confidence.
+
+OpenFall [src-tauri/src/providers/prompts.rs](https://github.com/outhmanlahdili/OpenFall/blob/187a2572e978bba242a273f0b60374a0beac8d7d/src-tauri/src/providers/prompts.rs#L61-L151) separates trusted instructions from UI labels, values, recent actions and a bounded recovery hint. Its parser rejects ambiguous/off-screen actions. Keep structured schema validation for low-cost models; there is no evidence here to justify extra planning calls. Align Live handoff guidance with REST on sensitive prompts. Prompts supplement rather than replace native checks.
+
+A trace must describe what was **attempted**. The duplicate-typing hint no longer asserts that text was successfully entered. Trace and repeated-typing hints omit the actual draft contents; the user-facing approval can still show what is proposed. This is scoped mitigation, not a claim that screenshots, goals or accessibility values contain no private text.

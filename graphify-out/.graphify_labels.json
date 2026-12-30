@@ -1,1 +1,27 @@
-{"0": "React Frontend & Overlay UI", "1": "Agent Orchestrator Core", "2": "Tauri IPC & App Shell", "3": "Gemini Live WebSocket Client", "4": "Windows UIAutomation Walker", "5": "Privacy Blocklist & Integration Tests", "6": "Win32 Input & App Launcher", "7": "GitHub Release Workflow", "8": "Frontend Package Config", "9": "Win32 GDI BitBlt Capture", "10": "Speech-to-Text Client", "11": "GitHub CI Workflow", "12": "Win32 Hook Constants", "13": "Screen Frame Processing", "14": "Input Validation & Helpers", "15": "Settings Store & KeyVault", "16": "AgentAction Enum", "17": "Set-of-Mark Frame Annotator", "18": "Tauri Configuration", "19": "Loop Detector", "20": "TypeScript Config", "21": "Audio Capture Dependencies", "22": "Voice Controller", "23": "Keyboard & Scroll Dispatch", "24": "Double-Esc & Risk Classifier", "25": "Audio Resampling & WAV", "26": "Safety Watchdog Lifecycle", "27": "HTTP Provider Timeouts", "28": "Prompt Builder & JSON Parser", "29": "VisionProvider Trait", "30": "Mouse Coordinates & Drag", "31": "Provider Retry & Backoff", "32": "Gemini Native REST Provider", "33": "Mouse Click Dispatch", "34": "AgentPhase State Enum", "35": "DPI Awareness & Screen Meta", "36": "Low-Level Hook Callbacks", "37": "AudioRecorder Worker", "38": "Voice Intent Classifier", "39": "OpenAI-Compatible Provider", "40": "Hook Thread State", "41": "GDI DC RAII Guards", "42": "STT Provider Variants", "43": "Tauri Capabilities", "44": "CapturedFrame Finalizer", "45": "GDI Bitmap Guard", "46": "Tauri Build Script", "47": "Binary Entrypoint", "48": "OpenFall Crate"}
+{
+  "3": "Gemini Live WebSocket Client",
+  "5": "Privacy Blocklist & Integration Tests",
+  "6": "Win32 Input & App Launcher",
+  "7": "GitHub Release Workflow",
+  "8": "Frontend Package Config",
+  "9": "Win32 GDI BitBlt Capture",
+  "10": "Speech-to-Text Client",
+  "11": "GitHub CI Workflow",
+  "12": "Win32 Hook Constants",
+  "13": "Screen Frame Processing",
+  "15": "Settings Store & KeyVault",
+  "16": "AgentAction Enum",
+  "17": "Set-of-Mark Frame Annotator",
+  "18": "Tauri Configuration",
+  "20": "TypeScript Config",
+  "24": "Double-Esc & Risk Classifier",
+  "26": "Safety Watchdog Lifecycle",
+  "28": "Prompt Builder & JSON Parser",
+  "34": "AgentPhase State Enum",
+  "36": "Low-Level Hook Callbacks",
+  "42": "STT Provider Variants",
+  "43": "Tauri Capabilities",
+  "46": "Tauri Build Script",
+  "47": "Binary Entrypoint",
+  "48": "OpenFall Crate"
+}
