@@ -100,21 +100,41 @@ pub fn build_provider(
 async fn http_failure(response: reqwest::Response, attempt: u32) -> (String, Option<Duration>) {
     let status = response.status();
     let retry_after = response.headers().get(reqwest::header::RETRY_AFTER).cloned();
-    let body = if status == StatusCode::TOO_MANY_REQUESTS {
+    let body = if matches!(status.as_u16(), 400 | 404 | 422 | 429) {
         response.text().await.unwrap_or_default()
     } else {
         String::new()
     };
-    let advice = match status.as_u16() {
+    let advice = failure_advice(status, &body);
+    let header = retry_after.as_ref().and_then(|v| v.to_str().ok());
+    let delay = retry_delay(status, header, &body, attempt);
+    (format!("Provider HTTP {status}. {advice}"), delay)
+}
+
+fn failure_advice(status: StatusCode, body: &str) -> &'static str {
+    let lower = body.to_ascii_lowercase();
+    let image_unsupported = matches!(status.as_u16(), 400 | 404 | 422)
+        && [
+            "image input",
+            "does not support image",
+            "images are not supported",
+            "support vision",
+            "multimodal",
+            "image_url",
+            "modality",
+        ]
+        .iter()
+        .any(|needle| lower.contains(needle));
+    if image_unsupported {
+        return "This model does not support image/vision input. Choose a vision model in Settings (for OpenRouter, try nvidia/nemotron-3.5-super-vl:free or openrouter/free).";
+    }
+    match status.as_u16() {
         401 | 403 => "Check your API key and model permissions in Settings.",
         404 => "Check the model name and provider endpoint in Settings.",
         429 => "Rate or quota limit reached. Check provider usage before retrying.",
         500..=599 => "Provider unavailable. Retry later or switch providers.",
         _ => "Check the endpoint and model's vision support in Settings.",
-    };
-    let header = retry_after.as_ref().and_then(|v| v.to_str().ok());
-    let delay = retry_delay(status, header, &body, attempt);
-    (format!("Provider HTTP {status}. {advice}"), delay)
+    }
 }
 
 // Never retry before the server's deadline or block desktop control for long waits.
@@ -161,6 +181,11 @@ fn respects_limits_and_quota() {
     assert_eq!(retry_delay(status, None, &body.replace("2.5s", "30s"), 0), None);
     assert_eq!(retry_delay(status, None, "insufficient_quota", 0), None);
     assert_eq!(retry_delay(StatusCode::UNAUTHORIZED, None, "", 0), None);
+    assert!(failure_advice(
+        StatusCode::NOT_FOUND,
+        r#"{"error":{"message":"No endpoints found that support image input"}}"#
+    )
+    .contains("does not support image/vision input"));
 }
 
 pub(crate) fn backoff_delay(attempt: u32) -> Duration {
@@ -196,11 +221,11 @@ pub fn default_presets() -> Vec<ProviderPreset> {
             name: "OpenRouter Free Models".into(),
             kind: ProviderKind::OpenaiCompatible,
             base_url: "https://openrouter.ai/api/v1".into(),
-            default_model: "meta-llama/llama-3.2-11b-vision-instruct:free".into(),
+            default_model: "nvidia/nemotron-3.5-super-vl:free".into(),
             tier_badge: "Free".into(),
             supports_vision: true,
             supports_live_audio: false,
-            notes: "Switch easily across free open-weight vision models.".into(),
+            notes: "Free open-weight vision models (or use openrouter/free auto-router).".into(),
         },
         ProviderPreset {
             id: "groq-whisper".into(),

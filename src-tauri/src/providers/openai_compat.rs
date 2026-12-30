@@ -251,6 +251,9 @@ fn empty_openai_content_is_recoverable_and_refusal_is_reported() {
     assert!(has_openai_connection_reply(&reasoning_truncated).is_ok());
 }
 
+const TEST_PIXEL_PNG_BASE64: &str =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+
 impl VisionProvider for OpenAiCompatProvider {
     fn next_action<'a>(&'a self, req: &'a ModelRequest<'a>) -> BoxFuture<'a, Result<AgentAction, String>> {
         Box::pin(async move {
@@ -286,12 +289,24 @@ impl VisionProvider for OpenAiCompatProvider {
 
     fn test_connection<'a>(&'a self) -> BoxFuture<'a, Result<String, String>> {
         Box::pin(async move {
+            // Send a tiny 1x1 PNG so text-only models fail Test Connection immediately
+            // instead of passing and failing later with HTTP 404 during desktop runs.
+            let data_url = format!("data:image/png;base64,{TEST_PIXEL_PNG_BASE64}");
             let payload = json!({
                 "model": self.model,
                 "temperature": 0.0,
                 "max_tokens": 256,
                 "messages": [
-                    { "role": "user", "content": "Reply with OK." }
+                    {
+                        "role": "user",
+                        "content": [
+                            { "type": "text", "text": "Reply with OK." },
+                            {
+                                "type": "image_url",
+                                "image_url": { "url": data_url }
+                            }
+                        ]
+                    }
                 ]
             });
 
@@ -299,7 +314,7 @@ impl VisionProvider for OpenAiCompatProvider {
             let body = self.post_chat_completions_json(&payload).await?;
             has_openai_connection_reply(&body)?;
             let elapsed_ms = started.elapsed().as_millis();
-            Ok(format!("Connected to {} in {elapsed_ms}ms", self.model))
+            Ok(format!("Connected (vision OK) to {} in {elapsed_ms}ms", self.model))
         })
     }
 }
