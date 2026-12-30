@@ -17,7 +17,7 @@ impl UiElement {
     pub(crate) fn matches_point(&self, x: i32, y: i32, w: u32, h: u32) -> bool {
         #[cfg(windows)]
         {
-            win32::control_at(x, y, w, h, self.id).as_ref() == Some(self)
+            win32::matches_control_at(self, x, y, w, h)
         }
         #[cfg(not(windows))]
         {

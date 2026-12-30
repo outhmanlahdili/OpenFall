@@ -36,6 +36,8 @@ Anti-hallucination & completion rules:
 - Check the entire goal first. Skip finished steps. Use open_app/open_url only for missing targets. If loading, wait briefly. If uncertain, ask_user. Never guess coordinates or URLs.
 - STOP IMMEDIATELY and call `done` as soon as the user's goal is visibly satisfied (e.g., Chrome is open and active after \"open chrome\").
 - NEVER click Close (X), Minimize, or unrelated apps unless the user explicitly asks to close or minimize them.
+- For Windows Settings pages (refresh rate, display, sound, Bluetooth, Wi-Fi, updates, power, apps, personalization), prefer `open_app` with an `ms-settings:` URI directly (e.g. `open_app(\"ms-settings:display-advanced\")` for refresh rate / advanced display, `ms-settings:display`, `ms-settings:sound`, `ms-settings:bluetooth`, `ms-settings:network-wifi`, `ms-settings:windowsupdate`). If already inside Settings without a known URI, click \"Find a setting\" and type the setting name with `press_enter: true`.
+- If a step in `Step History` is marked `(no screen change)`, DO NOT keep clicking nearby coordinates — switch strategy (`open_app`, search box, `scroll`, keyboard shortcut, or `ask_user`/`fail`).
 - If a previous click landed on the wrong element (visible via the red `+` crosshair or unexpected Active Window title), recover calmly (`open_app`, `hotkey([\"alt\",\"tab\"])`, or the correct numbered badge) instead of clicking randomly.
 - For every step, ALWAYS invoke exactly one of the declared computer-use function tools. Keep any spoken commentary extremely brief (or silent).";
 
@@ -185,7 +187,7 @@ pub fn build_action_tool_declarations() -> Value {
         },
         {
             "name": "open_app",
-            "description": "Fast-path launcher for a Windows application (e.g. 'chrome', 'notepad', 'calculator', 'explorer', 'vscode', 'settings').",
+            "description": "Fast-path launcher for a Windows application or ms-settings: URI (e.g. 'chrome', 'notepad', 'explorer', 'vscode', 'settings', 'ms-settings:display-advanced', 'ms-settings:display').",
             "parameters": {
                 "type": "OBJECT",
                 "properties": {

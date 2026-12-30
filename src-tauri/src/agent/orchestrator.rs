@@ -370,7 +370,7 @@ impl AgentOrchestrator {
             if loop_detector.would_repeat_without_progress(&action) {
                 return Err(self.finish_error(
                     env.as_ref(),
-                    "Stopped after three repetitions without visible progress. Check the target window and try again.".into(),
+                    "Stopped after repeated actions produced no visible progress. Check the target window and try again.".into(),
                 ));
             }
 
@@ -446,13 +446,13 @@ impl AgentOrchestrator {
             }
 
             executed_actions += 1;
-            self.record_step(env.as_ref(), step, &action);
             self.update_status(env.as_ref(), |st| {
                 st.steps_completed = executed_actions;
                 st.last_action = action.detail();
             });
 
             if self.should_abort(env.as_ref()) {
+                self.record_step(env.as_ref(), step, &action);
                 return Ok(self.finish_aborted(env.as_ref()));
             }
 
@@ -462,9 +462,13 @@ impl AgentOrchestrator {
 
             let next_observed = match env.observe() {
                 Ok(screen) => screen,
-                Err(err) => return Err(self.finish_error(env.as_ref(), err)),
+                Err(err) => {
+                    self.record_step(env.as_ref(), step, &action);
+                    return Err(self.finish_error(env.as_ref(), err));
+                }
             };
 
+            self.record_step_with_change(env.as_ref(), step, &action, next_observed.changed);
             stuck_hint = loop_detector.record_and_check(&action, next_observed.changed);
             if executed_actions == max_steps {
                 stuck_hint = Some("Action limit reached. Verify the full goal now. Return done if satisfied, otherwise fail with what remains.".into());
@@ -555,10 +559,32 @@ impl AgentOrchestrator {
     }
 
     fn record_step(&self, env: &dyn AgentEnvironment, step: u32, action: &AgentAction) {
+        self.record_step_with_change(env, step, action, true);
+    }
+
+    fn record_step_with_change(
+        &self,
+        env: &dyn AgentEnvironment,
+        step: u32,
+        action: &AgentAction,
+        screen_changed: bool,
+    ) {
+        let mut detail = action.detail();
+        if !screen_changed
+            && !matches!(
+                action,
+                AgentAction::Wait { .. }
+                    | AgentAction::Done { .. }
+                    | AgentAction::Fail { .. }
+                    | AgentAction::AskUser { .. }
+            )
+        {
+            detail.push_str(" (no screen change)");
+        }
         let record = StepRecord {
             step,
             action_label: action.label().to_string(),
-            detail: action.detail(),
+            detail,
             timestamp_ms: now_ms(),
         };
         self.history

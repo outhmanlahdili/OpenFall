@@ -115,10 +115,10 @@ pub fn physical_to_absolute_mouse(x: i32, y: i32, screen_w: u32, screen_h: u32) 
 
 pub(crate) fn speed_to_motion_params(speed_percent: u8) -> (u32, u64) {
     let clamped = speed_percent.clamp(10, 100);
-    // 100% -> 4 steps @ 2ms; 10% -> 24 steps @ 12ms
+    // 100% -> 2 steps @ 1ms; 70% -> 6 steps @ 3ms; 10% -> 14 steps @ 8ms
     let t = (100 - clamped) as f64 / 90.0;
-    let steps = (4.0 + t * 20.0).round() as u32;
-    let delay_ms = (2.0 + t * 10.0).round() as u64;
+    let steps = (2.0 + t * 12.0).round() as u32;
+    let delay_ms = (1.0 + t * 7.0).round() as u64;
     (steps, delay_ms)
 }
 
@@ -271,6 +271,22 @@ pub fn resolve_app_target(name: &str) -> Result<(String, Vec<String>), String> {
         "calculator" | "calc" => ("calc.exe", vec![]),
         "explorer" | "file explorer" | "files" => ("explorer.exe", vec![]),
         "settings" | "windows settings" => ("ms-settings:", vec![]),
+        "refresh rate" | "display refresh rate" | "advanced display" | "advanced display settings" => {
+            ("ms-settings:display-advanced", vec![])
+        }
+        "display" | "display settings" | "screen resolution" => ("ms-settings:display", vec![]),
+        "sound" | "sound settings" | "audio settings" => ("ms-settings:sound", vec![]),
+        "bluetooth" | "bluetooth settings" => ("ms-settings:bluetooth", vec![]),
+        "wifi" | "wi-fi" | "network" | "network settings" => ("ms-settings:network-wifi", vec![]),
+        "windows update" | "update settings" => ("ms-settings:windowsupdate", vec![]),
+        "power" | "power settings" | "battery" => ("ms-settings:powersleep", vec![]),
+        "apps" | "installed apps" => ("ms-settings:appsfeatures", vec![]),
+        "personalization" | "wallpaper" | "themes" => ("ms-settings:personalization", vec![]),
+        "mouse settings" | "touchpad" => ("ms-settings:mousetouchpad", vec![]),
+        "keyboard settings" => ("ms-settings:typing", vec![]),
+        "privacy" | "privacy settings" => ("ms-settings:privacy", vec![]),
+        "storage" | "storage settings" => ("ms-settings:storagesense", vec![]),
+        "about" | "system info" => ("ms-settings:about", vec![]),
         "task manager" | "taskmgr" => ("taskmgr.exe", vec![]),
         "paint" | "mspaint" => ("mspaint.exe", vec![]),
         "terminal" | "windows terminal" | "wt" => ("wt.exe", vec![]),
@@ -282,6 +298,17 @@ pub fn resolve_app_target(name: &str) -> Result<(String, Vec<String>), String> {
         "word" | "microsoft word" => ("winword.exe", vec![]),
         "excel" | "microsoft excel" => ("excel.exe", vec![]),
         _ => {
+            // Allow safe `ms-settings:<page>` deep links (lowercase letters, digits, hyphens).
+            if let Some(page) = lower.strip_prefix("ms-settings:") {
+                let is_safe_page = page.len() <= 64
+                    && page
+                        .chars()
+                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
+                if is_safe_page {
+                    return Ok((format!("ms-settings:{page}"), Vec::new()));
+                }
+                return Err(format!("Unsafe or unsupported settings URI: '{trimmed}'"));
+            }
             // Allow safe alphanumeric executable / protocol names with no shell metacharacters.
             let is_safe = trimmed.len() <= 64
                 && trimmed
@@ -426,6 +453,20 @@ mod tests {
         assert_eq!(resolve_app_target("firefox").unwrap(), ("firefox.exe".into(), vec![]));
         assert_eq!(resolve_app_target("vscode").unwrap(), ("code.exe".into(), vec![]));
         assert_eq!(resolve_app_target("settings").unwrap(), ("ms-settings:".into(), vec![]));
+        assert_eq!(
+            resolve_app_target("refresh rate").unwrap(),
+            ("ms-settings:display-advanced".into(), vec![])
+        );
+        assert_eq!(
+            resolve_app_target("ms-settings:display-advanced").unwrap(),
+            ("ms-settings:display-advanced".into(), vec![])
+        );
+        assert_eq!(
+            resolve_app_target("ms-settings:display").unwrap(),
+            ("ms-settings:display".into(), vec![])
+        );
+        assert!(resolve_app_target("ms-settings:display & calc").is_err());
+        assert!(resolve_app_target("ms-settings:bad/path").is_err());
         assert_eq!(resolve_app_target("discord").unwrap(), ("discord:".into(), vec![]));
         assert_eq!(resolve_app_target("spotify").unwrap(), ("spotify:".into(), vec![]));
         assert_eq!(resolve_app_target("word").unwrap(), ("winword.exe".into(), vec![]));

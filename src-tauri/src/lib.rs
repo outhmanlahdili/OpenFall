@@ -106,7 +106,7 @@ impl WindowsAgentEnv {
             ));
         }
 
-        let elements = capture_foreground_elements(raw.width, raw.height, 75)
+        let elements = capture_foreground_elements(raw.width, raw.height, 90)
             .unwrap_or_default();
 
         if foreground != capture::foreground_id()
@@ -137,6 +137,23 @@ impl WindowsAgentEnv {
             foreground_title: frame.foreground_title,
             elements,
         }))
+    }
+
+    fn wait_for_foreground_change(&self, prev_fg: usize, max_wait_ms: u64, settle_ms: u64) {
+        let mut waited = 0u64;
+        while waited < max_wait_ms && !self.is_aborted() {
+            if capture::foreground_id() != prev_fg {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+            waited += 50;
+        }
+        let mut remaining = settle_ms;
+        while remaining > 0 && !self.is_aborted() {
+            let slice = remaining.min(50);
+            std::thread::sleep(Duration::from_millis(slice));
+            remaining -= slice;
+        }
     }
 }
 
@@ -192,36 +209,36 @@ impl AgentEnvironment for WindowsAgentEnv {
                 let double = matches!(action, AgentAction::DoubleClickXy { .. });
                 input::click_at_cursor(x, y, button, double)?;
                 tracing::info!(w, h, x, y, "Verified physical click");
-                std::thread::sleep(Duration::from_millis(350));
+                std::thread::sleep(Duration::from_millis(160));
                 Ok(Some((x, y)))
             }
             AgentAction::TypeText { text, press_enter } => {
                 input::type_text(text)?;
                 if *press_enter {
-                    std::thread::sleep(Duration::from_millis(60));
+                    std::thread::sleep(Duration::from_millis(40));
                     if self.is_aborted() || capture::foreground_id() != view.0 {
                         return Err("Text entered, but focus changed or the task stopped. Enter was cancelled.".into());
                     }
                     input::press_key("enter")?;
-                    std::thread::sleep(Duration::from_millis(300));
-                } else {
                     std::thread::sleep(Duration::from_millis(180));
+                } else {
+                    std::thread::sleep(Duration::from_millis(80));
                 }
                 Ok(None)
             }
             AgentAction::PressKey { key } => {
                 input::press_key(key)?;
-                std::thread::sleep(Duration::from_millis(300));
+                std::thread::sleep(Duration::from_millis(160));
                 Ok(None)
             }
             AgentAction::Hotkey { keys } => {
                 input::hotkey(keys)?;
-                std::thread::sleep(Duration::from_millis(300));
+                std::thread::sleep(Duration::from_millis(160));
                 Ok(None)
             }
             AgentAction::Scroll { delta_y } => {
                 input::scroll(*delta_y)?;
-                std::thread::sleep(Duration::from_millis(180));
+                std::thread::sleep(Duration::from_millis(120));
                 Ok(None)
             }
             AgentAction::Drag {
@@ -233,17 +250,17 @@ impl AgentEnvironment for WindowsAgentEnv {
                 let (fx, fy) = normalized_to_physical(*from_x, *from_y, w, h);
                 let (tx, ty) = normalized_to_physical(*to_x, *to_y, w, h);
                 input::drag(fx, fy, tx, ty, speed_percent)?;
-                std::thread::sleep(Duration::from_millis(180));
+                std::thread::sleep(Duration::from_millis(120));
                 Ok(Some((tx, ty)))
             }
             AgentAction::OpenApp { name } => {
                 input::open_app(name)?;
-                std::thread::sleep(Duration::from_millis(1200));
+                self.wait_for_foreground_change(view.0, 1000, 220);
                 Ok(None)
             }
             AgentAction::OpenUrl { url } => {
                 input::open_url(url)?;
-                std::thread::sleep(Duration::from_millis(1200));
+                self.wait_for_foreground_change(view.0, 1000, 220);
                 Ok(None)
             }
             AgentAction::Wait { ms } => {

@@ -3,6 +3,25 @@ use std::collections::VecDeque;
 
 const DEFAULT_HISTORY_CAP: usize = 12;
 const REPEAT_THRESHOLD: usize = 3;
+const STALL_NO_CHANGE_THRESHOLD: usize = 6;
+const XY_BUCKET_SIZE: u32 = 25;
+
+/// Quantizes `click_xy` / `double_click_xy` / `right_click_xy` to a 25-unit grid
+/// so jittery clicks around the same dead target are detected as repeats.
+fn action_bucket_signature(action: &AgentAction) -> String {
+    match action {
+        AgentAction::ClickXy { x, y } => {
+            format!("click_xy:{},{}", x / XY_BUCKET_SIZE, y / XY_BUCKET_SIZE)
+        }
+        AgentAction::DoubleClickXy { x, y } => {
+            format!("double_click_xy:{},{}", x / XY_BUCKET_SIZE, y / XY_BUCKET_SIZE)
+        }
+        AgentAction::RightClickXy { x, y } => {
+            format!("right_click_xy:{},{}", x / XY_BUCKET_SIZE, y / XY_BUCKET_SIZE)
+        }
+        _ => action.signature(),
+    }
+}
 
 /// Tracks a rolling history of `(action_signature, screen_changed)` pairs and
 /// emits corrective hints when the agent appears stuck in a loop.
@@ -43,7 +62,23 @@ impl LoopDetector {
     }
 
     pub fn would_repeat_without_progress(&self, action: &AgentAction) -> bool {
-        let signature = action.signature();
+        // Stop thrashing across random coordinates/elements after 5 consecutive
+        // non-wait actions produce zero visible screen change.
+        if !matches!(action, AgentAction::Wait { .. }) {
+            let mut unchanged_non_waits = 0usize;
+            for (sig, changed) in self.history.iter().rev() {
+                if *changed {
+                    break;
+                }
+                if !sig.starts_with("wait:") {
+                    unchanged_non_waits += 1;
+                    if unchanged_non_waits >= STALL_NO_CHANGE_THRESHOLD {
+                        return true;
+                    }
+                }
+            }
+        }
+        let signature = action_bucket_signature(action);
         // Catch unchanged A-A-A and A-B-A-B-A-B cycles before repeating them.
         [1, 2].into_iter().any(|period| {
             let Some(start) = self.history.len().checked_sub(period * REPEAT_THRESHOLD) else {
@@ -57,7 +92,7 @@ impl LoopDetector {
     }
 
     pub fn record_and_check(&mut self, action: &AgentAction, screen_changed: bool) -> Option<String> {
-        let sig = action.signature();
+        let sig = action_bucket_signature(action);
         if self.history.len() >= self.cap {
             self.history.pop_front();
         }
@@ -144,6 +179,26 @@ mod tests {
             let _ = detector.record_and_check(&AgentAction::ClickElement { id: i }, true);
         }
         assert_eq!(detector.len(), 12);
+    }
+
+    #[test]
+    fn stops_nearby_coordinate_clicks_without_progress() {
+        let mut detector = LoopDetector::new();
+        detector.record_and_check(&AgentAction::ClickXy { x: 402, y: 301 }, false);
+        detector.record_and_check(&AgentAction::ClickXy { x: 408, y: 305 }, false);
+        detector.record_and_check(&AgentAction::ClickXy { x: 405, y: 309 }, false);
+        assert!(detector.would_repeat_without_progress(&AgentAction::ClickXy { x: 412, y: 315 }));
+    }
+
+    #[test]
+    fn stops_after_six_consecutive_unchanged_actions() {
+        let mut detector = LoopDetector::new();
+        for i in 1..=6 {
+            detector.record_and_check(&AgentAction::ClickElement { id: i }, false);
+        }
+        assert!(detector.would_repeat_without_progress(&AgentAction::ClickElement { id: 99 }));
+        detector.record_and_check(&AgentAction::ClickElement { id: 7 }, true);
+        assert!(!detector.would_repeat_without_progress(&AgentAction::ClickElement { id: 99 }));
     }
 
     #[test]

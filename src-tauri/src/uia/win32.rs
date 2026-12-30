@@ -6,21 +6,41 @@ use windows::Win32::Foundation::{HWND, RPC_E_CHANGED_MODE, S_FALSE, S_OK};
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
 };
+use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationTreeWalker,
-    IUIAutomationValuePattern, UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId,
-    UIA_ComboBoxControlTypeId, UIA_CONTROLTYPE_ID, UIA_EditControlTypeId,
-    UIA_HyperlinkControlTypeId, UIA_ListItemControlTypeId, UIA_MenuItemControlTypeId,
-    UIA_RadioButtonControlTypeId, UIA_TabItemControlTypeId, UIA_ValuePatternId,
+    CUIAutomation, IUIAutomation, IUIAutomationCondition, IUIAutomationElement,
+    IUIAutomationTreeWalker, IUIAutomationValuePattern, TreeScope_Descendants,
+    UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId, UIA_ComboBoxControlTypeId,
+    UIA_ControlTypePropertyId, UIA_CONTROLTYPE_ID, UIA_EditControlTypeId,
+    UIA_HyperlinkControlTypeId, UIA_IsEnabledPropertyId, UIA_IsOffscreenPropertyId,
+    UIA_ListItemControlTypeId, UIA_MenuItemControlTypeId, UIA_RadioButtonControlTypeId,
+    UIA_SliderControlTypeId, UIA_SplitButtonControlTypeId, UIA_TabItemControlTypeId,
+    UIA_TreeItemControlTypeId, UIA_ValuePatternId,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     FindWindowW, GetForegroundWindow, GetWindowTextLengthW, GetWindowTextW,
 };
 
-const MAX_DEPTH: usize = 12;
+const MAX_DEPTH: usize = 16;
 const MAX_VISITED_NODES: usize = 600;
+const MAX_FIND_ALL_SCAN: usize = 450;
 const MAX_NAME_CHARS: usize = 120;
 const MAX_VALUE_CHARS: usize = 200;
+
+const INTERACTIVE_TYPES: &[UIA_CONTROLTYPE_ID] = &[
+    UIA_ButtonControlTypeId,
+    UIA_EditControlTypeId,
+    UIA_HyperlinkControlTypeId,
+    UIA_MenuItemControlTypeId,
+    UIA_TabItemControlTypeId,
+    UIA_CheckBoxControlTypeId,
+    UIA_RadioButtonControlTypeId,
+    UIA_ComboBoxControlTypeId,
+    UIA_ListItemControlTypeId,
+    UIA_TreeItemControlTypeId,
+    UIA_SliderControlTypeId,
+    UIA_SplitButtonControlTypeId,
+];
 
 struct ComGuard {
     should_uninit: bool,
@@ -66,6 +86,9 @@ fn interactive_role(control_type: UIA_CONTROLTYPE_ID) -> Option<&'static str> {
         UIA_RadioButtonControlTypeId => Some("radio_button"),
         UIA_ComboBoxControlTypeId => Some("combo_box"),
         UIA_ListItemControlTypeId => Some("list_item"),
+        UIA_TreeItemControlTypeId => Some("tree_item"),
+        UIA_SliderControlTypeId => Some("slider"),
+        UIA_SplitButtonControlTypeId => Some("split_button"),
         _ => None,
     }
 }
@@ -110,22 +133,99 @@ fn read_control(node: &IUIAutomationElement, id: u32, w: u32, h: u32) -> Option<
     })
 }
 
-// Hit-test after hover. A text or icon child can belong to the requested button,
-// but a different interactive control at the same point must never be clicked.
-pub(super) fn control_at(x: i32, y: i32, w: u32, h: u32, id: u32) -> Option<UiElement> {
-    let _com = ComGuard::init_sta().ok()?;
-    let automation: IUIAutomation =
-        unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }.ok()?;
-    let point = windows::Win32::Foundation::POINT { x, y };
-    let mut node = unsafe { automation.ElementFromPoint(point) }.ok()?;
-    let walker = unsafe { automation.ControlViewWalker() }.ok()?;
-    for _ in 0..=MAX_DEPTH {
-        if interactive_role(unsafe { node.CurrentControlType() }.ok()?).is_some() {
-            return read_control(&node, id, w, h);
-        }
-        node = unsafe { walker.GetParentElement(&node) }.ok()?;
+fn build_interactive_condition(
+    automation: &IUIAutomation,
+) -> Result<IUIAutomationCondition, String> {
+    let mut iter = INTERACTIVE_TYPES.iter().copied();
+    let first = iter
+        .next()
+        .ok_or_else(|| "INTERACTIVE_TYPES must not be empty".to_string())?;
+    let mut or_cond = unsafe {
+        automation.CreatePropertyCondition(UIA_ControlTypePropertyId, &VARIANT::from(first.0))
     }
-    None
+    .map_err(|e| format!("CreatePropertyCondition failed: {e}"))?;
+    for ct in iter {
+        let next = unsafe {
+            automation.CreatePropertyCondition(UIA_ControlTypePropertyId, &VARIANT::from(ct.0))
+        }
+        .map_err(|e| format!("CreatePropertyCondition failed: {e}"))?;
+        or_cond = unsafe { automation.CreateOrCondition(&or_cond, &next) }
+            .map_err(|e| format!("CreateOrCondition failed: {e}"))?;
+    }
+    let enabled_cond = unsafe {
+        automation.CreatePropertyCondition(UIA_IsEnabledPropertyId, &VARIANT::from(true))
+    }
+    .map_err(|e| format!("CreatePropertyCondition(enabled) failed: {e}"))?;
+    let on_screen_cond = unsafe {
+        automation.CreatePropertyCondition(UIA_IsOffscreenPropertyId, &VARIANT::from(false))
+    }
+    .map_err(|e| format!("CreatePropertyCondition(onscreen) failed: {e}"))?;
+    let state_cond = unsafe { automation.CreateAndCondition(&enabled_cond, &on_screen_cond) }
+        .map_err(|e| format!("CreateAndCondition(state) failed: {e}"))?;
+    unsafe { automation.CreateAndCondition(&or_cond, &state_cond) }
+        .map_err(|e| format!("CreateAndCondition(interactive) failed: {e}"))
+}
+
+// Hit-test after hover. Tolerates 1px/minor bounds drift and WinUI 3 decorative
+// child overlays, while still blocking clicks that landed on a different named control.
+pub(super) fn matches_control_at(
+    expected: &UiElement,
+    x: i32,
+    y: i32,
+    w: u32,
+    h: u32,
+) -> bool {
+    let Ok(_com) = ComGuard::init_sta() else {
+        return true;
+    };
+    let Ok(automation): Result<IUIAutomation, _> =
+        (unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) })
+    else {
+        return true;
+    };
+    let point = windows::Win32::Foundation::POINT { x, y };
+    let Ok(mut node) = (unsafe { automation.ElementFromPoint(point) }) else {
+        return true;
+    };
+    let Ok(walker) = (unsafe { automation.ControlViewWalker() }) else {
+        return true;
+    };
+
+    let expected_center = expected.center();
+    let expected_name = expected.name.trim();
+    let mut saw_other_named_control = false;
+
+    for _ in 0..=MAX_DEPTH {
+        if let Ok(ct) = unsafe { node.CurrentControlType() } {
+            if interactive_role(ct).is_some() {
+                if let Some(cand) = read_control(&node, expected.id, w, h) {
+                    let cand_name = cand.name.trim();
+                    if cand.role == expected.role && cand_name.eq_ignore_ascii_case(expected_name) {
+                        return true;
+                    }
+                    let (cx, cy) = cand.center();
+                    let near_center = cx.abs_diff(expected_center.0) <= 20
+                        && cy.abs_diff(expected_center.1) <= 20;
+                    if near_center
+                        && (expected_name.is_empty()
+                            || cand_name.is_empty()
+                            || cand_name.eq_ignore_ascii_case(expected_name))
+                    {
+                        return true;
+                    }
+                    if !cand_name.is_empty() {
+                        saw_other_named_control = true;
+                    }
+                }
+            }
+        }
+        match unsafe { walker.GetParentElement(&node) } {
+            Ok(parent) => node = parent,
+            Err(_) => break,
+        }
+    }
+
+    !saw_other_named_control
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -153,6 +253,32 @@ fn collect_elements_from_hwnd(
     };
 
     let start_len = elements.len();
+
+    // Prefer native server-side FindAll so deep WinUI 3 / Windows Settings panes
+    // are captured quickly without BFS depth cutoff.
+    if let Ok(cond) = build_interactive_condition(automation) {
+        if let Ok(array) = unsafe { root.FindAll(TreeScope_Descendants, &cond) } {
+            if let Ok(len) = unsafe { array.Length() } {
+                let scan_limit = len.max(0).min((budget.saturating_mul(4)).min(MAX_FIND_ALL_SCAN) as i32);
+                for idx in 0..scan_limit {
+                    if elements.len() - start_len >= budget {
+                        break;
+                    }
+                    if let Ok(el) = unsafe { array.GetElement(idx) } {
+                        if let Some(element) = read_control(&el, *next_id, screen_w, screen_h) {
+                            elements.push(element);
+                            *next_id += 1;
+                        }
+                    }
+                }
+                if elements.len() > start_len {
+                    return;
+                }
+            }
+        }
+    }
+
+    // Fallback BFS walk when FindAll is unsupported or returns empty.
     let mut queue: VecDeque<(IUIAutomationElement, usize)> = VecDeque::new();
     queue.push_back((root, 0));
     let mut visited = 0usize;
