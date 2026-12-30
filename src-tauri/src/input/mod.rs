@@ -530,6 +530,19 @@ pub fn open_url(url: &str) -> Result<(), String> {
     }
 }
 
+/// Maximizes the current foreground window if it has a maximize button,
+/// is not already maximized, and does not belong to OpenFall.
+pub fn maximize_foreground_if_resizable() -> bool {
+    #[cfg(windows)]
+    {
+        win32::maximize_foreground_if_resizable()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

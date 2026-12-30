@@ -279,7 +279,7 @@ impl LoopDetector {
                         && title_lower.contains(word)
                 })
         };
-        let typed_progress = matches!(action, AgentAction::TypeText { .. }) && !same_as_before;
+        let typed_progress = matches!(action, AgentAction::TypeText { .. }) && (after.changed || !same_as_before);
 
         let progress = if settings {
             new_goal_control || title_matches_goal || typed_progress
@@ -289,11 +289,13 @@ impl LoopDetector {
                 || typed_progress
                 || (matches!(
                     action,
-                    AgentAction::OpenApp { .. }
+                    AgentAction::Drag { .. }
+                        | AgentAction::PressKey { .. }
+                        | AgentAction::OpenApp { .. }
                         | AgentAction::OpenUrl { .. }
                         | AgentAction::Hotkey { .. }
                         | AgentAction::Scroll { .. }
-                ) && !same_as_before)
+                ) && (after.changed || !same_as_before))
                 || (new_page && page.significant_nav_from(&before_page))
         };
 
@@ -345,7 +347,14 @@ impl LoopDetector {
             if is_xy {
                 self.stalled_xy_clicks += 1;
             }
-            if !matches!(action, AgentAction::Wait { .. }) && (!same_as_before || revisited) {
+            if !matches!(
+                action,
+                AgentAction::Wait { .. }
+                    | AgentAction::Drag { .. }
+                    | AgentAction::TypeText { .. }
+                    | AgentAction::PressKey { .. }
+            ) && (!same_as_before || revisited)
+            {
                 self.unrelated_navs += 1;
             }
         }
@@ -354,9 +363,14 @@ impl LoopDetector {
         if self.stall_reason().is_some() {
             return Some("Navigation limit reached. Return done only if the full goal is visible, otherwise ask_user or fail. No more actions.".into());
         }
+        let click_warn = if settings || !after.changed || is_xy {
+            self.stalled_clicks >= 2
+        } else {
+            self.stalled_clicks >= 3
+        };
         if self.revisited_navs >= REVISITED_NAV_WARN
             || self.unrelated_navs >= UNRELATED_NAV_WARN
-            || self.stalled_clicks >= 2
+            || click_warn
             || self.stalled_settings_steps >= 3
         {
             let recovery = if self.revisited_navs >= REVISITED_NAV_WARN {
@@ -709,5 +723,103 @@ mod tests {
         nav.foreground_title = "Google Gemini - Google Chrome".into();
         detector.observe_transition(&click, "ask gemini which year it is", &b2, &nav);
         assert_eq!(detector.stalled_clicks, 0);
+    }
+
+    #[test]
+    fn drag_and_canvas_drawing_credit_progress_without_tripping_nav_limit() {
+        let mut detector = LoopDetector::new();
+        let make_paint = |title: &str, changed: bool| ObservedScreen {
+            width: 2560,
+            height: 1600,
+            jpeg_base64: String::new(),
+            changed,
+            foreground_title: title.into(),
+            elements: vec![
+                crate::uia::UiElement {
+                    id: 1,
+                    role: "button".into(),
+                    name: "Rectangle".into(),
+                    value: None,
+                    bounds: [500, 140, 520, 165],
+                },
+                crate::uia::UiElement {
+                    id: 2,
+                    role: "button".into(),
+                    name: "Triangle".into(),
+                    value: None,
+                    bounds: [525, 140, 545, 165],
+                },
+            ],
+        };
+        let desktop = make_paint("Desktop", true);
+        let paint = make_paint("Untitled - Paint", true);
+
+        detector.observe_transition(
+            &AgentAction::OpenApp { name: "paint".into() },
+            "open paint and draw a house",
+            &desktop,
+            &paint,
+        );
+        assert_eq!(detector.stalled_clicks, 0);
+
+        let steps = [
+            AgentAction::ClickElement { id: 1 },
+            AgentAction::Drag { from_x: 350, from_y: 450, to_x: 650, to_y: 750 },
+            AgentAction::ClickElement { id: 2 },
+            AgentAction::Drag { from_x: 320, from_y: 300, to_x: 680, to_y: 460 },
+            AgentAction::ClickElement { id: 1 },
+            AgentAction::Drag { from_x: 470, from_y: 600, to_x: 530, to_y: 750 },
+            AgentAction::Drag { from_x: 380, from_y: 520, to_x: 440, to_y: 580 },
+            AgentAction::ClickElement { id: 1 },
+            AgentAction::Drag { from_x: 560, from_y: 520, to_x: 620, to_y: 580 },
+        ];
+        for action in &steps {
+            let hint = detector.observe_transition(
+                action,
+                "open paint and draw a house",
+                &paint,
+                &paint,
+            );
+            assert!(
+                hint.as_deref().is_none_or(|h| !h.contains("Navigation limit")),
+                "unexpected nav limit on {action:?}: {hint:?}"
+            );
+            assert!(detector.stall_reason().is_none());
+        }
+        assert_eq!(detector.stalled_clicks, 0);
+        assert_eq!(detector.unrelated_navs, 0);
+    }
+
+    #[test]
+    fn type_text_and_press_key_with_pixel_change_credit_progress() {
+        let mut detector = LoopDetector::new();
+        let canvas = ObservedScreen {
+            width: 1920,
+            height: 1080,
+            jpeg_base64: String::new(),
+            changed: true,
+            foreground_title: "Untitled - Paint".into(),
+            elements: vec![crate::uia::UiElement {
+                id: 1,
+                role: "button".into(),
+                name: "Brush".into(),
+                value: None,
+                bounds: [400, 120, 440, 160],
+            }],
+        };
+        detector.observe_transition(
+            &AgentAction::TypeText { text: "hello".into(), press_enter: false },
+            "draw label",
+            &canvas,
+            &canvas,
+        );
+        detector.observe_transition(
+            &AgentAction::PressKey { key: "escape".into() },
+            "draw label",
+            &canvas,
+            &canvas,
+        );
+        assert_eq!(detector.stalled_clicks, 0);
+        assert_eq!(detector.unrelated_navs, 0);
     }
 }

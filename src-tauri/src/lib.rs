@@ -162,10 +162,10 @@ impl WindowsAgentEnv {
                 let pill = self.app.get_webview_window("pill")
                     .ok_or("Cannot exclude the command bar from capture.")?;
                 let hwnd = pill.hwnd().map_err(|e| e.to_string())?;
-                capture::capture_agent_screen(prev.as_deref(), width, 0.02, hwnd)
+                capture::capture_agent_screen(prev.as_deref(), width, 0.0012, hwnd)
             })();
             #[cfg(not(windows))]
-            let raw_res = capture::capture_raw_screen(prev.as_deref(), width, 0.02);
+            let raw_res = capture::capture_raw_screen(prev.as_deref(), width, 0.0012);
             let capture_ms = cap_started.elapsed().as_millis() as u64;
 
             let (els, uia_ms) = uia_handle.join().unwrap_or_else(|_| (Vec::new(), 0));
@@ -253,6 +253,18 @@ impl WindowsAgentEnv {
     }
 
     fn ensure_pill_clear_of(&self, x: i32, y: i32, screen_w: u32, screen_h: u32) -> Result<(), String> {
+        self.ensure_pill_clear_of_rect(x, y, x.saturating_add(1), y.saturating_add(1), screen_w, screen_h)
+    }
+
+    fn ensure_pill_clear_of_rect(
+        &self,
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+        screen_w: u32,
+        screen_h: u32,
+    ) -> Result<(), String> {
         let Some(pill) = self.app.get_webview_window("pill") else {
             return Ok(());
         };
@@ -261,7 +273,7 @@ impl WindowsAgentEnv {
         }
         let pos = pill.outer_position().map_err(|e| e.to_string())?;
         let size = pill.outer_size().map_err(|e| e.to_string())?;
-        let target = (x, y, x.saturating_add(1), y.saturating_add(1));
+        let target = (left, top, right, bottom);
         if let Some((nx, ny)) = compute_non_overlapping_pill_pos(
             target,
             (pos.x, pos.y),
@@ -274,7 +286,11 @@ impl WindowsAgentEnv {
             std::thread::sleep(Duration::from_millis(25));
         }
         let final_pos = pill.outer_position().map_err(|e| e.to_string())?;
-        if ((x - final_pos.x) as u32) < size.width && ((y - final_pos.y) as u32) < size.height {
+        let overlaps = left < final_pos.x.saturating_add(size.width as i32)
+            && right > final_pos.x
+            && top < final_pos.y.saturating_add(size.height as i32)
+            && bottom > final_pos.y;
+        if overlaps {
             return Err("Target is behind OpenFall. Move the command bar and retry.".into());
         }
         Ok(())
@@ -374,8 +390,14 @@ impl AgentEnvironment for WindowsAgentEnv {
             } => {
                 let (fx, fy) = normalized_to_physical(*from_x, *from_y, w, h);
                 let (tx, ty) = normalized_to_physical(*to_x, *to_y, w, h);
-                self.ensure_pill_clear_of(fx, fy, w, h)?;
-                self.ensure_pill_clear_of(tx, ty, w, h)?;
+                self.ensure_pill_clear_of_rect(
+                    fx.min(tx),
+                    fy.min(ty),
+                    fx.max(tx).saturating_add(1),
+                    fy.max(ty).saturating_add(1),
+                    w,
+                    h,
+                )?;
                 input::drag(fx, fy, tx, ty, speed_percent)?;
                 self.settle(view.0, 120, 60);
                 Ok(Some((tx, ty)))
@@ -384,6 +406,9 @@ impl AgentEnvironment for WindowsAgentEnv {
                 input::open_app(name)?;
                 uia::invalidate_taskbar_cache();
                 self.settle(view.0, 900, 140);
+                if capture::foreground_id() != view.0 && input::maximize_foreground_if_resizable() {
+                    std::thread::sleep(Duration::from_millis(90));
+                }
                 Ok(None)
             }
             AgentAction::OpenUrl { url } => {
@@ -1149,5 +1174,21 @@ mod tests {
                 assert!(!overlaps, "moved pill {moved:?} still overlaps {target:?}");
             }
         }
+    }
+
+    #[test]
+    fn pill_repositioning_clears_full_drag_rectangle() {
+        let screen = (2560u32, 1600u32);
+        let pill_size = (720u32, 90u32);
+        // Diagonal Paint stroke passing directly through the centered pill near the top/middle
+        let drag_rect = (700, 500, 1750, 1150);
+        let centered_pill = (920, 719);
+        let moved = compute_non_overlapping_pill_pos(drag_rect, centered_pill, pill_size, screen)
+            .expect("pill overlapping drag stroke must move clear");
+        let overlaps = moved.0 < drag_rect.2
+            && moved.0 + pill_size.0 as i32 > drag_rect.0
+            && moved.1 < drag_rect.3
+            && moved.1 + pill_size.1 as i32 > drag_rect.1;
+        assert!(!overlaps, "moved pill {moved:?} still overlaps drag rect {drag_rect:?}");
     }
 }

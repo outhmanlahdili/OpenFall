@@ -36,7 +36,7 @@ pub(crate) fn foreground_title() -> String {
 use crate::uia::UiElement;
 
 const JPEG_QUALITY: u8 = 68;
-const SAMPLE_HASH_LEN: usize = 4096;
+const SAMPLE_HASH_LEN: usize = 8192;
 const DEFAULT_BYTE_TOLERANCE: u8 = 8;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

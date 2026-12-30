@@ -19,7 +19,11 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL, MOUSEINPUT,
     MOUSE_EVENT_FLAGS, VIRTUAL_KEY,
 };
-use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetCursorPos, GetForegroundWindow, GetSystemMetrics, GetWindowLongW, GetWindowTextLengthW,
+    GetWindowTextW, IsZoomed, ShowWindow, GWL_STYLE, SM_CXSCREEN, SM_CYSCREEN, SW_MAXIMIZE,
+    WS_MAXIMIZEBOX,
+};
 
 const UNICODE_BATCH_EVENTS: usize = 64;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -451,4 +455,33 @@ pub(crate) fn open_url(url: &str) -> Result<(), String> {
         .spawn()
         .map_err(|e| format!("Failed to open URL '{safe_url}': {e}"))?;
     Ok(())
+}
+
+pub(crate) fn maximize_foreground_if_resizable() -> bool {
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.is_invalid() {
+            return false;
+        }
+        let len = GetWindowTextLengthW(hwnd);
+        if len > 0 {
+            let mut buf = vec![0u16; (len as usize).saturating_add(1)];
+            let copied = GetWindowTextW(hwnd, &mut buf);
+            if copied > 0 {
+                let title = String::from_utf16_lossy(&buf[..copied as usize]);
+                if matches!(
+                    title.trim(),
+                    "OpenFall" | "OpenFall Overlay" | "OpenFall Settings"
+                ) {
+                    return false;
+                }
+            }
+        }
+        let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+        if (style & WS_MAXIMIZEBOX.0) == 0 || IsZoomed(hwnd).as_bool() {
+            return false;
+        }
+        let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+        true
+    }
 }
