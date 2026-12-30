@@ -29,12 +29,11 @@ const STT_OPTIONS = [
 const FOCUS_RING =
   "focus-visible:outline focus-visible:outline-1 focus-visible:outline-white/25 focus-visible:outline-offset-1";
 
-function formatHotkey(hotkey: string): string {
+function splitHotkey(hotkey: string): string[] {
   return hotkey
     .split("+")
     .map((part) => part.trim())
-    .filter(Boolean)
-    .join(" + ");
+    .filter(Boolean);
 }
 
 export function SettingsWindow() {
@@ -334,8 +333,10 @@ export function SettingsWindow() {
 
   const isLocalProvider = selectedPreset.id === "ollama-local";
 
+  const hotkeyParts = splitHotkey(settings.ptt_hotkey || "Ctrl+Space");
+
   return (
-    <div className="openfall-scroll h-full w-full scroll-pb-24 overflow-y-auto [scrollbar-gutter:stable] bg-[#0E0E10] text-zinc-100">
+    <div className="openfall-scroll h-full w-full scroll-pt-20 scroll-pb-20 overflow-y-auto [scrollbar-gutter:stable] bg-[#0E0E10] text-[#F5F5F7]">
       <form
         onSubmit={(e) => void handleSaveSettings(e)}
         onKeyDown={(event) => {
@@ -344,501 +345,573 @@ export function SettingsWindow() {
             if (!saving) event.currentTarget.requestSubmit();
           }
         }}
-        className="mx-auto max-w-xl px-4 py-6 sm:px-6"
+        className="flex min-h-full flex-col"
       >
-        {/* Header */}
-        <header className="flex items-start justify-between gap-4 pb-6">
-          <div>
-            <h1 className="text-[18px] font-medium tracking-tight text-zinc-100">
-              Settings
-            </h1>
-            <p className="mt-1 text-xs text-zinc-400">
-              Configure your vision model, voice input, and safety controls
-            </p>
+        {/* Sticky translucent header */}
+        <header className="sticky top-0 z-10 border-b border-white/[0.06] bg-[#0E0E10]/88 backdrop-blur-xl">
+          <div className="mx-auto flex w-full max-w-[600px] items-center justify-between gap-4 px-6 py-4">
+            <div>
+              <h1 className="text-[17px] font-medium tracking-[-0.01em] text-[#F5F5F7]">
+                Settings
+              </h1>
+              <p className="mt-0.5 text-xs text-[#8E8E93]">
+                Vision model, voice input, and safety controls
+              </p>
+            </div>
+            <span className="shrink-0 rounded-md border border-white/[0.08] bg-[#161618] px-2 py-0.5 font-mono text-[11px] tabular-nums text-[#A1A1A6]">
+              v0.2.0
+            </span>
           </div>
-          <span className="mt-0.5 shrink-0 font-mono text-[11px] tabular-nums text-zinc-500">
-            v0.2.0
-          </span>
         </header>
 
-        {/* Providers section */}
-        <section className="space-y-4 border-t border-white/[0.08] py-6">
-          <div>
-            <h2 className="text-sm font-medium text-zinc-100">Providers</h2>
-            <p className="mt-0.5 text-xs text-zinc-500">
-              Choose a vision model preset and store your API key locally
-            </p>
-          </div>
+        <div className="mx-auto w-full max-w-[600px] flex-1 space-y-8 px-6 py-6">
+          {/* Vision provider section */}
+          <section className="space-y-3">
+            <div className="px-1">
+              <h2 className="text-[13px] font-medium text-[#F5F5F7]">Vision provider</h2>
+              <p className="mt-0.5 text-xs text-[#8E8E93]">
+                Choose a model preset and store your API key locally
+              </p>
+            </div>
 
-          <div
-            role="radiogroup"
-            aria-label="Vision provider presets"
-            className="space-y-1"
-          >
-            {presets.map((preset) => {
-              const selected = preset.id === selectedPreset.id;
-              return (
+            {/* Grouped Card A: Provider preset radiogroup */}
+            <div
+              role="radiogroup"
+              aria-label="Vision provider presets"
+              className="divide-y divide-white/[0.06] overflow-hidden rounded-xl border border-white/[0.08] bg-[#161618]"
+            >
+              {presets.map((preset) => {
+                const selected = preset.id === selectedPreset.id;
+                return (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    role="radio"
+                    disabled={keyBusy || connTest.status === "testing"}
+                    title={
+                      preset.supports_vision
+                        ? preset.notes
+                        : "Voice transcription only. Choose a vision model for desktop tasks."
+                    }
+                    tabIndex={selected ? 0 : -1}
+                    onKeyDown={(event) => {
+                      if (!["ArrowDown", "ArrowRight", "ArrowUp", "ArrowLeft"].includes(event.key))
+                        return;
+                      event.preventDefault();
+                      const radios = Array.from(
+                        event.currentTarget.parentElement!.querySelectorAll<HTMLButtonElement>(
+                          "button:enabled"
+                        )
+                      );
+                      const direction = ["ArrowDown", "ArrowRight"].includes(event.key) ? 1 : -1;
+                      const next =
+                        radios[
+                          (radios.indexOf(event.currentTarget) + direction + radios.length) %
+                            radios.length
+                        ];
+                      next.focus();
+                      next.click();
+                    }}
+                    aria-checked={selected}
+                    onClick={() => !selected && handleSelectPreset(preset)}
+                    className={`flex w-full items-center gap-3 px-4 py-3 text-left transition-colors disabled:opacity-50 ${FOCUS_RING} ${
+                      selected ? "bg-[#1F1F23]" : "hover:bg-white/[0.03]"
+                    }`}
+                  >
+                    <span
+                      aria-hidden="true"
+                      className={`flex h-4 w-4 shrink-0 items-center justify-center rounded-full border transition-colors ${
+                        selected ? "border-sky-400 bg-sky-400/15" : "border-white/25"
+                      }`}
+                    >
+                      {selected && <span className="h-1.5 w-1.5 rounded-full bg-sky-400" />}
+                    </span>
+
+                    <div className="min-w-0 flex-1">
+                      <div className="truncate text-[13px] font-medium text-[#F5F5F7]">
+                        {preset.name}
+                      </div>
+                      <p className="mt-0.5 text-xs leading-relaxed text-[#8E8E93] [overflow-wrap:anywhere]">
+                        {preset.notes}
+                      </p>
+                    </div>
+
+                    <span className="shrink-0 rounded-md bg-white/[0.05] px-2 py-0.5 font-mono text-[11px] text-[#A1A1A6]">
+                      {preset.tier_badge}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+
+            {/* Grouped Card B: Model & Credentials */}
+            <div className="divide-y divide-white/[0.06] overflow-hidden rounded-xl border border-white/[0.08] bg-[#161618]">
+              {/* Row 1: Model ID & Base URL */}
+              <div className="grid gap-3 p-4 sm:grid-cols-2">
+                <div className="space-y-1.5">
+                  <label
+                    htmlFor="openfall-model"
+                    className="block text-xs font-medium text-[#A1A1A6]"
+                  >
+                    Model ID
+                  </label>
+                  <input
+                    id="openfall-model"
+                    disabled={connTest.status === "testing"}
+                    type="text"
+                    value={settings.active_model}
+                    onChange={(e) => {
+                      setSettings((prev) => ({ ...prev, active_model: e.target.value }));
+                      setDirty(true);
+                      setSaveFeedback(null);
+                    }}
+                    placeholder={selectedPreset.default_model}
+                    className="h-9 w-full rounded-lg border border-white/[0.08] bg-[#0E0E10] px-3 font-mono text-xs text-[#F5F5F7] placeholder-[#6E6E73] outline-none transition-colors focus:border-white/25 disabled:cursor-not-allowed disabled:opacity-60"
+                  />
+                </div>
+
+                <div className="space-y-1.5">
+                  <label
+                    htmlFor="openfall-base-url"
+                    className="block text-xs font-medium text-[#A1A1A6]"
+                  >
+                    Custom base URL <span className="text-[#8E8E93]">(optional)</span>
+                  </label>
+                  <input
+                    id="openfall-base-url"
+                    disabled={
+                      selectedPreset.id !== "custom-openai" || connTest.status === "testing"
+                    }
+                    type="url"
+                    value={settings.custom_base_url ?? ""}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setSettings((prev) => ({
+                        ...prev,
+                        custom_base_url: val.length > 0 ? val : null,
+                      }));
+                      setDirty(true);
+                      setSaveFeedback(null);
+                    }}
+                    placeholder={selectedPreset.base_url}
+                    className="h-9 w-full rounded-lg border border-white/[0.08] bg-[#0E0E10] px-3 font-mono text-xs text-[#F5F5F7] placeholder-[#6E6E73] outline-none transition-colors focus:border-white/25 disabled:cursor-not-allowed disabled:opacity-60"
+                  />
+                </div>
+              </div>
+
+              {/* Row 2: API key management */}
+              <div className="space-y-2.5 p-4">
+                <div className="flex items-center justify-between gap-2">
+                  <label
+                    htmlFor="openfall-api-key"
+                    className="text-xs font-medium text-[#A1A1A6]"
+                  >
+                    API key for {selectedPreset.name}
+                  </label>
+                  <span
+                    className={`inline-flex items-center gap-1.5 text-xs ${
+                      keySaved ? "text-emerald-400" : "text-[#8E8E93]"
+                    }`}
+                  >
+                    <span
+                      aria-hidden="true"
+                      className={`h-1.5 w-1.5 rounded-full ${
+                        keySaved ? "bg-emerald-400" : "bg-zinc-600"
+                      }`}
+                    />
+                    {keySaved ? "Key saved" : "Not set"}
+                  </span>
+                </div>
+
+                <div className="flex items-center gap-2">
+                  <input
+                    id="openfall-api-key"
+                    disabled={keyBusy || connTest.status === "testing"}
+                    onKeyDown={(event) => {
+                      if (event.key === "Enter" && !event.nativeEvent.isComposing) {
+                        event.preventDefault();
+                        void handleSaveKey();
+                      }
+                    }}
+                    type="password"
+                    autoComplete="off"
+                    value={apiKeyInput}
+                    onChange={(e) => {
+                      setApiKeyInput(e.target.value);
+                      setKeyFeedback(null);
+                      setConnTest({ status: "idle", message: null, latencyMs: null });
+                    }}
+                    placeholder={
+                      isLocalProvider
+                        ? "Optional for local Ollama"
+                        : keySaved
+                          ? "Enter a new key to replace"
+                          : "Paste API key"
+                    }
+                    className="h-9 min-w-0 flex-1 rounded-lg border border-white/[0.08] bg-[#0E0E10] px-3 text-xs text-[#F5F5F7] placeholder-[#6E6E73] outline-none transition-colors focus:border-white/25 disabled:cursor-not-allowed disabled:opacity-45"
+                  />
+
+                  <button
+                    type="button"
+                    disabled={keyBusy || connTest.status === "testing" || !apiKeyInput.trim()}
+                    onClick={() => void handleSaveKey()}
+                    className={`flex h-9 shrink-0 items-center gap-1.5 rounded-lg border border-white/[0.08] bg-[#1F1F23] px-3 text-xs font-medium text-[#F5F5F7] transition-[background-color,transform] duration-150 hover:bg-[#27272C] active:scale-[0.98] disabled:opacity-40 ${FOCUS_RING}`}
+                  >
+                    {keyBusy && <Loader2 className="h-4 w-4 animate-spin" strokeWidth={1.5} />}
+                    Save key
+                  </button>
+
+                  {keySaved && (
+                    <button
+                      type="button"
+                      disabled={keyBusy || connTest.status === "testing"}
+                      onClick={() => void handleDeleteKey()}
+                      aria-label="Delete saved key"
+                      title="Delete saved key"
+                      className={`flex h-9 shrink-0 items-center gap-1.5 rounded-lg border border-white/[0.08] bg-transparent px-3 text-xs text-rose-400 transition-[color,background-color,border-color,transform] duration-150 hover:border-rose-400/30 hover:bg-rose-400/10 active:scale-[0.98] disabled:opacity-40 ${FOCUS_RING}`}
+                    >
+                      <Trash2 className="h-4 w-4" strokeWidth={1.5} />
+                      Delete
+                    </button>
+                  )}
+                </div>
+
+                {keyFeedback && (
+                  <p
+                    role="status"
+                    className={`text-xs ${
+                      keyFeedback.kind === "ok" ? "text-emerald-400" : "text-rose-400"
+                    }`}
+                  >
+                    {keyFeedback.text}
+                  </p>
+                )}
+              </div>
+
+              {/* Row 3: Connection test */}
+              <div
+                aria-live="polite"
+                className="flex flex-wrap items-center gap-3 bg-white/[0.015] px-4 py-3 [overflow-wrap:anywhere]"
+              >
                 <button
-                  key={preset.id}
                   type="button"
-                  role="radio"
-                  disabled={keyBusy || connTest.status === "testing"}
-                  title={preset.supports_vision ? preset.notes : "Voice transcription only. Choose a vision model for desktop tasks."}
-                  tabIndex={selected ? 0 : -1}
-                  onKeyDown={(event) => {
-                    if (!["ArrowDown", "ArrowRight", "ArrowUp", "ArrowLeft"].includes(event.key)) return;
-                    event.preventDefault();
-                    const radios = Array.from(event.currentTarget.parentElement!.querySelectorAll<HTMLButtonElement>("button:enabled"));
-                    const direction = ["ArrowDown", "ArrowRight"].includes(event.key) ? 1 : -1;
-                    const next = radios[(radios.indexOf(event.currentTarget) + direction + radios.length) % radios.length];
-                    next.focus();
-                    next.click();
+                  disabled={
+                    keyBusy || !selectedPreset.supports_vision || connTest.status === "testing"
+                  }
+                  onClick={() => void handleTestConnection()}
+                  className={`flex h-8 min-w-[132px] shrink-0 items-center justify-center gap-1.5 rounded-lg border border-white/[0.08] bg-[#1F1F23] px-3 text-xs font-medium text-[#F5F5F7] transition-[background-color,transform] duration-150 hover:bg-[#27272C] active:scale-[0.98] disabled:opacity-50 ${FOCUS_RING}`}
+                >
+                  {connTest.status === "testing" && (
+                    <Loader2 className="h-4 w-4 animate-spin text-sky-400" strokeWidth={1.5} />
+                  )}
+                  Test connection
+                </button>
+
+                {!selectedPreset.supports_vision && (
+                  <p className="min-w-0 flex-1 text-xs text-[#A1A1A6]">
+                    Save this key for voice input, then select a vision provider for desktop tasks.
+                  </p>
+                )}
+                {connTest.status === "ok" && (
+                  <p className="min-w-0 flex-1 break-words text-xs text-emerald-400">
+                    {connTest.message}
+                    {connTest.latencyMs !== null && (
+                      <span className="ml-2 font-mono text-[11px] tabular-nums text-[#8E8E93]">
+                        {connTest.latencyMs}ms
+                      </span>
+                    )}
+                  </p>
+                )}
+
+                {connTest.status === "error" && (
+                  <p className="min-w-0 flex-1 break-words text-xs text-rose-400">
+                    {connTest.message}
+                    {connTest.latencyMs !== null && (
+                      <span className="ml-2 font-mono text-[11px] tabular-nums text-[#8E8E93]">
+                        {connTest.latencyMs}ms
+                      </span>
+                    )}
+                  </p>
+                )}
+              </div>
+            </div>
+          </section>
+
+          {/* Voice section */}
+          <section className="space-y-3">
+            <h2 className="px-1 text-[13px] font-medium text-[#F5F5F7]">Voice</h2>
+
+            <div className="divide-y divide-white/[0.06] overflow-hidden rounded-xl border border-white/[0.08] bg-[#161618]">
+              <div className="flex flex-wrap items-center justify-between gap-4 px-4 py-3.5">
+                <div className="min-w-0">
+                  <label
+                    htmlFor="openfall-stt"
+                    className="block text-[13px] font-medium text-[#F5F5F7]"
+                  >
+                    Speech-to-text provider
+                  </label>
+                  <p className="mt-0.5 text-xs text-[#8E8E93]">
+                    Transcribes push-to-talk audio
+                  </p>
+                </div>
+                <div className="w-full sm:w-64">
+                  <select
+                    id="openfall-stt"
+                    value={settings.stt_provider_id}
+                    onChange={(e) => {
+                      setSettings((prev) => ({ ...prev, stt_provider_id: e.target.value }));
+                      setDirty(true);
+                      setSaveFeedback(null);
+                    }}
+                    className="h-9 w-full rounded-lg border border-white/[0.08] bg-[#0E0E10] px-3 py-2 text-xs text-[#F5F5F7] outline-none transition-colors focus:border-white/25"
+                  >
+                    {STT_OPTIONS.map((opt) => (
+                      <option key={opt.id} value={opt.id} className="bg-[#161618] text-[#F5F5F7]">
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              <div className="flex items-center justify-between gap-4 px-4 py-3.5">
+                <div>
+                  <div className="text-[13px] font-medium text-[#F5F5F7]">
+                    Push-to-talk shortcut
+                  </div>
+                  <p className="mt-0.5 text-xs text-[#8E8E93]">Global toggle</p>
+                </div>
+                <div className="flex shrink-0 items-center gap-1.5">
+                  {hotkeyParts.map((part, idx) => (
+                    <span key={`${part}-${idx}`} className="inline-flex items-center gap-1.5">
+                      {idx > 0 && <span className="text-xs text-[#8E8E93]">+</span>}
+                      <kbd className="rounded-[5px] border border-white/[0.12] bg-[#0E0E10] px-2 py-1 font-mono text-[11px] text-[#F5F5F7] shadow-[inset_0_-1px_0_rgba(255,255,255,0.06)]">
+                        {part}
+                      </kbd>
+                    </span>
+                  ))}
+                </div>
+              </div>
+            </div>
+          </section>
+
+          {/* Safety section */}
+          <section className="space-y-3">
+            <h2 className="px-1 text-[13px] font-medium text-[#F5F5F7]">Safety</h2>
+
+            <div className="divide-y divide-white/[0.06] overflow-hidden rounded-xl border border-white/[0.08] bg-[#161618]">
+              <div className="flex items-center justify-between gap-4 px-4 py-3.5">
+                <div className="min-w-0">
+                  <div className="text-[13px] font-medium text-[#F5F5F7]">
+                    Confirm high-risk actions
+                  </div>
+                  <p className="mt-0.5 text-xs text-[#8E8E93]">
+                    Pause before deletes, payments, emails, or destructive terminal commands
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={settings.confirm_high_risk}
+                  aria-label="Confirm high-risk actions"
+                  onClick={() => {
+                    setSettings((prev) => ({
+                      ...prev,
+                      confirm_high_risk: !prev.confirm_high_risk,
+                    }));
+                    setDirty(true);
+                    setSaveFeedback(null);
                   }}
-                  aria-checked={selected}
-                  onClick={() => !selected && handleSelectPreset(preset)}
-                  className={`flex w-full items-center gap-3 rounded-lg border disabled:opacity-50 px-3 py-2.5 text-left transition-colors ${FOCUS_RING} ${
-                    selected
-                      ? "border-white/25 bg-[#151517]"
-                      : "border-transparent hover:bg-[#1E1E22]"
+                  className={`relative h-6 w-11 shrink-0 rounded-full p-0.5 transition-colors ${FOCUS_RING} ${
+                    settings.confirm_high_risk ? "bg-sky-400" : "bg-white/[0.14]"
                   }`}
                 >
                   <span
-                    aria-hidden="true"
-                    className={`flex h-4 w-4 shrink-0 items-center justify-center rounded-full border transition-colors ${
-                      selected ? "border-sky-400" : "border-white/20"
+                    className={`block h-5 w-5 rounded-full bg-white shadow-[0_1px_2px_rgba(0,0,0,0.4)] transition-transform duration-150 ${
+                      settings.confirm_high_risk ? "translate-x-5" : "translate-x-0"
                     }`}
-                  >
-                    {selected && <span className="h-1.5 w-1.5 rounded-full bg-sky-400" />}
-                  </span>
+                  />
+                </button>
+              </div>
 
-                  <div className="min-w-0 flex-1">
-                    <div className="truncate text-[13px] font-medium text-zinc-100">
-                      {preset.name}
-                    </div>
-                    <p className="text-xs text-zinc-400 [overflow-wrap:anywhere]">{preset.notes}</p>
+              <div className="flex flex-wrap items-center justify-between gap-4 px-4 py-3.5">
+                <div className="min-w-0">
+                  <label
+                    htmlFor="openfall-mouse-speed"
+                    className="block text-[13px] font-medium text-[#F5F5F7]"
+                  >
+                    Mouse speed
+                  </label>
+                  <p className="mt-0.5 text-xs text-[#8E8E93]">
+                    Cursor motion speed between actions
+                  </p>
+                </div>
+                <div className="flex items-center gap-3">
+                  <input
+                    id="openfall-mouse-speed"
+                    type="range"
+                    min={10}
+                    max={100}
+                    value={settings.mouse_speed_percent}
+                    onChange={(e) => {
+                      setSettings((prev) => ({
+                        ...prev,
+                        mouse_speed_percent: Number(e.target.value),
+                      }));
+                      setDirty(true);
+                      setSaveFeedback(null);
+                    }}
+                    className="openfall-range w-40"
+                  />
+                  <span className="w-10 text-right font-mono text-xs tabular-nums text-[#F5F5F7]">
+                    {settings.mouse_speed_percent}%
+                  </span>
+                </div>
+              </div>
+
+              <div className="flex items-center justify-between gap-4 px-4 py-3.5">
+                <div className="min-w-0">
+                  <label
+                    htmlFor="openfall-max-steps"
+                    className="block text-[13px] font-medium text-[#F5F5F7]"
+                  >
+                    Max steps per task
+                  </label>
+                  <p className="mt-0.5 text-xs text-[#8E8E93]">
+                    Stops automatically after reaching this limit
+                  </p>
+                </div>
+                <input
+                  id="openfall-max-steps"
+                  type="number"
+                  min={1}
+                  max={200}
+                  value={settings.max_steps}
+                  onChange={(e) => {
+                    setSettings((prev) => ({
+                      ...prev,
+                      max_steps: Number(e.target.value),
+                    }));
+                    setDirty(true);
+                    setSaveFeedback(null);
+                  }}
+                  className="openfall-number h-9 w-24 shrink-0 rounded-lg border border-white/[0.08] bg-[#0E0E10] px-3 text-right font-mono text-xs tabular-nums text-[#F5F5F7] outline-none transition-colors focus:border-white/25"
+                />
+              </div>
+
+              {/* Sensitive window blocklist */}
+              <div className="space-y-3 p-4">
+                <div>
+                  <div className="text-[13px] font-medium text-[#F5F5F7]">
+                    Sensitive window blocklist
                   </div>
+                  <p className="mt-0.5 text-xs text-[#8E8E93]">
+                    OpenFall refuses to observe or act when an active window title matches any
+                    keyword
+                  </p>
+                </div>
 
-                  <span className="shrink-0 font-mono text-[11px] text-zinc-500">
-                    {preset.tier_badge}
-                  </span>
-                </button>
-              );
-            })}
-          </div>
-
-          {/* Model ID and optional Base URL */}
-          <div className="grid gap-3 pt-2 sm:grid-cols-2">
-            <div className="space-y-1.5">
-              <label
-                htmlFor="openfall-model"
-                className="block text-xs font-medium text-zinc-400"
-              >
-                Model ID
-              </label>
-              <input
-                id="openfall-model"
-                disabled={connTest.status === "testing"}
-                type="text"
-                value={settings.active_model}
-                onChange={(e) => {
-                  setSettings((prev) => ({ ...prev, active_model: e.target.value }));
-                  setDirty(true);
-                  setSaveFeedback(null);
-                }}
-                placeholder={selectedPreset.default_model}
-                className="w-full rounded-lg border border-white/[0.08] bg-[#151517] px-3 py-2 font-mono text-xs text-zinc-100 placeholder-zinc-500 outline-none transition-colors focus:border-white/25"
-              />
-            </div>
-
-            <div className="space-y-1.5">
-              <label
-                htmlFor="openfall-base-url"
-                className="block text-xs font-medium text-zinc-400"
-              >
-                Custom base URL <span className="text-zinc-500">(optional)</span>
-              </label>
-              <input
-                id="openfall-base-url"
-                disabled={selectedPreset.id !== "custom-openai" || connTest.status === "testing"}
-                type="url"
-                value={settings.custom_base_url ?? ""}
-                onChange={(e) => {
-                  const val = e.target.value;
-                  setSettings((prev) => ({
-                    ...prev,
-                    custom_base_url: val.length > 0 ? val : null,
-                  }));
-                  setDirty(true);
-                  setSaveFeedback(null);
-                }}
-                placeholder={selectedPreset.base_url}
-                className="w-full rounded-lg border border-white/[0.08] bg-[#151517] px-3 py-2 font-mono text-xs text-zinc-100 placeholder-zinc-500 outline-none transition-colors focus:border-white/25"
-              />
-            </div>
-          </div>
-
-          {/* API key management */}
-          <div className="space-y-2 pt-2">
-            <div className="flex items-center justify-between gap-2">
-              <label
-                htmlFor="openfall-api-key"
-                className="text-xs font-medium text-zinc-400"
-              >
-                API key for {selectedPreset.name}
-              </label>
-              <span
-                className={`text-xs ${keySaved ? "text-emerald-400" : "text-zinc-500"}`}
-              >
-                {keySaved ? "Key saved" : "Not set"}
-              </span>
-            </div>
-
-            <div className="flex items-center gap-2">
-              <input
-                id="openfall-api-key"
-                disabled={keyBusy || connTest.status === "testing"}
-                onKeyDown={(event) => {
-                  if (event.key === "Enter" && !event.nativeEvent.isComposing) {
-                    event.preventDefault();
-                    void handleSaveKey();
-                  }
-                }}
-                type="password"
-                autoComplete="off"
-                value={apiKeyInput}
-                onChange={(e) => {
-                  setApiKeyInput(e.target.value);
-                  setKeyFeedback(null);
-                  setConnTest({ status: "idle", message: null, latencyMs: null });
-                }}
-                placeholder={
-                  isLocalProvider
-                    ? "Optional for local Ollama"
-                    : keySaved
-                      ? "Enter a new key to replace"
-                      : "Paste API key"
-                }
-                className="min-w-0 flex-1 rounded-lg border border-white/[0.08] bg-[#151517] px-3 py-2 text-xs text-zinc-100 placeholder-zinc-500 outline-none transition-colors focus:border-white/25"
-              />
-
-              <button
-                type="button"
-                disabled={keyBusy || connTest.status === "testing" || !apiKeyInput.trim()}
-                onClick={() => void handleSaveKey()}
-                className={`flex h-8 shrink-0 items-center gap-1.5 rounded-lg border border-white/[0.08] bg-[#1E1E22] px-3 text-xs font-medium text-zinc-100 transition-colors hover:border-white/20 disabled:opacity-40 ${FOCUS_RING}`}
-              >
-                {keyBusy && <Loader2 className="h-4 w-4 animate-spin" strokeWidth={1.5} />}
-                Save key
-              </button>
-
-              {keySaved && (
-                <button
-                  type="button"
-                  disabled={keyBusy || connTest.status === "testing"}
-                  onClick={() => void handleDeleteKey()}
-                  aria-label="Delete saved key"
-                  title="Delete saved key"
-                  className={`flex h-8 shrink-0 items-center gap-1.5 rounded-lg border border-white/[0.08] px-2.5 text-xs text-rose-400 transition-colors hover:border-rose-400/30 hover:bg-rose-400/10 disabled:opacity-40 ${FOCUS_RING}`}
-                >
-                  <Trash2 className="h-4 w-4" strokeWidth={1.5} />
-                  Delete
-                </button>
-              )}
-            </div>
-
-            {keyFeedback && (
-              <p
-                role="status"
-                className={`text-xs ${
-                  keyFeedback.kind === "ok" ? "text-emerald-400" : "text-rose-400"
-                }`}
-              >
-                {keyFeedback.text}
-              </p>
-            )}
-
-            {/* Connection test row */}
-            <div aria-live="polite" className="flex min-h-10 flex-wrap items-start gap-2 pt-1 [overflow-wrap:anywhere]">
-              <button
-                type="button"
-                disabled={keyBusy || !selectedPreset.supports_vision || connTest.status === "testing"}
-                onClick={() => void handleTestConnection()}
-                className={`flex h-8 w-36 shrink-0 items-center justify-center gap-1.5 rounded-lg border border-white/[0.08] bg-[#151517] px-3 text-xs font-medium text-zinc-200 transition-colors hover:bg-[#1E1E22] disabled:opacity-50 ${FOCUS_RING}`}
-              >
-                {connTest.status === "testing" && (
-                  <Loader2 className="h-4 w-4 animate-spin text-sky-400" strokeWidth={1.5} />
-                )}
-                Test connection
-              </button>
-
-              {!selectedPreset.supports_vision && (
-                <p className="min-w-0 flex-1 text-xs text-zinc-400">
-                  Save this key for voice input, then select a vision provider for desktop tasks.
-                </p>
-              )}
-              {connTest.status === "ok" && (
-                <p className="min-w-0 flex-1 break-words pt-1.5 text-xs text-emerald-400">
-                  {connTest.message}
-                </p>
-              )}
-
-              {connTest.status === "error" && (
-                <p className="min-w-0 flex-1 break-words pt-1.5 text-xs text-rose-400">
-                  {connTest.message}
-                  {connTest.latencyMs !== null && (
-                    <span className="ml-2 font-mono text-[11px] tabular-nums text-zinc-500">
-                      {connTest.latencyMs}ms
-                    </span>
-                  )}
-                </p>
-              )}
-            </div>
-          </div>
-        </section>
-
-        {/* Voice section */}
-        <section className="space-y-4 border-t border-white/[0.08] py-6">
-          <h2 className="text-sm font-medium text-zinc-100">Voice</h2>
-
-          <div className="grid gap-3 sm:grid-cols-2">
-            <div className="space-y-1.5">
-              <label
-                htmlFor="openfall-stt"
-                className="block text-xs font-medium text-zinc-400"
-              >
-                Speech-to-text provider
-              </label>
-              <select
-                id="openfall-stt"
-                value={settings.stt_provider_id}
-                onChange={(e) => {
-                  setSettings((prev) => ({ ...prev, stt_provider_id: e.target.value }));
-                  setDirty(true);
-                  setSaveFeedback(null);
-                }}
-                className="w-full rounded-lg border border-white/[0.08] bg-[#151517] px-3 py-2 text-xs text-zinc-100 outline-none transition-colors focus:border-white/25"
-              >
-                {STT_OPTIONS.map((opt) => (
-                  <option key={opt.id} value={opt.id} className="bg-[#151517] text-zinc-100">
-                    {opt.label}
-                  </option>
-                ))}
-              </select>
-            </div>
-
-            <div className="space-y-1.5">
-              <div className="text-xs font-medium text-zinc-400">Push-to-talk shortcut</div>
-              <div className="flex h-[34px] items-center justify-between rounded-lg border border-white/[0.08] bg-[#151517] px-3">
-                <kbd className="rounded border border-white/10 bg-[#0E0E10] px-1.5 py-0.5 font-mono text-[11px] text-zinc-200">
-                  {formatHotkey(settings.ptt_hotkey || "Ctrl+Space")}
-                </kbd>
-                <span className="text-xs text-zinc-500">Global toggle</span>
-              </div>
-            </div>
-          </div>
-        </section>
-
-        {/* Safety section */}
-        <section className="space-y-4 border-t border-white/[0.08] py-6">
-          <h2 className="text-sm font-medium text-zinc-100">Safety</h2>
-
-          <div className="flex items-center justify-between gap-4">
-            <div>
-              <div className="text-[13px] font-medium text-zinc-100">
-                Confirm high-risk actions
-              </div>
-              <p className="mt-0.5 text-xs text-zinc-500">
-                Pause before deletes, payments, emails, or destructive terminal commands
-              </p>
-            </div>
-            <button
-              type="button"
-              role="switch"
-              aria-checked={settings.confirm_high_risk}
-              aria-label="Confirm high-risk actions"
-              onClick={() => {
-                setSettings((prev) => ({
-                  ...prev,
-                  confirm_high_risk: !prev.confirm_high_risk,
-                }));
-                setDirty(true);
-                setSaveFeedback(null);
-              }}
-              className={`relative h-6 w-10 shrink-0 rounded-full border transition-colors ${FOCUS_RING} ${
-                settings.confirm_high_risk
-                  ? "border-zinc-100 bg-zinc-100"
-                  : "border-white/[0.12] bg-[#151517]"
-              }`}
-            >
-              <span
-                className={`absolute top-0.5 left-0.5 h-4 w-4 rounded-full transition-transform ${
-                  settings.confirm_high_risk
-                    ? "translate-x-4 bg-zinc-950"
-                    : "translate-x-0 bg-zinc-400"
-                }`}
-              />
-            </button>
-          </div>
-
-          <div className="grid gap-4 pt-1 sm:grid-cols-2">
-            <div className="space-y-2">
-              <div className="flex items-center justify-between text-xs">
-                <label htmlFor="openfall-mouse-speed" className="font-medium text-zinc-400">
-                  Mouse speed
-                </label>
-                <span className="font-mono tabular-nums text-zinc-300">
-                  {settings.mouse_speed_percent}%
-                </span>
-              </div>
-              <input
-                id="openfall-mouse-speed"
-                type="range"
-                min={10}
-                max={100}
-                value={settings.mouse_speed_percent}
-                onChange={(e) => {
-                  setSettings((prev) => ({
-                    ...prev,
-                    mouse_speed_percent: Number(e.target.value),
-                  }));
-                  setDirty(true);
-                  setSaveFeedback(null);
-                }}
-                className="w-full accent-zinc-200"
-              />
-            </div>
-
-            <div className="space-y-1.5">
-              <label
-                htmlFor="openfall-max-steps"
-                className="block text-xs font-medium text-zinc-400"
-              >
-                Max steps per task
-              </label>
-              <input
-                id="openfall-max-steps"
-                type="number"
-                min={1}
-                max={200}
-                value={settings.max_steps}
-                onChange={(e) => {
-                  setSettings((prev) => ({
-                    ...prev,
-                    max_steps: Number(e.target.value),
-                  }));
-                  setDirty(true);
-                  setSaveFeedback(null);
-                }}
-                className="w-full rounded-lg border border-white/[0.08] bg-[#151517] px-3 py-1.5 font-mono text-xs tabular-nums text-zinc-100 outline-none transition-colors focus:border-white/25"
-              />
-            </div>
-          </div>
-
-          {/* Sensitive window blocklist */}
-          <div className="space-y-2 pt-2">
-            <div>
-              <div className="text-xs font-medium text-zinc-400">
-                Sensitive window blocklist
-              </div>
-              <p className="mt-0.5 text-xs text-zinc-500">
-                OpenFall refuses to observe or act when an active window title matches any keyword
-              </p>
-            </div>
-
-            <div className="flex items-center gap-2">
-              <input
-                type="text"
-                value={newKeyword}
-                onChange={(e) => setNewKeyword(e.target.value)}
-                onKeyDown={handleKeywordKeyDown}
-                placeholder="Add keyword (e.g. 1Password, PayPal)"
-                className="min-w-0 flex-1 rounded-lg border border-white/[0.08] bg-[#151517] px-3 py-1.5 text-xs text-zinc-100 placeholder-zinc-500 outline-none transition-colors focus:border-white/25"
-              />
-              <button
-                type="button"
-                onClick={handleAddKeyword}
-                disabled={!newKeyword.trim()}
-                className={`flex h-8 shrink-0 items-center gap-1 rounded-lg border border-white/[0.08] bg-[#151517] px-3 text-xs font-medium text-zinc-200 transition-colors hover:bg-[#1E1E22] disabled:opacity-40 ${FOCUS_RING}`}
-              >
-                <Plus className="h-4 w-4" strokeWidth={1.5} />
-                Add
-              </button>
-            </div>
-
-            {settings.blocked_window_keywords.length > 0 && (
-              <div className="flex flex-wrap gap-1.5 pt-1">
-                {settings.blocked_window_keywords.map((kw) => (
-                  <span
-                    key={kw}
-                    className="inline-flex max-w-full items-center gap-1 rounded-md border border-white/[0.08] bg-[#151517] px-2 py-1 text-xs text-zinc-300"
+                <div className="flex items-center gap-2">
+                  <input
+                    type="text"
+                    value={newKeyword}
+                    onChange={(e) => setNewKeyword(e.target.value)}
+                    onKeyDown={handleKeywordKeyDown}
+                    placeholder="Add keyword, e.g. 1Password or PayPal"
+                    className="h-9 min-w-0 flex-1 rounded-lg border border-white/[0.08] bg-[#0E0E10] px-3 text-xs text-[#F5F5F7] placeholder-[#6E6E73] outline-none transition-colors focus:border-white/25"
+                  />
+                  <button
+                    type="button"
+                    onClick={handleAddKeyword}
+                    disabled={!newKeyword.trim()}
+                    className={`flex h-9 shrink-0 items-center gap-1 rounded-lg border border-white/[0.08] bg-[#1F1F23] px-3 text-xs font-medium text-[#F5F5F7] transition-[background-color,transform] duration-150 hover:bg-[#27272C] active:scale-[0.98] disabled:opacity-40 ${FOCUS_RING}`}
                   >
-                    <span className="min-w-0 [overflow-wrap:anywhere]">{kw}</span>
-                    <button
-                      type="button"
-                      onClick={() => handleRemoveKeyword(kw)}
-                      aria-label={`Remove ${kw}`}
-                      className={`rounded p-0.5 text-zinc-500 transition-colors hover:bg-[#1E1E22] hover:text-zinc-100 ${FOCUS_RING}`}
-                    >
-                      <X className="h-3.5 w-3.5" strokeWidth={1.5} />
-                    </button>
-                  </span>
-                ))}
+                    <Plus className="h-4 w-4" strokeWidth={1.5} />
+                    Add
+                  </button>
+                </div>
+
+                {settings.blocked_window_keywords.length > 0 && (
+                  <div className="flex flex-wrap gap-1.5">
+                    {settings.blocked_window_keywords.map((kw) => (
+                      <span
+                        key={kw}
+                        className="inline-flex max-w-full items-center gap-1 rounded-lg border border-white/[0.08] bg-[#0E0E10] py-1 pl-2.5 pr-1.5 text-xs text-[#E5E5EA]"
+                      >
+                        <span className="min-w-0 [overflow-wrap:anywhere]">{kw}</span>
+                        <button
+                          type="button"
+                          onClick={() => handleRemoveKeyword(kw)}
+                          aria-label={`Remove ${kw}`}
+                          className={`rounded p-0.5 text-[#8E8E93] transition-colors hover:bg-[#1F1F23] hover:text-[#F5F5F7] ${FOCUS_RING}`}
+                        >
+                          <X className="h-3.5 w-3.5" strokeWidth={1.5} />
+                        </button>
+                      </span>
+                    ))}
+                  </div>
+                )}
               </div>
-            )}
-          </div>
+            </div>
 
-          <p className="pt-1 text-xs text-zinc-500">
-            Emergency stop:{" "}
-            <kbd className="rounded border border-white/10 bg-[#151517] px-1.5 py-0.5 font-mono text-[11px] text-zinc-300">
-              Esc
-            </kbd>{" "}
-            × 2 within{" "}
-            <span className="font-mono tabular-nums text-zinc-400">
-              {settings.double_esc_window_ms}ms
-            </span>{" "}
-            or move your mouse to pause immediately
-          </p>
-        </section>
+            <p className="px-1 text-xs text-[#8E8E93]">
+              Emergency stop:{" "}
+              <kbd className="rounded-[5px] border border-white/[0.12] bg-[#161618] px-1.5 py-0.5 font-mono text-[11px] text-[#F5F5F7] shadow-[inset_0_-1px_0_rgba(255,255,255,0.06)]">
+                Esc
+              </kbd>{" "}
+              × 2 within{" "}
+              <span className="font-mono tabular-nums text-[#A1A1A6]">
+                {settings.double_esc_window_ms}ms
+              </span>{" "}
+              or move your mouse to pause immediately
+            </p>
+          </section>
+        </div>
 
-        {/* Footer actions */}
-        <footer className="sticky bottom-0 flex flex-wrap items-center justify-between gap-3 border-t border-white/[0.08] bg-[#0E0E10] py-3 [overflow-wrap:anywhere]">
-          <div className="flex items-center gap-3">
-            <button
-              type="button"
-              disabled={resetting}
-              onClick={() => void handleResetHistory()}
-              className={`flex items-center gap-1.5 rounded-lg px-1 py-1 text-xs text-zinc-400 transition-colors hover:text-zinc-100 disabled:opacity-40 ${FOCUS_RING}`}
-            >
-              {resetting && <Loader2 className="h-4 w-4 animate-spin" strokeWidth={1.5} />}
-              Reset history
-            </button>
-            {resetFeedback && (
-              <span className="text-xs text-zinc-400">{resetFeedback}</span>
-            )}
-          </div>
-
-          <div className="flex items-center gap-3">
-            {dirty && !saveFeedback && (
-              <span className="text-xs text-amber-400">Unsaved changes</span>
-            )}
-            {saveFeedback && (
-              <span
-                className={`text-xs ${
-                  saveFeedback.kind === "ok" ? "text-emerald-400" : "text-rose-400"
-                }`}
+        {/* Sticky translucent footer */}
+        <footer className="sticky bottom-0 z-10 mt-auto border-t border-white/[0.08] bg-[#0E0E10]/88 backdrop-blur-xl">
+          <div className="mx-auto flex w-full max-w-[600px] flex-wrap items-center justify-between gap-3 px-6 py-3 [overflow-wrap:anywhere]">
+            <div className="flex items-center gap-3">
+              <button
+                type="button"
+                disabled={resetting}
+                onClick={() => void handleResetHistory()}
+                className={`flex items-center gap-1.5 rounded-lg px-1 py-1 text-xs text-[#A1A1A6] transition-colors hover:text-[#F5F5F7] disabled:opacity-40 ${FOCUS_RING}`}
               >
-                {saveFeedback.text}
-              </span>
-            )}
+                {resetting && <Loader2 className="h-4 w-4 animate-spin" strokeWidth={1.5} />}
+                Reset history
+              </button>
+              {resetFeedback && (
+                <span className="text-xs text-[#A1A1A6]">{resetFeedback}</span>
+              )}
+            </div>
 
-            <button
-              type="submit"
-              disabled={saving}
-              className={`flex h-9 items-center gap-1.5 rounded-lg bg-zinc-100 px-4 text-xs font-medium text-zinc-950 transition-colors hover:bg-white disabled:opacity-50 ${FOCUS_RING}`}
-            >
-              {saving && <Loader2 className="h-4 w-4 animate-spin" strokeWidth={1.5} />}
-              Save settings
-            </button>
+            <div className="flex items-center gap-3">
+              {dirty && !saveFeedback && (
+                <span className="inline-flex items-center gap-1.5 text-xs text-amber-400">
+                  <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-amber-400" />
+                  Unsaved changes
+                </span>
+              )}
+              {saveFeedback && (
+                <span
+                  className={`text-xs ${
+                    saveFeedback.kind === "ok" ? "text-emerald-400" : "text-rose-400"
+                  }`}
+                >
+                  {saveFeedback.text}
+                </span>
+              )}
+
+              <button
+                type="submit"
+                disabled={saving}
+                className={`flex h-9 items-center gap-1.5 rounded-lg bg-[#F5F5F7] px-4 text-xs font-medium text-[#0E0E10] shadow-[inset_0_0.5px_0_rgba(255,255,255,0.65)] transition-[background-color,transform] duration-150 hover:bg-white active:scale-[0.98] disabled:opacity-50 ${FOCUS_RING}`}
+              >
+                {saving && <Loader2 className="h-4 w-4 animate-spin" strokeWidth={1.5} />}
+                Save settings
+              </button>
+            </div>
           </div>
         </footer>
       </form>

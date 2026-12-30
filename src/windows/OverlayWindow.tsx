@@ -84,7 +84,7 @@ export function OverlayWindow() {
     <div className="pointer-events-none fixed inset-0 overflow-hidden select-none">
       {/* Perimeter hairline when agent is active */}
       <div
-        className={`fixed inset-0 border-[1.5px] border-sky-400/45 transition-opacity duration-200 ${
+        className={`fixed inset-0 border-[1.5px] border-sky-400/50 transition-opacity duration-200 ${
           active ? "opacity-100" : "opacity-0"
         }`}
       />
@@ -94,7 +94,7 @@ export function OverlayWindow() {
         <div key={ripple.id} className="pointer-events-none fixed inset-0">
           <span
             style={{ left: ripple.x, top: ripple.y }}
-            className="animate-ripple-out fixed h-8 w-8 rounded-full border-[1.5px] border-sky-400 bg-sky-400/10"
+            className="animate-ripple-out fixed h-8 w-8 rounded-full border-[1.5px] border-sky-400 bg-sky-400/[0.08]"
           />
           <span
             style={{ left: ripple.x, top: ripple.y }}
@@ -106,7 +106,7 @@ export function OverlayWindow() {
                 left: `clamp(min(128px, 50vw), ${ripple.x}px, max(50vw, 100vw - 128px))`,
                 top: ripple.y < 40 ? ripple.y + 14 : ripple.y - 28,
               }}
-              className="animate-label-pop fixed max-w-[min(240px,90vw)] truncate rounded-md border border-white/12 bg-[#141416]/92 px-2 py-0.5 text-[11px] font-medium text-zinc-100"
+              className="animate-label-pop fixed max-w-[min(240px,90vw)] truncate rounded-lg border border-white/[0.12] bg-[#141416]/94 px-2.5 py-1 text-[11px] font-medium text-[#F5F5F7] shadow-[inset_0_0.5px_0_rgba(255,255,255,0.09),0_6px_16px_rgba(0,0,0,0.45)] backdrop-blur-md"
             >
               {ripple.label}
             </span>

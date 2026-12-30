@@ -34,70 +34,75 @@ export function ConfirmModal({ request, onDecision }: ConfirmModalProps) {
       }}
       aria-labelledby="openfall-confirm-title"
       aria-describedby="openfall-confirm-reason"
-      className="animate-fade-in-up w-full rounded-xl border border-amber-400/25 bg-[#151517] p-3 shadow-[0_8px_24px_rgba(0,0,0,0.45)]"
+      className="openfall-floating animate-fade-in-up w-full rounded-2xl border border-white/[0.10] bg-[#161618]/98 p-4 backdrop-blur-xl"
     >
-      <div tabIndex={0} aria-label="Action details" className="openfall-scroll flex max-h-40 items-start gap-2 overflow-y-auto [overflow-wrap:anywhere]">
-        <ShieldAlert
-          className="mt-0.5 h-4 w-4 shrink-0 text-amber-400"
-          strokeWidth={1.5}
-        />
+      <div
+        tabIndex={0}
+        aria-label="Action details"
+        className="openfall-scroll flex max-h-40 items-start gap-3 overflow-y-auto [overflow-wrap:anywhere]"
+      >
+        <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-amber-400/10 text-amber-400">
+          <ShieldAlert className="h-4 w-4" strokeWidth={1.5} />
+        </div>
 
         <div className="min-w-0 flex-1 space-y-2">
           <div className="flex items-center justify-between gap-2">
             <h2
               id="openfall-confirm-title"
-              className="min-w-0 text-[13px] font-medium text-zinc-100"
+              className="min-w-0 text-[13px] font-medium text-[#F5F5F7]"
             >
               {request.action_label}
             </h2>
-            <span className="shrink-0 text-xs font-medium text-amber-400">
-              Confirm
+            <span className="shrink-0 text-xs text-amber-400/90">
+              Approval required
             </span>
           </div>
 
           {request.detail && (
-            <p className="whitespace-pre-wrap break-words rounded-lg border border-white/[0.08] bg-[#0E0E10] px-2 py-1.5 font-mono text-[11px] text-zinc-200">
+            <p className="whitespace-pre-wrap break-words rounded-lg border border-white/[0.06] bg-[#0E0E10] px-3 py-2 font-mono text-[11.5px] leading-relaxed text-[#E5E5EA]">
               {request.detail}
             </p>
           )}
 
           <p
             id="openfall-confirm-reason"
-            className="text-xs leading-relaxed text-zinc-400"
+            className="text-xs leading-relaxed text-[#A1A1A6]"
           >
             {request.reason}
           </p>
         </div>
       </div>
 
-      <div className="mt-3 flex items-center justify-end gap-2">
+      <div className="mt-3.5 flex items-center justify-between gap-2 border-t border-white/[0.06] pt-3">
         <button
           autoFocus
           type="button"
           disabled={submitting !== null}
           onClick={() => void handleChoose("cancel")}
-          className={`h-8 rounded-lg border border-white/[0.08] px-3 text-xs font-medium text-rose-400 transition-colors hover:border-rose-400/30 hover:bg-rose-400/10 disabled:opacity-40 ${FOCUS_RING}`}
+          className={`h-8 rounded-lg border border-white/[0.08] bg-transparent px-3 text-xs font-medium text-rose-400 transition-[color,background-color,border-color,transform] duration-150 hover:border-rose-400/30 hover:bg-rose-400/10 active:scale-[0.98] disabled:opacity-40 ${FOCUS_RING}`}
         >
           Cancel
         </button>
 
-        <button
-          type="button"
-          disabled={submitting !== null}
-          onClick={() => void handleChoose("allow_task")}
-          className={`h-8 rounded-lg border border-white/[0.08] bg-[#1E1E22] px-3 text-xs font-medium text-zinc-200 transition-colors hover:border-white/20 disabled:opacity-40 ${FOCUS_RING}`}
-        >
-          Allow for task
-        </button>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            disabled={submitting !== null}
+            onClick={() => void handleChoose("allow_task")}
+            className={`h-8 rounded-lg border border-white/[0.08] bg-[#1F1F23] px-3 text-xs font-medium text-[#F5F5F7] transition-[background-color,transform] duration-150 hover:bg-[#27272C] active:scale-[0.98] disabled:opacity-40 ${FOCUS_RING}`}
+          >
+            Allow for task
+          </button>
 
-        <button
-          type="button"
-          disabled={submitting !== null}
-          onClick={() => void handleChoose("allow_once")}
-          className={`h-8 rounded-lg bg-zinc-100 px-3 text-xs font-medium text-zinc-950 transition-colors hover:bg-white disabled:opacity-40 ${FOCUS_RING}`}
-        >
-          Allow once
-        </button>
+          <button
+            type="button"
+            disabled={submitting !== null}
+            onClick={() => void handleChoose("allow_once")}
+            className={`h-8 rounded-lg bg-[#F5F5F7] px-3.5 text-xs font-medium text-[#0E0E10] shadow-[inset_0_0.5px_0_rgba(255,255,255,0.6)] transition-[background-color,transform] duration-150 hover:bg-white active:scale-[0.98] disabled:opacity-40 ${FOCUS_RING}`}
+          >
+            Allow once
+          </button>
+        </div>
       </div>
     </div>
   );

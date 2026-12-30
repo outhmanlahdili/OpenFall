@@ -1,5 +1,14 @@
 @import "tailwindcss";
 
+:root {
+  --of-bg: #0e0e10;
+  --of-surface: #161618;
+  --of-raised: #1f1f23;
+  --of-border: rgba(255, 255, 255, 0.08);
+  --of-accent: #38bdf8;
+  --of-ease: cubic-bezier(0.22, 1, 0.36, 1);
+}
+
 @layer base {
   html,
   body,
@@ -10,7 +19,7 @@
     padding: 0;
     background: transparent;
     overflow: hidden;
-    font-family: "Segoe UI Variable", "Segoe UI", system-ui, -apple-system, sans-serif;
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI Variable", "Segoe UI", system-ui, sans-serif;
     -webkit-font-smoothing: antialiased;
     color-scheme: dark;
   }
@@ -18,8 +27,23 @@
   kbd,
   code,
   .font-mono {
-    font-family: "Cascadia Mono", "Consolas", ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-family: "SF Mono", "Cascadia Mono", "Consolas", ui-monospace, SFMono-Regular, Menlo, monospace;
   }
+
+  input,
+  textarea {
+    caret-color: var(--of-accent);
+  }
+
+  ::selection {
+    background: rgba(56, 189, 248, 0.28);
+    color: #f5f5f7;
+  }
+}
+
+/* Tactile dark surface depth for floating transparent windows */
+.openfall-floating {
+  box-shadow: inset 0 0.5px 0 rgba(255, 255, 255, 0.09), 0 14px 36px rgba(0, 0, 0, 0.52);
 }
 
 /* Click feedback ripple on OverlayWindow */
@@ -38,7 +62,7 @@
 }
 
 .animate-ripple-out {
-  animation: ripple-out 600ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+  animation: ripple-out 600ms var(--of-ease) forwards;
 }
 
 /* Target label float-and-fade on OverlayWindow */
@@ -62,7 +86,7 @@
 }
 
 .animate-label-pop {
-  animation: label-pop 640ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+  animation: label-pop 640ms var(--of-ease) forwards;
 }
 
 /* Calm opacity pulse for active listening/acting indicator dot only */
@@ -93,15 +117,82 @@
 }
 
 .animate-fade-in-up {
-  animation: fade-in-up 160ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+  animation: fade-in-up 160ms var(--of-ease) forwards;
+}
+
+/* Hide default light-gray numeric spin buttons in dark mode */
+.openfall-number {
+  -moz-appearance: textfield;
+}
+
+.openfall-number::-webkit-outer-spin-button,
+.openfall-number::-webkit-inner-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+
+/* Refined macOS-style dark range slider */
+.openfall-range {
+  -webkit-appearance: none;
+  appearance: none;
+  height: 4px;
+  border-radius: 9999px;
+  background: rgba(255, 255, 255, 0.14);
+  outline: none;
+  cursor: pointer;
+}
+
+.openfall-range::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 16px;
+  height: 16px;
+  border-radius: 9999px;
+  background: #f5f5f7;
+  border: 0.5px solid rgba(0, 0, 0, 0.25);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.45);
+  transition: transform 120ms var(--of-ease);
+}
+
+.openfall-range::-webkit-slider-thumb:active {
+  transform: scale(0.94);
+}
+
+.openfall-range::-moz-range-thumb {
+  width: 16px;
+  height: 16px;
+  border-radius: 9999px;
+  background: #f5f5f7;
+  border: 0.5px solid rgba(0, 0, 0, 0.25);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.45);
+  transition: transform 120ms var(--of-ease);
+}
+
+.openfall-range::-moz-range-thumb:active {
+  transform: scale(0.94);
+}
+
+.openfall-range:focus-visible::-webkit-slider-thumb {
+  box-shadow: 0 0 0 2px rgba(255, 255, 255, 0.28), 0 1px 3px rgba(0, 0, 0, 0.45);
+}
+
+.openfall-range:focus-visible::-moz-range-thumb {
+  box-shadow: 0 0 0 2px rgba(255, 255, 255, 0.28), 0 1px 3px rgba(0, 0, 0, 0.45);
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .animate-fade-in-up, .animate-live-dot, .animate-ripple-out, .animate-label-pop {
+  .animate-fade-in-up,
+  .animate-live-dot,
+  .animate-ripple-out,
+  .animate-label-pop {
     animation: none;
   }
-  .animate-ripple-out { transform: translate(-50%, -50%); }
-  .animate-label-pop { transform: translateX(-50%); }
+  .animate-ripple-out {
+    transform: translate(-50%, -50%);
+  }
+  .animate-label-pop {
+    transform: translateX(-50%);
+  }
 }
 
 /* Refined dark scrollbars for TraceDrawer and SettingsWindow */
@@ -125,5 +216,5 @@
 }
 
 .openfall-scroll::-webkit-scrollbar-thumb:hover {
-  background-color: rgba(255, 255, 255, 0.24);
+  background-color: rgba(255, 255, 255, 0.26);
 }
