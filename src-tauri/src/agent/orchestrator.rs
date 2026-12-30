@@ -491,9 +491,10 @@ impl AgentOrchestrator {
             if self.needs_refresh.load(Ordering::SeqCst) {
                 continue;
             }
+            let action_display = format_action_detail(&action, target_label.as_deref());
             self.update_status(env.as_ref(), |st| {
                 st.phase = AgentPhase::Acting;
-                st.last_action = action.detail();
+                st.last_action = action_display.clone();
             });
 
             let execution = env.execute(&action, &observed.elements, speed_percent);
@@ -503,7 +504,7 @@ impl AgentOrchestrator {
             let ripple_coords = match execution {
                 Ok(coords) => coords,
                 Err(err)
-                    if err.contains("not found in current view")
+                    if is_recoverable_execution_error(&err)
                         && consecutive_recoverable_errors < 2 =>
                 {
                     consecutive_recoverable_errors += 1;
@@ -514,7 +515,7 @@ impl AgentOrchestrator {
                     });
                     observed = env.observe().map_err(|e| self.finish_error(env.as_ref(), e))?;
                     stuck_hint = Some(format!(
-                        "Your previous action failed: {err}. Check for completion first. Re-identify the target in the current frame. Never bypass a failed target check with a guessed coordinate."
+                        "Your previous action failed: {err}. Check for completion first and fix the argument (for Chrome/Edge profiles use open_app with --profile-directory=\"<Name>\" or open plain \"chrome\" and click the profile card; for websites inside an active browser use Ctrl+L + type_text). Never bypass a failed target check with a guessed coordinate."
                     ));
                     continue;
                 }
@@ -530,11 +531,17 @@ impl AgentOrchestrator {
             executed_actions += 1;
             self.update_status(env.as_ref(), |st| {
                 st.steps_completed = executed_actions;
-                st.last_action = action.detail();
+                st.last_action = action_display.clone();
             });
 
             if self.should_abort(env.as_ref()) {
-                self.record_step(env.as_ref(), step, &action);
+                self.record_step_with_change(
+                    env.as_ref(),
+                    step,
+                    &action,
+                    true,
+                    target_label.as_deref(),
+                );
                 return Ok(self.finish_aborted(env.as_ref()));
             }
 
@@ -547,12 +554,24 @@ impl AgentOrchestrator {
             let next_observed = match env.observe() {
                 Ok(screen) => screen,
                 Err(err) => {
-                    self.record_step(env.as_ref(), step, &action);
+                    self.record_step_with_change(
+                        env.as_ref(),
+                        step,
+                        &action,
+                        true,
+                        target_label.as_deref(),
+                    );
                     return Err(self.finish_error(env.as_ref(), err));
                 }
             };
 
-            self.record_step_with_change(env.as_ref(), step, &action, next_observed.changed);
+            self.record_step_with_change(
+                env.as_ref(),
+                step,
+                &action,
+                next_observed.changed,
+                target_label.as_deref(),
+            );
             stuck_hint = loop_detector.observe_transition(&action, &goal_lower, &observed, &next_observed);
             if executed_actions == max_steps {
                 stuck_hint = Some("Action limit reached. Verify the full goal now. Return done if satisfied, otherwise fail with what remains.".into());
@@ -643,7 +662,7 @@ impl AgentOrchestrator {
     }
 
     fn record_step(&self, env: &dyn AgentEnvironment, step: u32, action: &AgentAction) {
-        self.record_step_with_change(env, step, action, true);
+        self.record_step_with_change(env, step, action, true, None);
     }
 
     fn record_step_with_change(
@@ -652,8 +671,9 @@ impl AgentOrchestrator {
         step: u32,
         action: &AgentAction,
         screen_changed: bool,
+        target_label: Option<&str>,
     ) {
-        let mut detail = action.detail();
+        let mut detail = format_action_detail(action, target_label);
         if !screen_changed
             && !matches!(
                 action,
@@ -902,6 +922,31 @@ fn goal_visibly_satisfied(goal: &str, screen: &ObservedScreen) -> Option<String>
     }
 
     None
+}
+
+fn is_recoverable_execution_error(err: &str) -> bool {
+    [
+        "not found in current view",
+        "Unsafe or unsupported app name",
+        "Unsupported Settings page",
+        "Use an HTTP(S) URL",
+        "Unknown virtual key",
+        "URL contains invalid",
+    ]
+    .iter()
+    .any(|needle| err.contains(needle))
+}
+
+fn format_action_detail(action: &AgentAction, target_label: Option<&str>) -> String {
+    match (action, target_label.map(str::trim).filter(|l| !l.is_empty())) {
+        (AgentAction::ClickElement { id }, Some(label)) => {
+            format!(
+                "Click UI element #{id} (\"{}\")",
+                crate::uia::truncate_chars(label, 48)
+            )
+        }
+        _ => action.detail(),
+    }
 }
 
 fn resolve_target_label(action: &AgentAction, elements: &[UiElement]) -> Option<String> {

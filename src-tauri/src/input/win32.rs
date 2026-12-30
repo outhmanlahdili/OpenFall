@@ -371,12 +371,43 @@ pub(crate) fn find_installed_app_exe(app_key: &str) -> Option<PathBuf> {
     candidates.into_iter().find(|p| p.is_file())
 }
 
+fn resolve_profile_launch_args(program: &str, args: Vec<String>) -> (Vec<String>, bool) {
+    let Some(query) = args
+        .first()
+        .and_then(|a| a.strip_prefix(super::OPENFALL_PROFILE_QUERY_PREFIX))
+    else {
+        return (args, false);
+    };
+    let rel_state_path = match program {
+        "chrome.exe" => r"Google\Chrome\User Data\Local State",
+        "msedge.exe" => r"Microsoft\Edge\User Data\Local State",
+        _ => return (Vec::new(), true),
+    };
+    let resolved_dir = env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .map(|base| base.join(rel_state_path))
+        .and_then(|path| fs::read_to_string(path).ok())
+        .and_then(|json| super::resolve_chromium_profile_dir(&json, query));
+    match resolved_dir {
+        Some(dir_key) => {
+            tracing::info!(program, profile_dir = %dir_key, "Resolved Chromium profile directory");
+            (vec![format!("--profile-directory={dir_key}")], true)
+        }
+        None => {
+            tracing::warn!(program, query, "Chromium profile not found; opening browser normally");
+            (Vec::new(), true)
+        }
+    }
+}
+
 pub(crate) fn open_app(name: &str) -> Result<(), String> {
-    let (program, args) = resolve_app_target(name)?;
+    let (program, raw_args) = resolve_app_target(name)?;
 
     if program.starts_with("ms-settings:") {
         return open_url(&program);
     }
+
+    let (args, is_profile_launch) = resolve_profile_launch_args(&program, raw_args);
 
     // 1. Prefer an explicit installed binary path spawned with no shell.
     if let Some(exe_path) = find_installed_app_exe(&program) {
@@ -392,6 +423,11 @@ pub(crate) fn open_app(name: &str) -> Result<(), String> {
         && Command::new(&program).args(&args).spawn().is_ok()
     {
         return Ok(());
+    }
+
+    // Never pass profile flags through cmd.exe.
+    if is_profile_launch {
+        return Err(format!("Could not locate browser executable for '{name}'"));
     }
 
     // 3. Fallback to `cmd.exe /C start "" <target>` so Windows resolves App Paths

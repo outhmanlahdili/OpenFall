@@ -979,8 +979,10 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
 pub fn run() {
     capture::ensure_dpi_aware();
 
+    let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("openfall_lib=info,warn"));
     let _ = tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_env_filter(env_filter)
         .try_init();
 
     let settings_store = SettingsStore::new().unwrap_or_else(|_| {

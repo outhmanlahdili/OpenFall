@@ -21,6 +21,8 @@ Anti-hallucination & completion rules:
 - As soon as the user's goal is visibly satisfied (e.g., Chrome is open and active after "open chrome"), IMMEDIATELY emit "done" — do NOT click anything else.
 - NEVER click Close (X), Minimize, or unrelated apps unless the user explicitly asks to close or minimize them.
 - For Windows Settings use open_url with a supported page first (ms-settings:display-advanced for refresh rate, ms-settings:display, ms-settings:sound, ms-settings:bluetooth, ms-settings:network-wifi, ms-settings:windowsupdate). Otherwise use Find a setting and type the target. Never guess menu locations.
+- For a specific Chrome/Edge profile, pass open_app("chrome --profile-directory=\"<Profile Name>\"") (or open "chrome" and click the profile card). Once a browser window is open, navigate with hotkey(["ctrl","l"]) then type_text("<url>", press_enter=true) so navigation stays in the active profile.
+- For multi-step goals, move directly from milestone to milestone and call done with the answer in summary as soon as the final answer is visible.
 - Compare Active Window and the page heading before and after each click. Hover, focus and a new badge number do not prove navigation. If the expected heading is missing, change strategy.
 - If a step in `Step History` is marked `(no screen change)`, DO NOT keep clicking nearby coordinates — switch strategy (`open_app`, search box, `scroll`, keyboard shortcut, or `ask_user`/`fail`).
 - If a previous click landed on the wrong element (visible via the red `+` crosshair or unexpected Active Window title), recover calmly (e.g. `open_app`, `hotkey(["alt","tab"])`, or click the correct numbered badge) instead of clicking randomly.
@@ -153,14 +155,56 @@ pub fn build_live_user_prompt(req: &ModelRequest<'_>) -> String {
 }
 
 pub fn parse_action_json(raw: &str) -> Result<AgentAction, String> {
-    let mut actions = extract_json_objects(raw)
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Failed to parse valid AgentAction JSON: empty response".into());
+    }
+
+    let mut actions = extract_json_objects(trimmed)
         .into_iter()
         .filter_map(|obj| serde_json::from_str::<AgentAction>(obj).ok());
     match (actions.next(), actions.next()) {
-        (Some(action), None) => validate_action(action),
-        _ if raw.trim().is_empty() => Err("Failed to parse valid AgentAction JSON: empty response".into()),
-        _ => Err("Failed to parse valid AgentAction JSON: expected exactly one action".into()),
+        (Some(action), None) => return validate_action(action),
+        (Some(_), Some(_)) => {
+            return Err(
+                "Failed to parse valid AgentAction JSON: multiple actions returned; expected exactly one action"
+                    .into(),
+            );
+        }
+        (None, _) => {}
     }
+
+    // Try unwrapping a single-element array `[{"type":...}]` or `{"action":{"type":...}}`.
+    let candidate_json = trimmed
+        .strip_prefix("```json")
+        .or_else(|| trimmed.strip_prefix("```"))
+        .and_then(|s| s.strip_suffix("```"))
+        .map(str::trim)
+        .unwrap_or(trimmed);
+
+    if let Ok(mut list) = serde_json::from_str::<Vec<AgentAction>>(candidate_json) {
+        if list.len() == 1 {
+            return validate_action(list.pop().expect("len checked == 1"));
+        }
+        if list.len() > 1 {
+            return Err(
+                "Failed to parse valid AgentAction JSON: multiple actions returned; expected exactly one action"
+                    .into(),
+            );
+        }
+    }
+
+    for obj in extract_json_objects(trimmed) {
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(obj) {
+            if let Some(inner) = value.get("action") {
+                if let Ok(action) = serde_json::from_value::<AgentAction>(inner.clone()) {
+                    return validate_action(action);
+                }
+            }
+        }
+    }
+
+    Err("Failed to parse valid AgentAction JSON: no valid action JSON found".into())
 }
 
 pub(super) fn validate_action(action: AgentAction) -> Result<AgentAction, String> {
@@ -243,7 +287,23 @@ mod tests {
         assert!(parse_action_json(r#"{"type":"done","summary":"  "}"#).is_err());
         assert!(parse_action_json(r#"{"type":"hotkey","keys":[]}"#).is_err());
         assert!(parse_action_json(r#"{"type":"click_xy","x":1200,"y":1}"#).is_err());
-        assert!(parse_action_json(r#"{"type":"click_element","id":1} {"type":"done","summary":"ok"}"#).is_err());
+        assert!(parse_action_json(r#"{"type":"click_element","id":1} {"type":"done","summary":"ok"}"#)
+            .unwrap_err()
+            .contains("multiple actions"));
+        assert!(parse_action_json("I am checking the screen now")
+            .unwrap_err()
+            .contains("no valid action JSON found"));
+        assert_eq!(
+            parse_action_json(r#"[{"type":"click_element","id":4}]"#).unwrap(),
+            AgentAction::ClickElement { id: 4 }
+        );
+        assert_eq!(
+            parse_action_json(r#"{"action":{"type":"press_key","key":"enter"}}"#).unwrap(),
+            AgentAction::PressKey { key: "enter".into() }
+        );
+        assert!(parse_action_json(r#"[{"type":"press_key","key":"a"},{"type":"press_key","key":"b"}]"#)
+            .unwrap_err()
+            .contains("multiple actions"));
     }
 
     #[test]

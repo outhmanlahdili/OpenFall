@@ -45,6 +45,15 @@ impl Page {
         self.title == other.title
             && self.controls.symmetric_difference(&other.controls).count() <= size / 4
     }
+
+    fn significant_nav_from(&self, other: &Self) -> bool {
+        if self.title != other.title {
+            return true;
+        }
+        let max_len = self.controls.len().max(other.controls.len());
+        let diff = self.controls.symmetric_difference(&other.controls).count();
+        diff >= 3 && diff * 100 > max_len * 35
+    }
 }
 
 const XY_BUCKET_SIZE: u32 = 25;
@@ -275,7 +284,17 @@ impl LoopDetector {
         let progress = if settings {
             new_goal_control || title_matches_goal || typed_progress
         } else {
-            new_page || new_goal_control || title_matches_goal || typed_progress
+            title_matches_goal
+                || new_goal_control
+                || typed_progress
+                || (matches!(
+                    action,
+                    AgentAction::OpenApp { .. }
+                        | AgentAction::OpenUrl { .. }
+                        | AgentAction::Hotkey { .. }
+                        | AgentAction::Scroll { .. }
+                ) && !same_as_before)
+                || (new_page && page.significant_nav_from(&before_page))
         };
 
         if new_page || progress {
@@ -642,5 +661,53 @@ mod tests {
             current = next;
         }
         assert!(detector.stall_reason().is_some());
+    }
+
+    #[test]
+    fn browser_minor_click_churn_does_not_reset_stalled_clicks() {
+        let mut detector = LoopDetector::new();
+        let make_browser = |extra: Option<&str>| {
+            let mut elements = Vec::new();
+            for i in 1..=8 {
+                elements.push(crate::uia::UiElement {
+                    id: i,
+                    role: "button".into(),
+                    name: format!("Tab {i}"),
+                    value: None,
+                    bounds: [i * 80, 10, i * 80 + 60, 40],
+                });
+            }
+            if let Some(name) = extra {
+                elements.push(crate::uia::UiElement {
+                    id: 9,
+                    role: "menu_item".into(),
+                    name: name.into(),
+                    value: None,
+                    bounds: [400, 100, 520, 140],
+                });
+            }
+            ObservedScreen {
+                width: 1920,
+                height: 1080,
+                jpeg_base64: String::new(),
+                changed: true,
+                foreground_title: "New Tab - Google Chrome".into(),
+                elements,
+            }
+        };
+        let click = AgentAction::ClickElement { id: 1 };
+        let b0 = make_browser(None);
+        let b1 = make_browser(Some("Hover tooltip A"));
+        let b2 = make_browser(Some("Hover tooltip B"));
+        detector.observe_transition(&click, "ask gemini which year it is", &b0, &b1);
+        assert_eq!(detector.stalled_clicks, 1);
+        detector.observe_transition(&click, "ask gemini which year it is", &b1, &b2);
+        assert_eq!(detector.stalled_clicks, 2);
+
+        // Real navigation (title change) resets stalled_clicks
+        let mut nav = make_browser(None);
+        nav.foreground_title = "Google Gemini - Google Chrome".into();
+        detector.observe_transition(&click, "ask gemini which year it is", &b2, &nav);
+        assert_eq!(detector.stalled_clicks, 0);
     }
 }

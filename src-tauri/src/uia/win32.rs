@@ -30,7 +30,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 const MAX_DEPTH: usize = 16;
 const MAX_VISITED_NODES: usize = 900;
-const MAX_FIND_ALL_SCAN: usize = 480;
+const MAX_FIND_ALL_SCAN: usize = 900;
 const MAX_NAME_CHARS: usize = 120;
 const MAX_VALUE_CHARS: usize = 200;
 const TASKBAR_CACHE_TTL: Duration = Duration::from_secs(10);

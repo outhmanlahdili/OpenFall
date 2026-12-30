@@ -830,3 +830,119 @@ fn workflow_dpi_scaling_and_pill_repositioning_matrix() {
         assert!(y + pill.1 as i32 <= screen.1 as i32);
     }
 }
+
+struct ScriptedExecEnv {
+    frames: Mutex<VecDeque<ObservedScreen>>,
+    fail_once: Mutex<Option<String>>,
+    executed: Mutex<Vec<AgentAction>>,
+    watchdog: SafetyWatchdog,
+}
+
+impl AgentEnvironment for ScriptedExecEnv {
+    fn observe(&self) -> Result<ObservedScreen, String> {
+        let mut guard = self.frames.lock().unwrap();
+        if guard.len() > 1 {
+            Ok(guard.pop_front().unwrap())
+        } else {
+            Ok(guard.front().cloned().expect("at least one frame"))
+        }
+    }
+
+    fn execute(
+        &self,
+        action: &AgentAction,
+        _elements: &[UiElement],
+        _speed_percent: u8,
+    ) -> Result<Option<(i32, i32)>, String> {
+        if let Some(err) = self.fail_once.lock().unwrap().take() {
+            return Err(err);
+        }
+        self.executed.lock().unwrap().push(action.clone());
+        Ok(None)
+    }
+
+    fn check_risk(&self, action: &AgentAction, target_label: Option<&str>) -> Option<String> {
+        is_high_risk_action(action, target_label).then(|| "risk".into())
+    }
+
+    fn is_aborted(&self) -> bool {
+        self.watchdog.is_aborted()
+    }
+
+    fn abort_reason(&self) -> Option<String> {
+        self.watchdog.abort_reason()
+    }
+
+    fn set_active(&self, active: bool) {
+        self.watchdog.set_agent_active(active);
+    }
+
+    fn on_status(&self, _status: &AgentStatus) {}
+    fn on_step(&self, _step: &StepRecord) {}
+    fn on_confirm_request(&self, _req: &ConfirmRequest) {}
+    fn on_ripple(&self, _x: i32, _y: i32, _label: Option<&str>) {}
+}
+
+#[tokio::test]
+async fn workflow_chrome_profile_gemini_recovers_error_and_labels_clicks() {
+    let orch = AgentOrchestrator::new();
+    let provider = Arc::new(TrackingProvider::new(
+        vec![
+            AgentAction::OpenApp { name: "bad & app".into() },
+            AgentAction::OpenApp { name: r#"chrome --profile-directory="Outhman Lahdili""#.into() },
+            AgentAction::ClickElement { id: 1 },
+            AgentAction::Hotkey { keys: vec!["ctrl".into(), "l".into()] },
+            AgentAction::TypeText { text: "https://gemini.google.com".into(), press_enter: true },
+            AgentAction::TypeText { text: "Which year are we in now?".into(), press_enter: true },
+            AgentAction::Done { summary: "Gemini replied: 2026.".into() },
+        ],
+        0,
+    ));
+    let env = Arc::new(ScriptedExecEnv {
+        frames: Mutex::new(VecDeque::from(vec![
+            screen("Desktop", vec![]),
+            screen("Desktop", vec![]), // retry observation after failed open_app("bad & app")
+            screen(
+                "Who's using Chrome?",
+                vec![UiElement {
+                    id: 1,
+                    role: "button".into(),
+                    name: "Outhman Lahdili".into(),
+                    value: None,
+                    bounds: [300, 300, 500, 480],
+                }],
+            ),
+            screen("New Tab - Google Chrome", vec![]),
+            screen("New Tab - Google Chrome", vec![]),
+            screen("Google Gemini - Google Chrome", vec![]),
+        ])),
+        fail_once: Mutex::new(Some("Unsafe or unsupported app name: 'bad & app'".into())),
+        executed: Mutex::new(Vec::new()),
+        watchdog: SafetyWatchdog::new(500, 40),
+    });
+
+    let st = orch
+        .run_task(
+            "open chrome with outhman lahdili profile and ask gemini which year we're in now".into(),
+            provider,
+            env.clone(),
+            "gemini-live".into(),
+            "gemini-live-1".into(),
+            false,
+            80,
+            15,
+        )
+        .await
+        .expect("recoverable validation error should not abort the task");
+
+    assert_eq!(st.phase, AgentPhase::Done);
+    assert_eq!(st.last_action, "Gemini replied: 2026.");
+    assert_eq!(env.executed.lock().unwrap().len(), 5);
+    assert!(
+        orch.history()
+            .iter()
+            .any(|s| s.detail.contains(r#"Click UI element #1 ("Outhman Lahdili")"#)),
+        "expected labeled click in history, got: {:?}",
+        orch.history()
+    );
+}

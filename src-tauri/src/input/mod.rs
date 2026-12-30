@@ -266,11 +266,189 @@ pub(crate) fn has_shell_metachar(s: &str) -> bool {
     })
 }
 
+pub(crate) const OPENFALL_PROFILE_QUERY_PREFIX: &str = "--openfall-profile-query=";
+
+fn is_safe_profile_text(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 64
+        && !s.chars().any(|c| {
+            c.is_control()
+                || matches!(
+                    c,
+                    '&' | '|' | ';' | '<' | '>' | '^' | '%' | '!' | '(' | ')' | '`' | '$'
+                )
+        })
+}
+
+fn is_safe_profile_dir_key(key: &str) -> bool {
+    !key.is_empty()
+        && key.len() <= 64
+        && !key.contains("..")
+        && key
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '_' | '.' | '-'))
+}
+
+fn strip_matching_quotes(s: &str) -> &str {
+    let t = s.trim();
+    if t.len() >= 2
+        && ((t.starts_with('"') && t.ends_with('"')) || (t.starts_with('\'') && t.ends_with('\'')))
+    {
+        &t[1..t.len() - 1]
+    } else {
+        t
+    }
+}
+
+/// Parses safe Chromium profile launch requests such as:
+/// - `chrome --profile-directory="Outhman Lahdili"`
+/// - `google chrome --profile-directory=Profile 1`
+/// - `chrome with Outhman Lahdili profile`
+/// - `edge profile Work`
+pub fn parse_chromium_profile_request(name: &str) -> Option<(&'static str, String)> {
+    let trimmed = name.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let (exe, rest_start) = [
+        ("google chrome", "chrome.exe"),
+        ("chrome.exe", "chrome.exe"),
+        ("chrome", "chrome.exe"),
+        ("microsoft edge", "msedge.exe"),
+        ("msedge.exe", "msedge.exe"),
+        ("edge", "msedge.exe"),
+    ]
+    .into_iter()
+    .find_map(|(prefix, exe)| {
+        let after = lower.strip_prefix(prefix)?;
+        if after.starts_with(char::is_whitespace) {
+            Some((exe, prefix.len()))
+        } else {
+            None
+        }
+    })?;
+
+    let rest = trimmed[rest_start..].trim();
+    let rest_lower = rest.to_ascii_lowercase();
+    let raw_query = if let Some(after_flag) = rest_lower.strip_prefix("--profile-directory=") {
+        let offset = rest.len() - after_flag.len();
+        strip_matching_quotes(&rest[offset..])
+    } else if let Some(after_with) = rest_lower.strip_prefix("with ") {
+        let offset = rest.len() - after_with.len();
+        let inner = rest[offset..].trim();
+        let inner_lower = inner.to_ascii_lowercase();
+        let before_profile = inner_lower.strip_suffix(" profile")?;
+        strip_matching_quotes(&inner[..before_profile.len()])
+    } else {
+        let after_prof = rest_lower.strip_prefix("profile ")?;
+        let offset = rest.len() - after_prof.len();
+        strip_matching_quotes(&rest[offset..])
+    };
+
+    let query = raw_query.trim();
+    if query.is_empty() || query.contains('"') || query.contains('\'') || !is_safe_profile_text(query)
+    {
+        return None;
+    }
+    Some((exe, query.to_string()))
+}
+
+fn levenshtein_distance(a: &str, b: &str) -> usize {
+    let a_chars: Vec<char> = a.chars().collect();
+    let b_chars: Vec<char> = b.chars().collect();
+    if a_chars.is_empty() {
+        return b_chars.len();
+    }
+    if b_chars.is_empty() {
+        return a_chars.len();
+    }
+    let mut prev: Vec<usize> = (0..=b_chars.len()).collect();
+    let mut curr = vec![0usize; b_chars.len() + 1];
+    for (i, ca) in a_chars.iter().enumerate() {
+        curr[0] = i + 1;
+        for (j, cb) in b_chars.iter().enumerate() {
+            let cost = usize::from(ca != cb);
+            curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[b_chars.len()]
+}
+
+fn fuzzy_profile_matches(query_lower: &str, candidate_lower: &str) -> bool {
+    let q_tokens: Vec<&str> = query_lower.split_whitespace().collect();
+    let c_tokens: Vec<&str> = candidate_lower.split_whitespace().collect();
+    if q_tokens.is_empty() || c_tokens.is_empty() {
+        return false;
+    }
+    q_tokens.iter().all(|qt| {
+        c_tokens.iter().any(|ct| {
+            ct == qt || (qt.len() >= 4 && ct.len() >= 4 && levenshtein_distance(qt, ct) <= 2)
+        })
+    })
+}
+
+/// Resolves a requested profile display name, email, or typo against Chromium's
+/// `Local State` JSON (`profile.info_cache`), returning a validated directory key
+/// such as `"Default"` or `"Profile 1"`.
+pub fn resolve_chromium_profile_dir(local_state_json: &str, requested: &str) -> Option<String> {
+    let query = requested.trim().to_ascii_lowercase();
+    if query.is_empty() {
+        return None;
+    }
+    let root: serde_json::Value = serde_json::from_str(local_state_json).ok()?;
+    let cache = root.get("profile")?.get("info_cache")?.as_object()?;
+
+    let candidates: Vec<(&str, Vec<String>)> = cache
+        .iter()
+        .filter(|(dir_key, _)| is_safe_profile_dir_key(dir_key))
+        .map(|(dir_key, info)| {
+            let mut fields = vec![dir_key.to_ascii_lowercase()];
+            for field in ["name", "gaia_name", "shortcut_name", "user_name"] {
+                if let Some(val) = info.get(field).and_then(serde_json::Value::as_str) {
+                    let v = val.trim().to_ascii_lowercase();
+                    if !v.is_empty() {
+                        fields.push(v);
+                    }
+                }
+            }
+            (dir_key.as_str(), fields)
+        })
+        .collect();
+
+    // 1. Exact case-insensitive match
+    if let Some((dir_key, _)) = candidates
+        .iter()
+        .find(|(_, fields)| fields.iter().any(|f| f == &query))
+    {
+        return Some((*dir_key).to_string());
+    }
+    // 2. Substring match
+    if let Some((dir_key, _)) = candidates
+        .iter()
+        .find(|(_, fields)| fields.iter().any(|f| f.contains(&query) || (f.len() >= 4 && query.contains(f.as_str()))))
+    {
+        return Some((*dir_key).to_string());
+    }
+    // 3. Fuzzy token match (handles minor typos like "outhjman lahdili" -> "Outhman Lahdili")
+    if let Some((dir_key, _)) = candidates
+        .iter()
+        .find(|(_, fields)| fields.iter().any(|f| fuzzy_profile_matches(&query, f)))
+    {
+        return Some((*dir_key).to_string());
+    }
+    None
+}
+
 /// Resolves a friendly desktop app name (or safe executable name) to a Windows launch target.
 pub fn resolve_app_target(name: &str) -> Result<(String, Vec<String>), String> {
     let trimmed = name.trim();
     if trimmed.is_empty() {
         return Err("App name must not be empty".into());
+    }
+    if let Some((browser_exe, profile_query)) = parse_chromium_profile_request(trimmed) {
+        return Ok((
+            browser_exe.to_string(),
+            vec![format!("{OPENFALL_PROFILE_QUERY_PREFIX}{profile_query}")],
+        ));
     }
     let lower = trimmed.to_ascii_lowercase();
     let mapped = match lower.as_str() {
@@ -500,5 +678,49 @@ mod tests {
         assert!(resolve_app_target("app'x").is_err());
         assert!(resolve_app_target("app<in>out").is_err());
         assert!(resolve_app_target("app^x!").is_err());
+    }
+
+    #[test]
+    fn parses_and_resolves_chromium_profiles_safely() {
+        assert_eq!(
+            parse_chromium_profile_request(r#"chrome --profile-directory="outhjman lahdili""#),
+            Some(("chrome.exe", "outhjman lahdili".into()))
+        );
+        assert_eq!(
+            parse_chromium_profile_request("google chrome with Outhman Lahdili profile"),
+            Some(("chrome.exe", "Outhman Lahdili".into()))
+        );
+        assert_eq!(
+            parse_chromium_profile_request("edge profile Work"),
+            Some(("msedge.exe", "Work".into()))
+        );
+        // Reject shell injection inside profile names and non-browser CLI flags
+        assert!(parse_chromium_profile_request(r#"chrome --profile-directory="Work & calc""#).is_none());
+        assert!(parse_chromium_profile_request("notepad --profile-directory=Work").is_none());
+        assert!(resolve_app_target("chrome --user-data-dir=C:\\tmp").is_err());
+
+        let local_state = r#"{
+            "profile": {
+                "info_cache": {
+                    "Default": { "name": "Personal", "gaia_name": "Guest User" },
+                    "Profile 1": { "name": "Outhman Lahdili", "gaia_name": "Outhman Lahdili", "user_name": "outhman@example.com" },
+                    "../evil": { "name": "Evil" }
+                }
+            }
+        }"#;
+        // Exact match
+        assert_eq!(resolve_chromium_profile_dir(local_state, "Personal"), Some("Default".into()));
+        // Substring match
+        assert_eq!(resolve_chromium_profile_dir(local_state, "lahdili"), Some("Profile 1".into()));
+        // Fuzzy typo match ("outhjman lahdili" -> "Outhman Lahdili")
+        assert_eq!(resolve_chromium_profile_dir(local_state, "outhjman lahdili"), Some("Profile 1".into()));
+        // Unsafe dir key never returned
+        assert_eq!(resolve_chromium_profile_dir(local_state, "Evil"), None);
+
+        // resolve_app_target emits sentinel for win32 resolver
+        assert_eq!(
+            resolve_app_target(r#"chrome --profile-directory="outhjman lahdili""#).unwrap(),
+            ("chrome.exe".into(), vec![format!("{OPENFALL_PROFILE_QUERY_PREFIX}outhjman lahdili")])
+        );
     }
 }

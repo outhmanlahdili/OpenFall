@@ -37,6 +37,8 @@ Anti-hallucination & completion rules:
 - STOP IMMEDIATELY and call `done` as soon as the user's goal is visibly satisfied (e.g., Chrome is open and active after \"open chrome\").
 - NEVER click Close (X), Minimize, or unrelated apps unless the user explicitly asks to close or minimize them.
 - For Windows Settings use open_url with a supported page first (ms-settings:display-advanced for refresh rate, ms-settings:display, ms-settings:sound, ms-settings:bluetooth, ms-settings:network-wifi, ms-settings:windowsupdate). Otherwise use Find a setting and type the target. Never guess menu locations.
+- For a specific Chrome/Edge profile, pass open_app(\"chrome --profile-directory=\\\"<Profile Name>\\\"\") (or open \"chrome\" and click the profile card). Once a browser window is open, navigate with hotkey([\"ctrl\",\"l\"]) then type_text(\"<url>\", press_enter=true) so navigation stays in the active profile.
+- For multi-step goals, move directly from milestone to milestone and call `done` with the answer in `summary` as soon as the final answer is visible.
 - Compare Active Window and the page heading before and after each click. Hover, focus and a new badge number do not prove navigation. If the expected heading is missing, change strategy.
 - If a step in `Step History` is marked `(no screen change)`, DO NOT keep clicking nearby coordinates — switch strategy (`open_app`, search box, `scroll`, keyboard shortcut, or `ask_user`/`fail`).
 - If a previous click landed on the wrong element (visible via the red `+` crosshair or unexpected Active Window title), recover calmly (`open_app`, `hotkey([\"alt\",\"tab\"])`, or the correct numbered badge) instead of clicking randomly.
@@ -47,6 +49,7 @@ struct LiveSession {
     pending_tool_call: Option<(String, String)>,
     active_goal: Option<String>,
     turns_used: u32,
+    force_reset_after_turn: bool,
 }
 
 const MAX_REUSED_TURNS: u32 = 10;
@@ -59,8 +62,9 @@ fn should_reset_session_for_turn(
     turns_used: u32,
     active_goal: Option<&str>,
     goal: &str,
+    force_reset_after_turn: bool,
 ) -> bool {
-    if turns_used >= MAX_REUSED_TURNS {
+    if force_reset_after_turn || turns_used >= MAX_REUSED_TURNS {
         return true;
     }
     if is_new_task {
@@ -871,6 +875,7 @@ impl GeminiLiveProvider {
                             pending_tool_call: None,
                             active_goal: None,
                             turns_used: 0,
+                            force_reset_after_turn: false,
                         });
                     }
                     if let Some(err) = json.get("error") {
@@ -941,9 +946,13 @@ impl GeminiLiveProvider {
                     }
                     let mut calls = tool_calls(&json);
                     if let Some(call) = calls.next() {
+                        let extra_calls = calls.next().is_some();
                         let (id, name, args) = parse_function_call_obj(call)
-                            .filter(|_| calls.next().is_none())
-                            .ok_or("Failed to parse valid AgentAction JSON: expected one Live tool")?;
+                            .ok_or("Failed to parse valid AgentAction JSON: invalid Live tool call")?;
+                        if extra_calls {
+                            warn!("Gemini Live returned multiple tool calls in one message; executing the first and resetting session after turn.");
+                            session.force_reset_after_turn = true;
+                        }
                         session.pending_tool_call = Some((id, name.clone()));
                         return Ok(TurnResult::ToolCall { name, args });
                     }
@@ -1013,6 +1022,7 @@ impl GeminiLiveProvider {
                     existing.turns_used,
                     existing.active_goal.as_deref(),
                     goal,
+                    existing.force_reset_after_turn,
                 );
                 if reset {
                     tracing::info!(
@@ -1047,6 +1057,16 @@ impl GeminiLiveProvider {
             Ok(TurnResult::Empty { .. }) => {
                 let nudge = self.config.build_client_text_frame(
                     "Call done if the whole goal is satisfied, otherwise call ONE tool.", true,
+                );
+                Self::send_and_collect_turn(
+                    &mut session, None, &nudge, &self.api_key,
+                ).await?
+            }
+            Ok(TurnResult::Text(ref raw)) if parse_action_json(raw).is_err() => {
+                warn!("Gemini Live returned unparseable text instead of a tool call; nudging once.");
+                let nudge = self.config.build_client_text_frame(
+                    "Do not speak plain text. Call ONE declared function tool now, or call `done` if the goal is complete.",
+                    true,
                 );
                 Self::send_and_collect_turn(
                     &mut session, None, &nudge, &self.api_key,
@@ -1089,7 +1109,13 @@ impl VisionProvider for GeminiLiveProvider {
                         .inspect(|action| tracing::info!(tool = action.label(), "Gemini Live action"))
                         .map_err(|_| "Failed to parse valid AgentAction JSON: invalid Live tool arguments".into())
                 }
-                Ok(TurnResult::Text(raw)) => parse_action_json(&raw),
+                Ok(TurnResult::Text(raw)) => match parse_action_json(&raw) {
+                    Ok(action) => Ok(action),
+                    Err(parse_err) => {
+                        warn!("Gemini Live text could not be parsed as an action ({parse_err}); falling back to Flash.");
+                        self.fallback.next_action(req).await
+                    }
+                },
                 Ok(TurnResult::Empty { saw_audio, frame_keys }) => {
                     warn!("Empty Live response (audio={saw_audio}, {} fields). Using Flash.", frame_keys.len());
                     self.fallback.next_action(req).await
@@ -1108,7 +1134,10 @@ impl VisionProvider for GeminiLiveProvider {
         Box::pin(async move {
             let mut guard = self.session.lock().await;
             let should_drop = guard.as_ref().is_some_and(|s| {
-                aborted || s.pending_tool_call.is_some() || s.turns_used >= MAX_REUSED_TURNS
+                aborted
+                    || s.force_reset_after_turn
+                    || s.pending_tool_call.is_some()
+                    || s.turns_used >= MAX_REUSED_TURNS
             });
             if should_drop {
                 tracing::info!(aborted, "Closing Gemini Live session on task end");
@@ -1423,15 +1452,17 @@ mod tests {
     #[test]
     fn resets_live_session_on_stale_pending_tool_goal_change_or_turn_cap() {
         // New task with leftover pending tool call must reset
-        assert!(should_reset_session_for_turn(true, true, 1, Some("old"), "new"));
+        assert!(should_reset_session_for_turn(true, true, 1, Some("old"), "new", false));
         // New task with different goal must reset
-        assert!(should_reset_session_for_turn(true, false, 1, Some("open chrome"), "open notepad"));
+        assert!(should_reset_session_for_turn(true, false, 1, Some("open chrome"), "open notepad", false));
         // Same goal mid-task with healthy count reuses session
-        assert!(!should_reset_session_for_turn(false, true, 2, Some("open notepad"), "open notepad"));
+        assert!(!should_reset_session_for_turn(false, true, 2, Some("open notepad"), "open notepad", false));
         // Fresh idle session (no goal yet, e.g. from test_connection) reuses session
-        assert!(!should_reset_session_for_turn(true, false, 0, None, "open notepad"));
+        assert!(!should_reset_session_for_turn(true, false, 0, None, "open notepad", false));
         // Exceeding max reused turns always resets
-        assert!(should_reset_session_for_turn(false, false, MAX_REUSED_TURNS, Some("a"), "a"));
+        assert!(should_reset_session_for_turn(false, false, MAX_REUSED_TURNS, Some("a"), "a", false));
+        // Multi-call recovery flag forces reset even mid-task on same goal
+        assert!(should_reset_session_for_turn(false, true, 1, Some("a"), "a", true));
     }
 
     #[test]
