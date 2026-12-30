@@ -1,6 +1,10 @@
 use crate::agent::AgentAction;
 use crate::providers::prompts::{build_user_prompt, parse_action_json, SYSTEM_PROMPT};
-use crate::providers::{backoff_delay, http_failure, BoxFuture, ModelRequest, VisionProvider};
+use crate::providers::{
+    backoff_delay, failure_advice, http_failure, is_local_host, sensitive_header_value, BoxFuture,
+    ModelRequest, VisionProvider,
+};
+use reqwest::StatusCode;
 use serde_json::{json, Value};
 use std::fmt;
 use std::time::{Duration, Instant};
@@ -11,6 +15,7 @@ const REQUEST_TIMEOUT_SECS: u64 = 60;
 pub struct OpenAiCompatProvider {
     base_url: String,
     api_key: Option<String>,
+    auth_header: Option<reqwest::header::HeaderValue>,
     model: String,
     client: reqwest::Client,
 }
@@ -44,10 +49,7 @@ pub(crate) fn validate_base_url(base_url: &str) -> Result<reqwest::Url, String> 
 
 pub(crate) fn validate_endpoint(base_url: &str, has_key: bool) -> Result<(), String> {
     let url = validate_base_url(base_url)?;
-    let local = url.host_str().is_some_and(|host| {
-        host == "localhost" || host.trim_matches(['[', ']']).parse::<std::net::IpAddr>()
-            .is_ok_and(|ip| ip.is_loopback())
-    });
+    let local = is_local_host(&url);
     if url.scheme() != "https" && !(url.scheme() == "http" && (local || !has_key)) {
         return Err("Use HTTPS for remote providers with API keys. HTTP with a key is limited to localhost.".into());
     }
@@ -74,6 +76,11 @@ impl OpenAiCompatProvider {
 
         validate_endpoint(&base_url, api_key.is_some())?;
 
+        let auth_header = match api_key.as_deref() {
+            Some(key) => Some(sensitive_header_value(&format!("Bearer {key}"), "provider API key")?),
+            None => None,
+        };
+
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(10))
@@ -84,6 +91,7 @@ impl OpenAiCompatProvider {
         Ok(Self {
             base_url,
             api_key,
+            auth_header,
             model,
             client,
         })
@@ -107,15 +115,19 @@ impl OpenAiCompatProvider {
 
         for attempt in 0..MAX_ATTEMPTS {
             let mut req = self.client.post(&url).json(payload);
-            if let Some(ref key) = self.api_key {
-                req = req.bearer_auth(key);
+            if let Some(ref auth) = self.auth_header {
+                req = req.header(reqwest::header::AUTHORIZATION, auth);
             }
 
             let response = match req.send().await {
                 Ok(resp) => resp,
                 Err(err) => {
                     let transient = !err.is_timeout() && !err.is_builder();
-                    last_error = format!("Provider request failed: {}", err.without_url());
+                    last_error = if err.is_timeout() {
+                        format!("Provider request timed out after {REQUEST_TIMEOUT_SECS}s.")
+                    } else {
+                        format!("Provider request failed: {}", err.without_url())
+                    };
                     if transient && attempt + 1 < MAX_ATTEMPTS {
                         tokio::time::sleep(backoff_delay(attempt)).await;
                         continue;
@@ -126,9 +138,13 @@ impl OpenAiCompatProvider {
 
             let status = response.status();
             if status.is_success() {
-                return response.json().await.map_err(|e| {
+                let body: Value = response.json().await.map_err(|e| {
                     format!("Failed to decode provider JSON response: {}", e.without_url())
-                });
+                })?;
+                if let Some(err_msg) = extract_inline_error(&body) {
+                    return Err(err_msg);
+                }
+                return Ok(body);
             }
 
             let (message, delay) = http_failure(response, attempt).await;
@@ -149,8 +165,24 @@ impl OpenAiCompatProvider {
     }
 }
 
+/// Detects proxy-returned error envelopes inside HTTP 200 OK JSON bodies (e.g. OpenRouter).
+fn extract_inline_error(body: &Value) -> Option<String> {
+    let err = body.get("error")?;
+    if err.is_null() {
+        return None;
+    }
+    let code = err["code"]
+        .as_u64()
+        .and_then(|c| u16::try_from(c).ok())
+        .and_then(|c| StatusCode::from_u16(c).ok())
+        .unwrap_or(StatusCode::BAD_GATEWAY);
+    let advice = failure_advice(code, &err.to_string());
+    Some(format!("Provider returned error ({code}). {advice}"))
+}
+
 fn extract_openai_message_content(body: &Value) -> Result<String, String> {
-    let message = &body["choices"][0]["message"];
+    let choice = &body["choices"][0];
+    let message = &choice["message"];
     if let Some(refusal) = message["refusal"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
         return Err(format!("Provider refused this request: {refusal}"));
     }
@@ -173,14 +205,24 @@ fn extract_openai_message_content(body: &Value) -> Result<String, String> {
             return Ok(out);
         }
     }
+    let finish_reason = choice["finish_reason"].as_str();
+    if finish_reason == Some("content_filter") {
+        return Err("Provider blocked this response due to content filtering.".to_string());
+    }
     let has_reasoning = ["reasoning", "reasoning_content"].iter().any(|field| {
         message[*field]
             .as_str()
             .is_some_and(|s| !s.trim().is_empty())
     });
-    if has_reasoning && body["choices"][0]["finish_reason"].as_str() == Some("length") {
+    if has_reasoning && finish_reason == Some("length") {
         return Err(
             "Failed to parse valid AgentAction JSON: OpenAI-compatible model hit max_tokens during reasoning before emitting message.content text"
+                .to_string(),
+        );
+    }
+    if finish_reason == Some("length") {
+        return Err(
+            "Failed to parse valid AgentAction JSON: OpenAI-compatible model hit max_tokens before emitting message.content text"
                 .to_string(),
         );
     }
@@ -254,6 +296,22 @@ fn empty_openai_content_is_recoverable_and_refusal_is_reported() {
         .unwrap_err()
         .contains("max_tokens during reasoning"));
     assert!(has_openai_connection_reply(&reasoning_truncated).is_ok());
+
+    let content_filtered = json!({
+        "choices": [{
+            "finish_reason": "content_filter",
+            "message": { "content": null }
+        }]
+    });
+    let cf_err = extract_openai_message_content(&content_filtered).unwrap_err();
+    assert!(cf_err.contains("content filtering"));
+    assert!(!cf_err.contains("Failed to parse valid AgentAction JSON"));
+
+    let inline_err = json!({
+        "error": { "code": 429, "message": "sk-secret rate limit hit" }
+    });
+    let msg = extract_inline_error(&inline_err).unwrap();
+    assert!(msg.contains("429") && !msg.contains("sk-secret"));
 }
 
 const TEST_PIXEL_PNG_BASE64: &str =

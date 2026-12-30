@@ -162,6 +162,15 @@ pub fn parse_action_json(raw: &str) -> Result<AgentAction, String> {
     if trimmed.is_empty() {
         return Err("Failed to parse valid AgentAction JSON: empty response".into());
     }
+    let (cleaned, unclosed_think) = strip_think_blocks(trimmed);
+    let candidate = cleaned.trim();
+    if candidate.is_empty() {
+        return if unclosed_think {
+            Err("Failed to parse valid AgentAction JSON: model truncated inside <think> reasoning block".into())
+        } else {
+            Err("Failed to parse valid AgentAction JSON: empty response".into())
+        };
+    }
 
     // Count wrapped and direct objects together, including objects inside arrays.
     #[derive(serde::Deserialize)]
@@ -169,7 +178,7 @@ pub fn parse_action_json(raw: &str) -> Result<AgentAction, String> {
         action: AgentAction,
     }
     let mut found = None;
-    for obj in extract_json_objects(trimmed) {
+    for obj in extract_json_objects(candidate) {
         let direct = serde_json::from_str::<AgentAction>(obj).ok();
         let wrapped = serde_json::from_str::<Wrapped>(obj).ok().map(|w| w.action);
         for action in direct.into_iter().chain(wrapped) {
@@ -182,7 +191,38 @@ pub fn parse_action_json(raw: &str) -> Result<AgentAction, String> {
         return validate_action(action);
     }
 
+    if unclosed_think {
+        return Err("Failed to parse valid AgentAction JSON: model truncated inside <think> reasoning block".into());
+    }
     Err("Failed to parse valid AgentAction JSON: no valid action JSON found".into())
+}
+
+/// Removes `<think>...</think>` blocks emitted by reasoning models before JSON extraction.
+/// Returns `(cleaned_text, saw_unclosed_think)`.
+fn strip_think_blocks(input: &str) -> (String, bool) {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    let mut unclosed = false;
+    let lower_owned = input.to_ascii_lowercase();
+    let mut lower_rest = lower_owned.as_str();
+
+    while let Some(open_idx) = lower_rest.find("<think>") {
+        // Avoid slicing issues if non-ASCII case folding changes byte length:
+        // `to_ascii_lowercase()` strictly preserves byte offsets 1:1.
+        out.push_str(&rest[..open_idx]);
+        let after_open = open_idx + "<think>".len();
+        if let Some(close_rel) = lower_rest[after_open..].find("</think>") {
+            let next = after_open + close_rel + "</think>".len();
+            rest = &rest[next..];
+            lower_rest = &lower_rest[next..];
+        } else {
+            unclosed = true;
+            rest = "";
+            break;
+        }
+    }
+    out.push_str(rest);
+    (out, unclosed)
 }
 
 pub(super) fn validate_action(action: AgentAction) -> Result<AgentAction, String> {
@@ -359,6 +399,17 @@ mod tests {
     fn parse_empty_response_returns_error() {
         let err = parse_action_json("   \n\t ").unwrap_err();
         assert!(err.contains("empty"));
+    }
+
+    #[test]
+    fn strips_think_blocks_and_flags_unclosed_think() {
+        let raw = "<think>Maybe {\"type\":\"click_xy\",\"x\":1,\"y\":2}</think>\n{\"type\":\"done\",\"summary\":\"ok\"}";
+        assert_eq!(
+            parse_action_json(raw).unwrap(),
+            AgentAction::Done { summary: "ok".into() }
+        );
+        let unclosed = "<THINK>Still thinking about clicking...";
+        assert!(parse_action_json(unclosed).unwrap_err().contains("<think>"));
     }
 
     #[test]

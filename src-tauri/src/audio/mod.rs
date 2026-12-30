@@ -49,8 +49,10 @@ pub fn classify_voice_intent(transcript: &str, agent_busy: bool) -> VoiceIntent 
 }
 
 fn normalize_command_phrase(input: &str) -> String {
-    let stripped = input.trim_matches(|c: char| !c.is_alphanumeric());
-    stripped
+    input
+        .chars()
+        .map(|c| if c.is_alphanumeric() { c } else { ' ' })
+        .collect::<String>()
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
@@ -258,7 +260,7 @@ mod tests {
         assert_eq!(classify_voice_intent("", false), VoiceIntent::NewTask(String::new()));
         assert_eq!(classify_voice_intent("   \t\n ", true), VoiceIntent::NewTask(String::new()));
 
-        for phrase in ["stop", "Stop!", "  cancel. ", "ABORT", "halt", "stop   now!"] {
+        for phrase in ["stop", "Stop!", "  cancel. ", "ABORT", "halt", "stop   now!", "stop, now!"] {
             assert_eq!(classify_voice_intent(phrase, false), VoiceIntent::Stop);
             assert_eq!(classify_voice_intent(phrase, true), VoiceIntent::Stop);
         }

@@ -1,7 +1,7 @@
 use crate::agent::AgentAction;
 use crate::providers::gemini::GeminiNativeProvider;
 use crate::providers::prompts::{build_live_user_prompt, parse_action_json, SYSTEM_PROMPT};
-use crate::providers::{BoxFuture, ModelRequest, VisionProvider};
+use crate::providers::{is_local_host, validate_model_id, BoxFuture, ModelRequest, VisionProvider};
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -92,7 +92,7 @@ impl Default for GeminiLiveConfig {
     }
 }
 
-/// Builds the 13 Gemini Live `functionDeclarations` mirroring `AgentAction`.
+/// Builds the 15 Gemini Live `functionDeclarations` mirroring `AgentAction`.
 pub fn build_action_tool_declarations() -> Value {
     json!([
         {
@@ -752,6 +752,22 @@ fn record_frame_keys(msg: &Value, keys: &mut BTreeSet<String>) {
     }
 }
 
+fn sanitize_server_error(error: &Value, api_key: &str) -> String {
+    let redacted = redact_secret(&error.to_string(), api_key);
+    const MAX_CHARS: usize = 400;
+    if redacted.chars().count() <= MAX_CHARS {
+        redacted
+    } else {
+        let truncated: String = redacted.chars().take(MAX_CHARS).collect();
+        format!("{truncated}...")
+    }
+}
+
+fn format_quota_cooldown(until: Instant) -> String {
+    let secs = until.saturating_duration_since(Instant::now()).as_secs().max(1);
+    format!("Gemini Live is rate limited. Tasks use Flash temporarily. Retry in {secs}s.")
+}
+
 fn redact_secret(text: &str, secret: &str) -> String {
     let trimmed = secret.trim();
     if trimmed.is_empty() {
@@ -816,6 +832,8 @@ impl GeminiLiveProvider {
         if api_key.trim().is_empty() {
             return Err("Gemini Live API key must not be empty".to_string());
         }
+        let trimmed_model = model.trim().trim_start_matches("models/");
+        validate_model_id(trimmed_model, "Gemini Live")?;
         let trimmed_host = base_url_or_host.trim();
         if !trimmed_host.is_empty() {
             let candidate = if trimmed_host.contains("://") {
@@ -828,9 +846,14 @@ impl GeminiLiveProvider {
                 .map(|rest| format!("https://{rest}"))
                 .or_else(|| candidate.strip_prefix("ws://").map(|rest| format!("http://{rest}")))
                 .unwrap_or(candidate);
-            crate::providers::openai_compat::validate_base_url(&normalized_for_check)?;
+            let url = crate::providers::openai_compat::validate_base_url(&normalized_for_check)?;
+            if url.scheme() != "https" && !(url.scheme() == "http" && is_local_host(&url)) {
+                return Err(
+                    "Use HTTPS/WSS for remote Gemini Live endpoints. HTTP/WS is limited to localhost.".into(),
+                );
+            }
         }
-        let config = GeminiLiveConfig::new(model).with_host(trimmed_host);
+        let config = GeminiLiveConfig::new(trimmed_model).with_host(trimmed_host);
         Ok(Self {
             fallback: GeminiNativeProvider::new(
                 format!("https://{}", config.host), api_key.clone(), "gemini-2.5-flash",
@@ -843,7 +866,7 @@ impl GeminiLiveProvider {
     }
 
     pub(crate) fn uses_key(&self, key: &str) -> bool {
-        self.api_key == key
+        self.api_key.trim() == key.trim()
     }
 
     pub fn config(&self) -> &GeminiLiveConfig {
@@ -955,7 +978,7 @@ impl GeminiLiveProvider {
                     if let Some(err) = json.get("error") {
                         return Err(format!(
                             "Gemini Live error: {}",
-                            redact_secret(&err.to_string(), api_key)
+                            sanitize_server_error(err, api_key)
                         ));
                     }
                     if let Some(call) = single_tool_call(&json)? {
@@ -1082,11 +1105,11 @@ impl GeminiLiveProvider {
             Err(_) => {
                 tracing::info!("Reconnecting Gemini Live");
                 session = self.connect_and_setup().await?;
-                let media = (!req.screenshot_base64.is_empty())
-                    .then(|| self.config.build_realtime_image_frame(req.screenshot_base64));
-                let text = self.config.build_client_text_frame(prompt, true);
+                let frame = self
+                    .config
+                    .build_multimodal_turn_frame(req.screenshot_base64, prompt);
                 Self::send_and_collect_turn(
-                    &mut session, media.as_ref(), &text, &self.api_key,
+                    &mut session, None, &frame, &self.api_key,
                 ).await?
             }
         };
@@ -1110,7 +1133,7 @@ impl VisionProvider for GeminiLiveProvider {
                 Ok(TurnResult::ToolCall { name, args }) => {
                     parse_tool_call_to_action(&name, &args)
                         .inspect(|action| tracing::info!(tool = action.label(), "Gemini Live action"))
-                        .map_err(|_| "Failed to parse valid AgentAction JSON: invalid Live tool arguments".into())
+                        .map_err(|err| format!("Failed to parse valid AgentAction JSON: {}", redact_secret(&err, &self.api_key)))
                 }
                 Ok(TurnResult::Text(raw)) => match parse_action_json(&raw) {
                     Ok(action) => Ok(action),
@@ -1151,8 +1174,10 @@ impl VisionProvider for GeminiLiveProvider {
     fn test_connection<'a>(&'a self) -> BoxFuture<'a, Result<String, String>> {
         Box::pin(async move {
             let started = Instant::now();
-            if self.quota_until.lock().await.is_some_and(|until| Instant::now() < until) {
-                return Err("Gemini Live is rate limited. Tasks use Flash temporarily. Retry in a minute.".into());
+            if let Some(until) = *self.quota_until.lock().await {
+                if Instant::now() < until {
+                    return Err(format_quota_cooldown(until));
+                }
             }
             // A model turn here would acknowledge a pending desktop action and
             // pollute the next task. Check the socket without generating tokens.
@@ -1491,6 +1516,8 @@ mod tests {
     fn live_provider_rejects_credentialed_or_query_base_urls() {
         let host = "example.org";
         for bad in [
+            format!("http://{host}"),
+            format!("ws://{host}"),
             format!("https://{host}?key=leak"),
             format!("https://user:pass@{host}"),
             format!("https://{host}#frag"),
@@ -1499,5 +1526,24 @@ mod tests {
                 .unwrap_err();
             assert!(!err.contains("AIzaSecretKey"));
         }
+        assert!(GeminiLiveProvider::new(
+            "https://generativelanguage.googleapis.com",
+            "AIzaSecretKey".into(),
+            "gemini-live-1?bad=1".into()
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn sanitizes_server_error_and_formats_cooldown() {
+        let big = json!({"message": format!("leak-key {}", "x".repeat(600))});
+        let sanitized = sanitize_server_error(&big, "leak-key");
+        assert!(!sanitized.contains("leak-key"));
+        assert!(sanitized.contains("<REDACTED>"));
+        assert!(sanitized.ends_with("..."));
+        assert!(sanitized.chars().count() <= 403);
+
+        let cooldown = format_quota_cooldown(Instant::now() + Duration::from_secs(25));
+        assert!(cooldown.contains("Retry in") && cooldown.contains("s."));
     }
 }

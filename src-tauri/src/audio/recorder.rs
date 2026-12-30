@@ -11,6 +11,10 @@ use tracing::warn;
 /// Target audio sample rate in Hz for speech-to-text encoding (16 kHz mono 16-bit PCM).
 pub const TARGET_SAMPLE_RATE: u32 = 16_000;
 
+/// Maximum buffered capture duration (2 minutes) to prevent unbounded memory growth
+/// if push-to-talk release is missed.
+const MAX_RECORDING_SECS: usize = 120;
+
 /// Computes the normalized root-mean-square (RMS) amplitude of normalized `f32` audio samples.
 ///
 /// Non-finite samples are treated as `0.0`. The returned value is clamped to `0.0..=1.0`.
@@ -71,15 +75,38 @@ pub fn downsample_to_16k_mono(input: &[f32], src_rate: u32, channels: usize) -> 
 
     let last_idx = mono.len() - 1;
     let mut output = Vec::with_capacity(out_len);
-    for i in 0..out_len {
-        let src_pos = i as f64 * ratio;
-        let idx = src_pos.floor() as usize;
-        let frac = (src_pos - idx as f64) as f32;
+    if ratio > 1.0 {
+        // Area-averaging (boxcar) downsampling reduces aliasing on 44.1/48/96 kHz mics.
+        for i in 0..out_len {
+            let start = i as f64 * ratio;
+            let end = ((i + 1) as f64 * ratio).min(mono.len() as f64);
+            let mut sum = 0.0f64;
+            let mut weight = 0.0f64;
+            let mut idx = start.floor() as usize;
+            while (idx as f64) < end && idx < mono.len() {
+                let seg_start = (idx as f64).max(start);
+                let seg_end = ((idx + 1) as f64).min(end);
+                let w = seg_end - seg_start;
+                if w > 0.0 {
+                    sum += mono[idx] as f64 * w;
+                    weight += w;
+                }
+                idx += 1;
+            }
+            let avg = if weight > 0.0 { (sum / weight) as f32 } else { 0.0 };
+            output.push(f32_to_i16(avg));
+        }
+    } else {
+        for i in 0..out_len {
+            let src_pos = i as f64 * ratio;
+            let idx = src_pos.floor() as usize;
+            let frac = (src_pos - idx as f64) as f32;
 
-        let s0 = mono[idx.min(last_idx)];
-        let s1 = mono[(idx + 1).min(last_idx)];
-        let interpolated = s0 + (s1 - s0) * frac;
-        output.push(f32_to_i16(interpolated));
+            let s0 = mono[idx.min(last_idx)];
+            let s1 = mono[(idx + 1).min(last_idx)];
+            let interpolated = s0 + (s1 - s0) * frac;
+            output.push(f32_to_i16(interpolated));
+        }
     }
 
     output
@@ -252,6 +279,9 @@ fn run_capture_thread(
             ));
         }
 
+        let max_samples = (src_rate as usize)
+            .saturating_mul(channels)
+            .saturating_mul(MAX_RECORDING_SECS);
         let buffer: Arc<Mutex<Vec<f32>>> = Arc::new(Mutex::new(Vec::new()));
         let err_fn = |err| {
             warn!("Microphone input stream error: {err}");
@@ -267,7 +297,7 @@ fn run_capture_thread(
                         let level = compute_rms_level(data);
                         cb(level);
                         let mut guard = buf.lock().unwrap_or_else(|e| e.into_inner());
-                        guard.extend_from_slice(data);
+                        append_capped(&mut guard, data, max_samples);
                     },
                     err_fn,
                     None,
@@ -286,7 +316,7 @@ fn run_capture_thread(
                         let level = compute_rms_level(&converted);
                         cb(level);
                         let mut guard = buf.lock().unwrap_or_else(|e| e.into_inner());
-                        guard.extend_from_slice(&converted);
+                        append_capped(&mut guard, &converted, max_samples);
                     },
                     err_fn,
                     None,
@@ -305,7 +335,7 @@ fn run_capture_thread(
                         let level = compute_rms_level(&converted);
                         cb(level);
                         let mut guard = buf.lock().unwrap_or_else(|e| e.into_inner());
-                        guard.extend_from_slice(&converted);
+                        append_capped(&mut guard, &converted, max_samples);
                     },
                     err_fn,
                     None,
@@ -358,4 +388,37 @@ fn run_capture_thread(
     }
 
     encode_wav_16k_mono(&pcm16)
+}
+
+fn append_capped(buf: &mut Vec<f32>, data: &[f32], max_samples: usize) {
+    let remaining = max_samples.saturating_sub(buf.len());
+    if remaining > 0 {
+        buf.extend_from_slice(&data[..data.len().min(remaining)]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn append_capped_respects_limit() {
+        let mut buf = vec![0.1, 0.2];
+        append_capped(&mut buf, &[0.3, 0.4, 0.5], 4);
+        assert_eq!(buf.len(), 4);
+        assert_eq!(buf, vec![0.1, 0.2, 0.3, 0.4]);
+        append_capped(&mut buf, &[0.6], 4);
+        assert_eq!(buf.len(), 4);
+    }
+
+    #[test]
+    fn boxcar_downsampling_averages_impulse_instead_of_dropping_it() {
+        // At 48 kHz -> 16 kHz (ratio 3), point-sampling would miss sample index 1.
+        let src = vec![0.0, 0.9, 0.0, 0.0, 0.0, 0.0];
+        let out = downsample_to_16k_mono(&src, 48_000, 1);
+        assert_eq!(out.len(), 2);
+        let expected = (0.3 * i16::MAX as f32).round() as i16;
+        assert!((out[0] - expected).abs() <= 2);
+        assert_eq!(out[1], 0);
+    }
 }

@@ -1,9 +1,14 @@
 use std::fmt;
 use std::time::Duration;
 
+use crate::providers::{
+    extract_cooldown_secs, failure_advice, sensitive_header_value, strip_v1beta_suffix,
+    validate_model_id,
+};
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine;
 use reqwest::multipart::{Form, Part};
+use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tracing::{debug, warn};
@@ -80,6 +85,14 @@ struct WhisperResponse {
 struct GeminiResponse {
     #[serde(default)]
     candidates: Vec<GeminiCandidate>,
+    #[serde(rename = "promptFeedback")]
+    prompt_feedback: Option<GeminiPromptFeedback>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GeminiPromptFeedback {
+    #[serde(rename = "blockReason")]
+    block_reason: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -96,6 +109,8 @@ struct GeminiContent {
 #[derive(Debug, Deserialize)]
 struct GeminiPart {
     text: Option<String>,
+    #[serde(default)]
+    thought: bool,
 }
 
 /// Async HTTP client for speech-to-text transcription across Whisper-compatible and Gemini endpoints.
@@ -108,6 +123,7 @@ impl SttClient {
     pub fn new() -> Self {
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(10))
             .timeout(REQUEST_TIMEOUT)
             .build()
             .map_err(|_| "Could not initialize the voice HTTP client".to_string());
@@ -212,29 +228,41 @@ impl SttClient {
 
         let mut request = self.client.as_ref().map_err(Clone::clone)?.post(&url).multipart(form);
         if !api_key.is_empty() {
-            request = request.bearer_auth(api_key);
+            let auth = sensitive_header_value(&format!("Bearer {api_key}"), "STT API key")?;
+            request = request.header(reqwest::header::AUTHORIZATION, auth);
         }
 
-        let response = request
-            .send()
-            .await
-            .map_err(|e| format!("{provider_label} STT request failed: {}", e.without_url()))?;
+        let response = request.send().await.map_err(|e| {
+            if e.is_timeout() {
+                format!("{provider_label} STT request timed out after {}s.", REQUEST_TIMEOUT.as_secs())
+            } else {
+                format!("{provider_label} STT request failed: {}", e.without_url())
+            }
+        })?;
 
         let status = response.status();
+        let retry_after = response
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
         let body = response
             .text()
             .await
             .map_err(|e| format!("Failed to read {provider_label} STT response: {}", e.without_url()))?;
 
         if !status.is_success() {
-            let detail = sanitize_error_body(&body, api_key);
             warn!(
                 provider = provider_label,
                 status = status.as_u16(),
                 "STT transcription request returned error status"
             );
-            return Err(format!(
-                "{provider_label} STT request failed (HTTP {status}): {detail}"
+            return Err(format_stt_http_error(
+                provider_label,
+                status,
+                retry_after.as_deref(),
+                &body,
+                api_key,
             ));
         }
 
@@ -249,6 +277,9 @@ impl SttClient {
         wav_bytes: Vec<u8>,
     ) -> Result<String, String> {
         crate::providers::openai_compat::validate_endpoint(base_url, true)?;
+        let model = model.trim_start_matches("models/");
+        validate_model_id(model, "Gemini STT")?;
+        let header_key = sensitive_header_value(api_key, "Gemini API key")?;
         let url = format!("{base_url}/v1beta/models/{model}:generateContent");
         debug!(
             provider = "Gemini Flash Audio",
@@ -273,29 +304,45 @@ impl SttClient {
         });
 
         let response = self
-            .client.as_ref().map_err(Clone::clone)?
+            .client
+            .as_ref()
+            .map_err(Clone::clone)?
             .post(&url)
-            .header("x-goog-api-key", api_key)
+            .header("x-goog-api-key", header_key)
             .json(&payload)
             .send()
             .await
-            .map_err(|e| format!("Gemini audio STT request failed: {}", e.without_url()))?;
+            .map_err(|e| {
+                if e.is_timeout() {
+                    format!("Gemini audio STT request timed out after {}s.", REQUEST_TIMEOUT.as_secs())
+                } else {
+                    format!("Gemini audio STT request failed: {}", e.without_url())
+                }
+            })?;
 
         let status = response.status();
+        let retry_after = response
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
         let body = response
             .text()
             .await
             .map_err(|e| format!("Failed to read Gemini audio STT response: {}", e.without_url()))?;
 
         if !status.is_success() {
-            let detail = sanitize_error_body(&body, api_key);
             warn!(
                 provider = "Gemini Flash Audio",
                 status = status.as_u16(),
                 "Gemini audio transcription request returned error status"
             );
-            return Err(format!(
-                "Gemini audio STT request failed (HTTP {status}): {detail}"
+            return Err(format_stt_http_error(
+                "Gemini audio",
+                status,
+                retry_after.as_deref(),
+                &body,
+                api_key,
             ));
         }
 
@@ -314,15 +361,35 @@ fn normalize_base_url(base_url: &str) -> String {
 }
 
 fn normalize_gemini_base_url(base_url: &str) -> String {
-    let trimmed = normalize_base_url(base_url);
-    if trimmed.is_empty() {
-        return DEFAULT_GEMINI_BASE_URL.to_string();
+    let stripped = strip_v1beta_suffix(base_url);
+    if stripped.is_empty() {
+        DEFAULT_GEMINI_BASE_URL.to_string()
+    } else {
+        stripped
     }
-    trimmed
-        .strip_suffix("/v1beta")
-        .unwrap_or(&trimmed)
-        .trim_end_matches('/')
-        .to_string()
+}
+
+fn format_stt_http_error(
+    provider_label: &str,
+    status: StatusCode,
+    retry_after: Option<&str>,
+    body: &str,
+    api_key: &str,
+) -> String {
+    let detail = sanitize_error_body(body, api_key);
+    let advice = failure_advice(status, body);
+    let cooldown = if matches!(status.as_u16(), 429 | 503) {
+        extract_cooldown_secs(retry_after, body)
+            .map(|secs| format!(" Retry after ~{secs}s."))
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+    if detail.is_empty() {
+        format!("{provider_label} STT request failed (HTTP {status}). {advice}{cooldown}")
+    } else {
+        format!("{provider_label} STT request failed (HTTP {status}). {advice}{cooldown} ({detail})")
+    }
 }
 
 fn parse_whisper_response(body: &str) -> Result<String, String> {
@@ -335,6 +402,16 @@ fn parse_gemini_response(body: &str) -> Result<String, String> {
     let parsed: GeminiResponse = serde_json::from_str(body)
         .map_err(|e| format!("Failed to parse Gemini audio STT response JSON: {e}"))?;
 
+    if let Some(reason) = parsed
+        .prompt_feedback
+        .and_then(|pf| pf.block_reason)
+        .filter(|r| !r.trim().is_empty())
+    {
+        return Err(format!(
+            "Gemini audio transcription blocked ({reason})."
+        ));
+    }
+
     let text = parsed
         .candidates
         .first()
@@ -343,6 +420,7 @@ fn parse_gemini_response(body: &str) -> Result<String, String> {
             content
                 .parts
                 .iter()
+                .filter(|p| !p.thought)
                 .filter_map(|p| p.text.as_deref())
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
@@ -355,10 +433,11 @@ fn parse_gemini_response(body: &str) -> Result<String, String> {
 }
 
 fn sanitize_error_body(body: &str, api_key: &str) -> String {
-    let redacted = if api_key.is_empty() {
+    let trimmed_key = api_key.trim();
+    let redacted = if trimmed_key.is_empty() {
         body.trim().to_string()
     } else {
-        body.trim().replace(api_key, "[REDACTED]")
+        body.trim().replace(trimmed_key, "[REDACTED]")
     };
 
     if redacted.chars().count() <= MAX_ERROR_BODY_CHARS {
@@ -454,8 +533,40 @@ mod tests {
     #[test]
     fn sanitizes_error_body_and_redacts_key() {
         let raw = "invalid key sk-test-secret provided";
-        let sanitized = sanitize_error_body(raw, "sk-test-secret");
+        let sanitized = sanitize_error_body(raw, "  sk-test-secret  ");
         assert!(!sanitized.contains("sk-test-secret"));
         assert!(sanitized.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn gemini_stt_skips_thought_parts_and_reports_block_reason() {
+        let with_thought = r#"{
+            "candidates": [{
+                "content": {
+                    "parts": [
+                        {"thought": true, "text": "listening carefully"},
+                        {"text": "open calculator"}
+                    ]
+                }
+            }]
+        }"#;
+        assert_eq!(parse_gemini_response(with_thought).unwrap(), "open calculator");
+
+        let blocked = r#"{"promptFeedback": {"blockReason": "SAFETY"}}"#;
+        assert!(parse_gemini_response(blocked).unwrap_err().contains("SAFETY"));
+    }
+
+    #[test]
+    fn formats_stt_http_errors_with_cooldown_and_redaction() {
+        let msg = format_stt_http_error(
+            "Groq Whisper",
+            StatusCode::TOO_MANY_REQUESTS,
+            Some("12"),
+            "rate limit for gsk_secret",
+            "gsk_secret",
+        );
+        assert!(msg.contains("Retry after ~12s."));
+        assert!(msg.contains("[REDACTED]"));
+        assert!(!msg.contains("gsk_secret"));
     }
 }

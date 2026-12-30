@@ -108,25 +108,68 @@ pub fn build_provider(
 async fn http_failure(response: reqwest::Response, attempt: u32) -> (String, Option<Duration>) {
     let status = response.status();
     let retry_after = response.headers().get(reqwest::header::RETRY_AFTER).cloned();
-    let body = if matches!(status.as_u16(), 400 | 404 | 422 | 429) {
+    let body = if matches!(status.as_u16(), 400 | 404 | 422 | 429 | 503) {
         response.text().await.unwrap_or_default()
     } else {
         String::new()
     };
-    let advice = failure_advice(status, &body);
     let header = retry_after.as_ref().and_then(|v| v.to_str().ok());
+    let advice = failure_advice(status, &body);
     let delay = retry_delay(status, header, &body, attempt);
-    (format!("Provider HTTP {status}. {advice}"), delay)
+    let cooldown = if delay.is_none() && matches!(status.as_u16(), 429 | 503) {
+        extract_cooldown_secs(header, &body)
+            .map(|secs| format!(" Retry after ~{secs}s."))
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+    (format!("Provider HTTP {status}. {advice}{cooldown}"), delay)
 }
 
-fn failure_advice(status: StatusCode, body: &str) -> &'static str {
+pub(crate) fn is_quota_exhausted_body(body: &str) -> bool {
+    let lower = body.to_ascii_lowercase();
+    [
+        "insufficient_quota",
+        "limit: 0",
+        "perday",
+        "daily quota",
+        "exceeded your current quota",
+    ]
+    .iter()
+    .any(|s| lower.contains(s))
+}
+
+pub(crate) fn extract_cooldown_secs(retry_after: Option<&str>, body: &str) -> Option<u64> {
+    if let Some(secs) = retry_after
+        .and_then(|v| v.trim().parse::<f64>().ok())
+        .filter(|s| s.is_finite() && *s > 0.0)
+    {
+        return Some(secs.ceil() as u64);
+    }
+    let json = serde_json::from_str::<serde_json::Value>(body).ok()?;
+    let raw = json["error"]["details"]
+        .as_array()?
+        .iter()
+        .find_map(|d| d.get("retryDelay"))?
+        .as_str()?
+        .strip_suffix('s')?;
+    let secs = raw.parse::<f64>().ok()?;
+    (secs.is_finite() && secs > 0.0).then_some(secs.ceil() as u64)
+}
+
+pub(crate) fn failure_advice(status: StatusCode, body: &str) -> &'static str {
     let lower = body.to_ascii_lowercase();
     let image_unsupported = matches!(status.as_u16(), 400 | 404 | 422)
         && [
             "image input",
             "does not support image",
             "images are not supported",
+            "image_url is not supported",
             "support vision",
+            "does not support vision",
+            "vision is not enabled",
+            "cannot process images",
+            "not a multimodal",
             "multimodal",
             "image_url",
             "modality",
@@ -139,7 +182,11 @@ fn failure_advice(status: StatusCode, body: &str) -> &'static str {
     match status.as_u16() {
         401 | 403 => "Check your API key and model permissions in Settings.",
         404 => "Check the model name and provider endpoint in Settings.",
+        429 if is_quota_exhausted_body(&lower) => {
+            "API quota exhausted. Wait for quota reset, check billing, or switch providers."
+        }
         429 => "Rate or quota limit reached. Check provider usage before retrying.",
+        503 | 529 => "Provider is temporarily overloaded. Retry shortly or switch providers.",
         500..=599 => "Provider unavailable. Retry later or switch providers.",
         _ => "Check the endpoint and model's vision support in Settings.",
     }
@@ -150,10 +197,7 @@ fn retry_delay(status: StatusCode, retry_after: Option<&str>, body: &str, attemp
     if status != StatusCode::TOO_MANY_REQUESTS && !status.is_server_error() {
         return None;
     }
-    let lower = body.to_ascii_lowercase();
-    if ["insufficient_quota", "limit: 0", "perday", "daily quota"]
-        .iter().any(|s| lower.contains(s))
-    {
+    if is_quota_exhausted_body(body) {
         return None;
     }
     // Gemini may supply google.rpc.RetryInfo only in the response body.
@@ -203,6 +247,52 @@ fn clean_openrouter_label(raw_name: Option<&str>, id: &str) -> String {
     }
 }
 
+fn is_zero_price(raw: Option<&str>) -> bool {
+    raw.and_then(|s| s.trim().parse::<f64>().ok())
+        .is_some_and(|v| v == 0.0)
+}
+
+pub(crate) fn sensitive_header_value(raw: &str, label: &str) -> Result<reqwest::header::HeaderValue, String> {
+    let mut val = reqwest::header::HeaderValue::from_str(raw)
+        .map_err(|_| format!("Invalid characters in {label}"))?;
+    val.set_sensitive(true);
+    Ok(val)
+}
+
+pub(crate) fn validate_model_id(model: &str, label: &str) -> Result<(), String> {
+    if model.is_empty() {
+        return Err(format!("{label} model must not be empty"));
+    }
+    if model
+        .chars()
+        .any(|c| c.is_whitespace() || matches!(c, '/' | '\\' | '?' | '#'))
+    {
+        return Err(format!(
+            "{label} model name contains invalid characters (spaces, slashes, '?', or '#')."
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn strip_v1beta_suffix(base_url: &str) -> String {
+    let trimmed = base_url.trim().trim_end_matches('/');
+    trimmed
+        .strip_suffix("/v1beta")
+        .unwrap_or(trimmed)
+        .trim_end_matches('/')
+        .to_string()
+}
+
+pub(crate) fn is_local_host(url: &reqwest::Url) -> bool {
+    url.host_str().is_some_and(|host| {
+        host == "localhost"
+            || host
+                .trim_matches(['[', ']'])
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback())
+    })
+}
+
 pub(crate) fn parse_openrouter_models(body: &serde_json::Value) -> Vec<ModelOption> {
     let mut out = vec![ModelOption {
         id: "openrouter/free".into(),
@@ -227,8 +317,8 @@ pub(crate) fn parse_openrouter_models(body: &serde_json::Value) -> Vec<ModelOpti
                 continue;
             }
             let is_free = id.ends_with(":free")
-                || (item["pricing"]["prompt"].as_str() == Some("0")
-                    && item["pricing"]["completion"].as_str() == Some("0"));
+                || (is_zero_price(item["pricing"]["prompt"].as_str())
+                    && is_zero_price(item["pricing"]["completion"].as_str()));
             let label = clean_openrouter_label(item["name"].as_str(), id);
             out.push(ModelOption {
                 id: id.to_string(),
@@ -391,10 +481,13 @@ pub async fn fetch_provider_models(
                 ModelOption { id: "gemini-2.5-pro".into(), label: "Gemini 2.5 Pro".into(), is_free: true, supports_vision: true },
             ]);
         };
+        let base_url = strip_v1beta_suffix(&base_url);
+        openai_compat::validate_endpoint(&base_url, true)?;
+        let header_key = sensitive_header_value(&key, "Gemini API key")?;
         let url = format!("{base_url}/v1beta/models");
         let resp = client
             .get(&url)
-            .header("x-goog-api-key", key)
+            .header("x-goog-api-key", header_key)
             .send()
             .await
             .map_err(|e| format!("Could not load Gemini models: {}", e.without_url()))?;
@@ -410,7 +503,9 @@ pub async fn fetch_provider_models(
     }
 
     if preset.id == "ollama-local" {
-        let root = base_url.strip_suffix("/v1").unwrap_or(&base_url);
+        let validated = openai_compat::validate_base_url(&base_url)?;
+        let root = validated.as_str().trim_end_matches('/');
+        let root = root.strip_suffix("/v1").unwrap_or(root);
         let url = format!("{root}/api/tags");
         let resp = client
             .get(&url)
@@ -428,11 +523,14 @@ pub async fn fetch_provider_models(
     }
 
     // OpenRouter or Custom OpenAI-compatible
+    let key = api_key.map(|k| k.trim().to_string()).filter(|k| !k.is_empty());
+    openai_compat::validate_endpoint(&base_url, key.is_some())?;
     let validated = openai_compat::validate_base_url(&base_url)?;
     let url = format!("{}/models", validated.as_str().trim_end_matches('/'));
     let mut req = client.get(&url);
-    if let Some(key) = api_key.map(|k| k.trim().to_string()).filter(|k| !k.is_empty()) {
-        req = req.bearer_auth(key);
+    if let Some(ref key) = key {
+        let auth = sensitive_header_value(&format!("Bearer {key}"), "provider API key")?;
+        req = req.header(reqwest::header::AUTHORIZATION, auth);
     }
     let resp = req
         .send()
@@ -580,5 +678,32 @@ mod model_picker_tests {
         assert!(models[0].supports_vision);
         assert_eq!(models[1].id, "llama3.2:3b");
         assert!(!models[1].supports_vision);
+    }
+
+    #[test]
+    fn cooldown_and_advice_classify_quota_overload_and_vision_errors() {
+        let body = r#"{"error":{"details":[{"retryDelay":"29.2s"}]}}"#;
+        assert_eq!(extract_cooldown_secs(None, body), Some(30));
+        assert_eq!(extract_cooldown_secs(Some("45"), ""), Some(45));
+        assert_eq!(extract_cooldown_secs(Some("invalid"), "{}"), None);
+        assert!(failure_advice(StatusCode::SERVICE_UNAVAILABLE, "").contains("overloaded"));
+        assert!(failure_advice(StatusCode::TOO_MANY_REQUESTS, "exceeded your current quota")
+            .contains("quota exhausted"));
+        assert!(failure_advice(StatusCode::BAD_REQUEST, "model does not support vision")
+            .contains("does not support image/vision input"));
+    }
+
+    #[test]
+    fn validates_model_ids_and_strips_v1beta_suffix() {
+        assert!(validate_model_id("gemini-2.5-flash", "Gemini").is_ok());
+        for bad in ["", "a b", "gemini?key=leak", "models/foo", "a#frag", "a\\b"] {
+            assert!(validate_model_id(bad, "Gemini").is_err());
+        }
+        assert_eq!(
+            strip_v1beta_suffix("https://generativelanguage.googleapis.com/v1beta/"),
+            "https://generativelanguage.googleapis.com"
+        );
+        assert!(is_zero_price(Some("0.00")));
+        assert!(!is_zero_price(Some("0.001")));
     }
 }

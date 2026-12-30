@@ -1,7 +1,10 @@
 use crate::agent::AgentAction;
 use crate::providers::openai_compat::validate_base_url;
 use crate::providers::prompts::{build_user_prompt, parse_action_json, SYSTEM_PROMPT};
-use crate::providers::{backoff_delay, http_failure, BoxFuture, ModelRequest, VisionProvider};
+use crate::providers::{
+    backoff_delay, http_failure, is_local_host, sensitive_header_value, strip_v1beta_suffix,
+    validate_model_id, BoxFuture, ModelRequest, VisionProvider,
+};
 use serde_json::{json, Value};
 use std::fmt;
 use std::time::{Duration, Instant};
@@ -32,19 +35,12 @@ impl GeminiNativeProvider {
         api_key: impl Into<String>,
         model: impl Into<String>,
     ) -> Result<Self, String> {
-        let base_url = base_url.into().trim().trim_end_matches('/').to_string();
+        let base_url = strip_v1beta_suffix(&base_url.into());
         if base_url.is_empty() {
             return Err("Gemini base_url must not be empty".to_string());
         }
         let url = validate_base_url(&base_url)?;
-        let local = url.host_str().is_some_and(|host| {
-            host == "localhost"
-                || host
-                    .trim_matches(['[', ']'])
-                    .parse::<std::net::IpAddr>()
-                    .is_ok_and(|ip| ip.is_loopback())
-        });
-        if url.scheme() != "https" && !(url.scheme() == "http" && local) {
+        if url.scheme() != "https" && !(url.scheme() == "http" && is_local_host(&url)) {
             return Err(
                 "Use HTTPS for remote Gemini endpoints. HTTP is limited to localhost.".into(),
             );
@@ -53,13 +49,9 @@ impl GeminiNativeProvider {
         if api_key.is_empty() {
             return Err("Gemini API key is required".to_string());
         }
-        let mut api_key = reqwest::header::HeaderValue::from_str(&api_key)
-            .map_err(|_| "Invalid characters in Gemini API key".to_string())?;
-        api_key.set_sensitive(true);
+        let api_key = sensitive_header_value(&api_key, "Gemini API key")?;
         let model = model.into().trim().trim_start_matches("models/").to_string();
-        if model.is_empty() {
-            return Err("Gemini model must not be empty".to_string());
-        }
+        validate_model_id(&model, "Gemini")?;
 
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
@@ -104,7 +96,11 @@ impl GeminiNativeProvider {
                 Ok(resp) => resp,
                 Err(err) => {
                     let transient = !err.is_timeout() && !err.is_builder();
-                    last_error = format!("HTTP request to Gemini failed: {}", err.without_url());
+                    last_error = if err.is_timeout() {
+                        format!("Gemini request timed out after {REQUEST_TIMEOUT_SECS}s.")
+                    } else {
+                        format!("HTTP request to Gemini failed: {}", err.without_url())
+                    };
                     if transient && attempt + 1 < MAX_ATTEMPTS {
                         tokio::time::sleep(backoff_delay(attempt)).await;
                         continue;
@@ -136,10 +132,12 @@ impl GeminiNativeProvider {
 }
 
 fn extract_gemini_text(body: &Value) -> Result<String, String> {
+    let mut saw_thought = false;
     if let Some(parts) = body["candidates"][0]["content"]["parts"].as_array() {
         let mut out = String::new();
         for part in parts {
             if part["thought"] == true {
+                saw_thought = true;
                 continue;
             }
             if let Some(text) = part["text"].as_str() {
@@ -153,6 +151,23 @@ fn extract_gemini_text(body: &Value) -> Result<String, String> {
 
     if body["promptFeedback"]["blockReason"].is_string() {
         return Err("Gemini blocked this request. Review the goal and visible content.".into());
+    }
+
+    if let Some(reason) = body["candidates"][0]["finishReason"].as_str() {
+        if matches!(
+            reason,
+            "SAFETY" | "RECITATION" | "PROHIBITED_CONTENT" | "BLOCKLIST" | "SPII"
+        ) {
+            return Err(format!(
+                "Gemini blocked this response (finishReason: {reason}). Review the goal and visible content."
+            ));
+        }
+        if reason == "MAX_TOKENS" && saw_thought {
+            return Err(
+                "Failed to parse valid AgentAction JSON: Gemini hit max_tokens during thinking before emitting output text"
+                    .to_string(),
+            );
+        }
     }
 
     Err(
@@ -205,7 +220,7 @@ impl VisionProvider for GeminiNativeProvider {
                     }
                 ],
                 "generationConfig": {
-                    "maxOutputTokens": 16,
+                    "maxOutputTokens": 128,
                     "temperature": 0.0
                 }
             });
@@ -263,5 +278,38 @@ mod tests {
         let blocked_err = extract_gemini_text(&blocked).unwrap_err();
         assert!(blocked_err.contains("blocked"));
         assert!(!blocked_err.contains("Failed to parse valid AgentAction JSON"));
+
+        let finish_blocked = json!({"candidates": [{"finishReason": "SAFETY", "content": {"parts": []}}]});
+        let finish_blocked_err = extract_gemini_text(&finish_blocked).unwrap_err();
+        assert!(finish_blocked_err.contains("SAFETY"));
+        assert!(!finish_blocked_err.contains("Failed to parse valid AgentAction JSON"));
+
+        let thought_truncated = json!({
+            "candidates": [{
+                "finishReason": "MAX_TOKENS",
+                "content": {"parts": [{"thought": true, "text": "thinking..."}]}
+            }]
+        });
+        assert!(extract_gemini_text(&thought_truncated)
+            .unwrap_err()
+            .contains("max_tokens during thinking"));
+    }
+
+    #[test]
+    fn strips_v1beta_and_rejects_bad_model_names() {
+        let p = GeminiNativeProvider::new(
+            "https://generativelanguage.googleapis.com/v1beta/",
+            "AIzaSecretKey",
+            "models/gemini-2.5-flash",
+        )
+        .unwrap();
+        assert_eq!(p.base_url(), "https://generativelanguage.googleapis.com");
+        assert_eq!(p.model(), "gemini-2.5-flash");
+        assert!(GeminiNativeProvider::new(
+            "https://generativelanguage.googleapis.com",
+            "AIzaSecretKey",
+            "gemini-2.5-flash?key=leak",
+        )
+        .is_err());
     }
 }
