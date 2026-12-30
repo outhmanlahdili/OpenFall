@@ -228,7 +228,7 @@ export function PillWindow() {
         aria-label={tooltip}
         onSubmit={(e) => void handleSubmit(e)}
         data-tauri-drag-region
-        className="openfall-floating flex h-[52px] w-full max-w-[524px] items-center gap-2 rounded-2xl border border-white/[0.10] bg-[#141416]/96 px-2.5 backdrop-blur-xl transition-[border-color] duration-150 focus-within:border-white/[0.20]"
+        className="openfall-floating flex h-[52px] w-full max-w-[524px] items-center gap-2 rounded-2xl border border-white/[0.12] bg-[#141416] px-2.5 transition-[border-color] duration-150 focus-within:border-white/[0.22]"
       >
         {/* Flat identity mark + live status dot */}
         <div
@@ -405,7 +405,7 @@ export function PillWindow() {
       {phase === "paused" && !running && !status.error_message && (
         <p
           role="status"
-          className="openfall-floating openfall-scroll animate-fade-in-up max-h-24 w-full max-w-[524px] overflow-y-auto rounded-xl border border-white/[0.08] bg-[#161618]/96 px-3.5 py-2.5 text-xs leading-relaxed text-[#F5F5F7] [overflow-wrap:anywhere]"
+          className="openfall-floating openfall-scroll animate-fade-in-up max-h-24 w-full max-w-[524px] overflow-y-auto rounded-xl border border-white/[0.10] bg-[#161618] px-3.5 py-2.5 text-xs leading-relaxed text-[#F5F5F7] [overflow-wrap:anywhere]"
         >
           {status.last_action} Start a new task with the missing details.
         </p>
@@ -415,7 +415,7 @@ export function PillWindow() {
       {visibleError && (
         <div
           role="alert"
-          className="openfall-floating animate-fade-in-up flex w-full max-w-[524px] items-start gap-2.5 rounded-xl border border-rose-400/20 bg-[#1B1315]/96 px-3.5 py-2.5 text-xs text-rose-200"
+          className="openfall-floating animate-fade-in-up flex w-full max-w-[524px] items-start gap-2.5 rounded-xl border border-rose-400/20 bg-[#1B1315] px-3.5 py-2.5 text-xs text-rose-200"
         >
           <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-rose-400" strokeWidth={1.5} />
           <span className="openfall-scroll max-h-20 min-w-0 flex-1 overflow-y-auto leading-relaxed [overflow-wrap:anywhere]">

@@ -34,7 +34,7 @@ export function ConfirmModal({ request, onDecision }: ConfirmModalProps) {
       }}
       aria-labelledby="openfall-confirm-title"
       aria-describedby="openfall-confirm-reason"
-      className="openfall-floating animate-fade-in-up w-full rounded-2xl border border-white/[0.10] bg-[#161618]/98 p-4 backdrop-blur-xl"
+      className="openfall-floating animate-fade-in-up w-full rounded-2xl border border-white/[0.12] bg-[#161618] p-4"
     >
       <div
         tabIndex={0}
