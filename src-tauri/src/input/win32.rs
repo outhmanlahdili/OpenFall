@@ -235,6 +235,12 @@ pub(crate) fn hotkey(keys: &[String]) -> Result<(), String> {
     if keys.is_empty() {
         return Err("Hotkey requires at least one key".into());
     }
+    // Keep Win+Up idempotent: raw Win+Up on an already-maximized Windows 11
+    // window snaps it into the top half and triggers Snap Assist.
+    if super::is_win_up_maximize_hotkey(keys) {
+        let _ = maximize_foreground_if_resizable();
+        return Ok(());
+    }
     let mut vks = Vec::with_capacity(keys.len());
     for key in keys {
         let vk = parse_virtual_key(key)

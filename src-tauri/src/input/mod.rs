@@ -217,6 +217,16 @@ pub fn press_key(key_name: &str) -> Result<(), String> {
     }
 }
 
+pub(crate) fn is_win_up_maximize_hotkey(keys: &[String]) -> bool {
+    if keys.len() != 2 {
+        return false;
+    }
+    let a = keys[0].trim().to_ascii_lowercase();
+    let b = keys[1].trim().to_ascii_lowercase();
+    let is_win = matches!(a.as_str(), "win" | "super" | "meta" | "lwin" | "rwin");
+    is_win && b == "up"
+}
+
 pub fn hotkey(keys: &[String]) -> Result<(), String> {
     #[cfg(windows)]
     {
@@ -735,5 +745,18 @@ mod tests {
             resolve_app_target(r#"chrome --profile-directory="outhjman lahdili""#).unwrap(),
             ("chrome.exe".into(), vec![format!("{OPENFALL_PROFILE_QUERY_PREFIX}outhjman lahdili")])
         );
+    }
+
+    #[test]
+    fn detects_win_up_maximize_hotkey_strictly() {
+        let s = |vals: &[&str]| vals.iter().map(|v| (*v).to_string()).collect::<Vec<_>>();
+        assert!(is_win_up_maximize_hotkey(&s(&["win", "up"])));
+        assert!(is_win_up_maximize_hotkey(&s(&["Super", "UP"])));
+        assert!(is_win_up_maximize_hotkey(&s(&["meta", "up"])));
+        assert!(is_win_up_maximize_hotkey(&s(&["lwin", "up"])));
+        assert!(is_win_up_maximize_hotkey(&s(&["rwin", "up"])));
+        assert!(!is_win_up_maximize_hotkey(&s(&["win", "down"])));
+        assert!(!is_win_up_maximize_hotkey(&s(&["ctrl", "up"])));
+        assert!(!is_win_up_maximize_hotkey(&s(&["win", "shift", "up"])));
     }
 }
