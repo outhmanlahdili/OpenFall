@@ -58,9 +58,6 @@ fn format_context(req: &ModelRequest<'_>) -> String {
 
     let _ = writeln!(out, "Goal: {}", req.goal.trim());
     let goal = req.goal.to_ascii_lowercase();
-    if goal.contains("refresh rate") || goal.contains("advanced display") {
-        let _ = writeln!(out, "For Windows refresh rate, use open_url ms-settings:display-advanced once if needed. On Windows 11 this may land on Display. Scroll to the named Advanced display link or search Settings. For an open-only request, call done when the requested control is visible. Do not change its value.");
-    }
     let _ = writeln!(
         out,
         "Screen: {}x{} (normalized coordinates [0..1000]x[0..1000])",
@@ -68,6 +65,16 @@ fn format_context(req: &ModelRequest<'_>) -> String {
     );
     if !req.foreground_title.trim().is_empty() {
         let _ = writeln!(out, "Active Window: {}", req.foreground_title.trim().escape_debug());
+    }
+    let goal_matches: Vec<String> = req
+        .elements
+        .iter()
+        .filter(|el| el.bounds[1] < 930 && !el.name.trim().is_empty() && crate::uia::priority(el, &goal) == 0)
+        .take(5)
+        .map(|el| format!("[{}] {}", el.id, crate::uia::truncate_chars(el.name.trim(), 40)))
+        .collect();
+    if !goal_matches.is_empty() {
+        let _ = writeln!(out, "Visible Goal Matches: {}", goal_matches.join(", "));
     }
 
     let _ = writeln!(out);
@@ -344,10 +351,18 @@ mod tests {
         assert!(live_prompt.contains("call ONE tool"));
         assert!(!live_prompt.contains("JSON action object"));
 
-        let refresh = ModelRequest { goal: "open refresh rate in the settings", ..req };
-        for prompt in [build_user_prompt(&refresh), build_live_user_prompt(&refresh)] {
-            assert!(prompt.contains("ms-settings:display-advanced"));
-            assert!(prompt.contains("Do not change its value"));
+        let general = ModelRequest { goal: "open bluetooth in the settings", ..req };
+        let bt_elements = vec![UiElement {
+            id: 4,
+            role: "button".into(),
+            name: "Bluetooth & devices".into(),
+            value: None,
+            bounds: [220, 120, 520, 180],
+        }];
+        let bt_req = ModelRequest { elements: &bt_elements, ..general };
+        for prompt in [build_user_prompt(&bt_req), build_live_user_prompt(&bt_req)] {
+            assert!(prompt.contains("Visible Goal Matches: [4] Bluetooth & devices"));
+            assert!(!prompt.contains("ms-settings:display-advanced"));
         }
     }
 }

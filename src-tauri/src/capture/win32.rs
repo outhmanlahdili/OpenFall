@@ -1,19 +1,21 @@
-use super::{build_raw_capture, current_timestamp_ms, CapturedFrame, RawScreenCapture};
+use super::{
+    build_raw_capture_prescaled, current_timestamp_ms, target_dimensions, CapturedFrame,
+    RawScreenCapture,
+};
 use std::mem::size_of;
 use std::sync::Once;
 use windows::Win32::Foundation::HWND;
-use windows::Win32::UI::WindowsAndMessaging::{SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE, WDA_NONE};
 use windows::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits,
-    ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP, HDC,
-    HGDIOBJ, SRCCOPY,
+    ReleaseDC, SelectObject, SetBrushOrgEx, SetStretchBltMode, StretchBlt, BITMAPINFO,
+    BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HALFTONE, HBITMAP, HDC, HGDIOBJ, SRCCOPY,
 };
 use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, GetSystemMetrics, GetWindowTextLengthW, GetWindowTextW, SM_CXSCREEN,
-    SM_CYSCREEN,
+    GetForegroundWindow, GetSystemMetrics, GetWindowTextLengthW, GetWindowTextW,
+    SetWindowDisplayAffinity, SM_CXSCREEN, SM_CYSCREEN, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
 };
 
 static DPI_INIT: Once = Once::new();
@@ -84,7 +86,7 @@ pub(crate) fn get_screen_dimensions() -> (u32, u32) {
     }
 }
 
-fn foreground_window_title() -> String {
+pub(crate) fn foreground_window_title() -> String {
     unsafe {
         let hwnd = GetForegroundWindow();
         if hwnd.is_invalid() {
@@ -136,8 +138,12 @@ pub(crate) fn capture_agent_screen(
     let w_i32 = i32::try_from(width).map_err(|_| "Screen width exceeds i32::MAX".to_string())?;
     let h_i32 = i32::try_from(height).map_err(|_| "Screen height exceeds i32::MAX".to_string())?;
 
-    let buffer_len = (width as usize)
-        .checked_mul(height as usize)
+    let (dst_w, dst_h) = target_dimensions(width, height, max_width);
+    let dw_i32 = i32::try_from(dst_w).map_err(|_| "Target width exceeds i32::MAX".to_string())?;
+    let dh_i32 = i32::try_from(dst_h).map_err(|_| "Target height exceeds i32::MAX".to_string())?;
+
+    let buffer_len = (dst_w as usize)
+        .checked_mul(dst_h as usize)
         .and_then(|n| n.checked_mul(4))
         .ok_or_else(|| "Screen capture buffer size overflow".to_string())?;
     let mut bgra = vec![0u8; buffer_len];
@@ -155,7 +161,7 @@ pub(crate) fn capture_agent_screen(
         }
         let mem_dc = MemoryDcGuard(mem_dc_raw);
 
-        let bitmap_raw = CreateCompatibleBitmap(screen_dc.0, w_i32, h_i32);
+        let bitmap_raw = CreateCompatibleBitmap(screen_dc.0, dw_i32, dh_i32);
         if bitmap_raw.is_invalid() {
             return Err("CreateCompatibleBitmap failed".into());
         }
@@ -177,8 +183,40 @@ pub(crate) fn capture_agent_screen(
                 .map_err(|_| "Could not exclude OpenFall from the agent screenshot.")?;
             Some(PillExclusion(pill))
         };
-        BitBlt(mem_dc.0, 0, 0, w_i32, h_i32, Some(screen_dc.0), 0, 0, SRCCOPY)
+        if dst_w == width && dst_h == height {
+            BitBlt(
+                mem_dc.0,
+                0,
+                0,
+                w_i32,
+                h_i32,
+                Some(screen_dc.0),
+                0,
+                0,
+                SRCCOPY,
+            )
             .map_err(|e| format!("BitBlt failed: {e}"))?;
+        } else {
+            let _ = SetStretchBltMode(mem_dc.0, HALFTONE);
+            let _ = SetBrushOrgEx(mem_dc.0, 0, 0, None);
+            if !StretchBlt(
+                mem_dc.0,
+                0,
+                0,
+                dw_i32,
+                dh_i32,
+                Some(screen_dc.0),
+                0,
+                0,
+                w_i32,
+                h_i32,
+                SRCCOPY,
+            )
+            .as_bool()
+            {
+                return Err("StretchBlt failed".into());
+            }
+        }
 
         drop(exclusion);
 
@@ -188,8 +226,8 @@ pub(crate) fn capture_agent_screen(
         let mut bmi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: w_i32,
-                biHeight: -h_i32, // Negative height requests top-down DIB
+                biWidth: dw_i32,
+                biHeight: -dh_i32, // Negative height requests top-down DIB
                 biPlanes: 1,
                 biBitCount: 32,
                 biCompression: BI_RGB.0,
@@ -206,7 +244,7 @@ pub(crate) fn capture_agent_screen(
             screen_dc.0,
             bitmap.0,
             0,
-            height,
+            dst_h,
             Some(bgra.as_mut_ptr().cast()),
             &mut bmi,
             DIB_RGB_COLORS,
@@ -214,21 +252,22 @@ pub(crate) fn capture_agent_screen(
         if lines == 0 {
             return Err("GetDIBits failed to extract bitmap pixels".into());
         }
-        if lines as u32 != height {
+        if lines as u32 != dst_h {
             return Err(format!(
-                "GetDIBits extracted {lines} scanlines, expected {height}"
+                "GetDIBits extracted {lines} scanlines, expected {dst_h}"
             ));
         }
     }
 
     let foreground_title = foreground_window_title();
     let timestamp_ms = current_timestamp_ms();
-    build_raw_capture(
+    build_raw_capture_prescaled(
         &bgra,
         width,
         height,
+        dst_w,
+        dst_h,
         prev_sample,
-        max_width,
         diff_threshold,
         foreground_title,
         timestamp_ms,

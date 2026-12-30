@@ -2,25 +2,42 @@ use crate::agent::{AgentAction, ObservedScreen};
 use std::collections::{BTreeSet, VecDeque};
 
 const DEFAULT_HISTORY_CAP: usize = 12;
+const VISITED_PAGES_CAP: usize = 24;
 const REPEAT_THRESHOLD: usize = 3;
 const STALL_NO_CHANGE_THRESHOLD: usize = 6;
 const STALLED_CLICK_LIMIT: usize = 6;
 const SETTINGS_STEP_LIMIT: usize = 8;
+const UNRELATED_NAV_WARN: usize = 3;
+const UNRELATED_NAV_LIMIT: usize = 6;
+const REVISITED_NAV_WARN: usize = 2;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Page {
     title: String,
-    controls: BTreeSet<(String, String)>,
+    controls: BTreeSet<(String, String, String)>,
 }
 
 impl Page {
     fn from_screen(screen: &ObservedScreen) -> Self {
-        // Ignore badges, focus, hover geometry and the taskbar clock.
-        let controls = screen.elements.iter()
-            .filter(|e| e.bounds[1] < 930 && !e.name.is_empty())
-            .map(|e| (e.role.clone(), e.name.clone()))
+        // Ignore badges, focus, hover geometry, and the taskbar clock.
+        // Preserve `value` for edit/combo_box controls so typing counts as progress.
+        let controls = screen
+            .elements
+            .iter()
+            .filter(|e| e.bounds[1] < 930 && (!e.name.is_empty() || matches!(e.role.as_str(), "edit" | "combo_box")))
+            .map(|e| {
+                let value = if matches!(e.role.as_str(), "edit" | "combo_box") {
+                    e.value.clone().unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                (e.role.clone(), e.name.clone(), value)
+            })
             .collect();
-        Self { title: screen.foreground_title.clone(), controls }
+        Self {
+            title: screen.foreground_title.clone(),
+            controls,
+        }
     }
 
     fn resembles(&self, other: &Self) -> bool {
@@ -56,8 +73,14 @@ pub struct LoopDetector {
     history: VecDeque<(String, bool)>,
     cap: usize,
     pages: VecDeque<Page>,
+    visited_pages: VecDeque<Page>,
     stalled_clicks: usize,
+    stalled_xy_clicks: usize,
     stalled_settings_steps: usize,
+    unrelated_navs: usize,
+    revisited_navs: usize,
+    launched_targets: Vec<(String, u32)>,
+    submitted_texts: BTreeSet<(String, String)>,
 }
 
 impl Default for LoopDetector {
@@ -74,8 +97,14 @@ impl LoopDetector {
     pub fn with_capacity(cap: usize) -> Self {
         Self {
             pages: VecDeque::new(),
+            visited_pages: VecDeque::new(),
             stalled_clicks: 0,
+            stalled_xy_clicks: 0,
             stalled_settings_steps: 0,
+            unrelated_navs: 0,
+            revisited_navs: 0,
+            launched_targets: Vec::new(),
+            submitted_texts: BTreeSet::new(),
             history: VecDeque::with_capacity(cap.max(REPEAT_THRESHOLD)),
             cap: cap.max(REPEAT_THRESHOLD),
         }
@@ -84,8 +113,14 @@ impl LoopDetector {
     pub fn reset(&mut self) {
         self.history.clear();
         self.pages.clear();
+        self.visited_pages.clear();
         self.stalled_settings_steps = 0;
         self.stalled_clicks = 0;
+        self.stalled_xy_clicks = 0;
+        self.unrelated_navs = 0;
+        self.revisited_navs = 0;
+        self.launched_targets.clear();
+        self.submitted_texts.clear();
     }
 
     pub fn len(&self) -> usize {
@@ -96,11 +131,66 @@ impl LoopDetector {
         self.history.is_empty()
     }
 
+    pub fn should_block_blind_xy(&self, action: &AgentAction) -> bool {
+        matches!(
+            action,
+            AgentAction::ClickXy { .. }
+                | AgentAction::DoubleClickXy { .. }
+                | AgentAction::RightClickXy { .. }
+        ) && self.stalled_xy_clicks >= 2
+            && self.stalled_clicks >= 2
+    }
+
+    pub fn would_repeat_launch(&self, action: &AgentAction, foreground_title: &str) -> bool {
+        let fg = foreground_title.trim().to_ascii_lowercase();
+        match action {
+            AgentAction::OpenApp { name } => {
+                let key = format!("app:{}", name.trim().to_ascii_lowercase());
+                let count = self
+                    .launched_targets
+                    .iter()
+                    .find(|(k, _)| k == &key)
+                    .map_or(0, |(_, c)| *c);
+                let target = name.trim().to_ascii_lowercase();
+                count >= 2 || (count >= 1 && !target.is_empty() && fg.contains(&target))
+            }
+            AgentAction::OpenUrl { url } => {
+                let key = format!("url:{}", url.trim().to_ascii_lowercase());
+                let count = self
+                    .launched_targets
+                    .iter()
+                    .find(|(k, _)| k == &key)
+                    .map_or(0, |(_, c)| *c);
+                count >= 2
+            }
+            _ => false,
+        }
+    }
+
+    pub fn would_duplicate_submission(&self, action: &AgentAction, foreground_title: &str) -> bool {
+        match action {
+            AgentAction::TypeText { text, .. } => {
+                let normalized = text.trim();
+                if normalized.is_empty() {
+                    return false;
+                }
+                let key = (
+                    foreground_title.trim().to_ascii_lowercase(),
+                    normalized.to_string(),
+                );
+                self.submitted_texts.contains(&key)
+            }
+            _ => false,
+        }
+    }
+
     pub(super) fn stall_reason(&self) -> Option<&'static str> {
         if self.stalled_clicks >= STALLED_CLICK_LIMIT {
             Some("Stopped after six clicks without confirmed progress. Open the target section or specify the control to use.")
         } else if self.stalled_settings_steps >= SETTINGS_STEP_LIMIT {
             Some("Stopped after eight steps without locating a new Settings target. Specify the page or control to use.")
+        } else if self.unrelated_navs >= UNRELATED_NAV_LIMIT {
+            Some("Stopped after repeated navigation away from the goal without reaching the target. Specify the page or control to use.")
         } else {
             None
         }
@@ -114,43 +204,147 @@ impl LoopDetector {
         after: &ObservedScreen,
     ) -> Option<String> {
         if self.pages.is_empty() {
-            self.pages.push_back(Page::from_screen(before));
+            let initial = Page::from_screen(before);
+            self.pages.push_back(initial.clone());
+            self.visited_pages.push_back(initial);
         }
+
+        // Record launches and exact text entries so duplicate submissions/launches are blocked.
+        match action {
+            AgentAction::OpenApp { name } => {
+                let key = format!("app:{}", name.trim().to_ascii_lowercase());
+                if let Some((_, c)) = self.launched_targets.iter_mut().find(|(k, _)| k == &key) {
+                    *c += 1;
+                } else {
+                    self.launched_targets.push((key, 1));
+                }
+            }
+            AgentAction::OpenUrl { url } => {
+                let key = format!("url:{}", url.trim().to_ascii_lowercase());
+                if let Some((_, c)) = self.launched_targets.iter_mut().find(|(k, _)| k == &key) {
+                    *c += 1;
+                } else {
+                    self.launched_targets.push((key, 1));
+                }
+            }
+            AgentAction::TypeText { text, .. } if !text.trim().is_empty() => {
+                self.submitted_texts.insert((
+                    before.foreground_title.trim().to_ascii_lowercase(),
+                    text.trim().to_string(),
+                ));
+            }
+            _ => {}
+        }
+
         let page = Page::from_screen(after);
+        let before_page = Page::from_screen(before);
+        if !self.visited_pages.iter().any(|old| old.resembles(&before_page)) {
+            if self.visited_pages.len() >= VISITED_PAGES_CAP {
+                self.visited_pages.pop_front();
+            }
+            self.visited_pages.push_back(before_page.clone());
+        }
+        let same_as_before = before_page.resembles(&page);
+        let revisited = !same_as_before && self.visited_pages.iter().any(|old| old.resembles(&page));
         let new_page = !self.pages.iter().any(|old| old.resembles(&page));
-        // Navigating to unrelated Settings panes can replace every control.
-        // Only credit a previously unseen target label for Settings navigation.
+
         let settings = crate::uia::is_settings_goal(goal);
-        let progress = if settings {
-            after.elements.iter().any(|el| {
-                el.bounds[1] < 930 && crate::uia::priority(el, goal) == 0
-                    && self.pages.iter().all(|old| !old.controls.iter().any(|(_, name)| name == &el.name))
-            })
-        } else {
-            new_page
+        let new_goal_control = after.elements.iter().any(|el| {
+            el.bounds[1] < 930
+                && crate::uia::priority(el, goal) == 0
+                && self
+                    .pages
+                    .iter()
+                    .all(|old| !old.controls.iter().any(|(_, name, _)| name == &el.name))
+        });
+        let title_matches_goal = {
+            let title_lower = after.foreground_title.to_ascii_lowercase();
+            let before_title_lower = before.foreground_title.to_ascii_lowercase();
+            title_lower != before_title_lower
+                && goal.split(|c: char| !c.is_alphanumeric()).any(|word| {
+                    word.len() >= 3
+                        && !matches!(
+                            word,
+                            "the" | "open" | "and" | "settings" | "windows" | "find" | "show" | "for"
+                        )
+                        && title_lower.contains(word)
+                })
         };
+        let typed_progress = matches!(action, AgentAction::TypeText { .. }) && !same_as_before;
+
+        let progress = if settings {
+            new_goal_control || title_matches_goal || typed_progress
+        } else {
+            new_page || new_goal_control || title_matches_goal || typed_progress
+        };
+
         if new_page || progress {
             if self.pages.len() >= self.cap {
                 self.pages.pop_front();
             }
-            self.pages.push_back(page);
+            self.pages.push_back(page.clone());
         }
+        if !same_as_before && !revisited {
+            if self.visited_pages.len() >= VISITED_PAGES_CAP {
+                self.visited_pages.pop_front();
+            }
+            self.visited_pages.push_back(page);
+        }
+
         if settings && !progress {
             self.stalled_settings_steps += 1;
         }
+        if revisited {
+            self.revisited_navs += 1;
+        } else if progress {
+            self.revisited_navs = 0;
+        }
+
+        let is_click = matches!(
+            action,
+            AgentAction::ClickElement { .. }
+                | AgentAction::ClickXy { .. }
+                | AgentAction::DoubleClickXy { .. }
+                | AgentAction::RightClickXy { .. }
+        );
+        let is_xy = matches!(
+            action,
+            AgentAction::ClickXy { .. }
+                | AgentAction::DoubleClickXy { .. }
+                | AgentAction::RightClickXy { .. }
+        );
+
         if progress {
             self.stalled_settings_steps = 0;
             self.stalled_clicks = 0;
-        } else if matches!(action, AgentAction::ClickElement { .. } | AgentAction::ClickXy { .. }
-            | AgentAction::DoubleClickXy { .. } | AgentAction::RightClickXy { .. }) {
-            self.stalled_clicks += 1;
+            self.stalled_xy_clicks = 0;
+            self.unrelated_navs = 0;
+        } else {
+            if is_click {
+                self.stalled_clicks += 1;
+            }
+            if is_xy {
+                self.stalled_xy_clicks += 1;
+            }
+            if !matches!(action, AgentAction::Wait { .. }) && (!same_as_before || revisited) {
+                self.unrelated_navs += 1;
+            }
         }
+
         let hint = self.record_and_check(action, after.changed || new_page);
         if self.stall_reason().is_some() {
             return Some("Navigation limit reached. Return done only if the full goal is visible, otherwise ask_user or fail. No more actions.".into());
         }
-        if self.stalled_clicks >= 2 || self.stalled_settings_steps >= 3 {
-            let recovery = "No progress toward the target confirmed. Stop guessing clicks. Compare the page heading with the goal. If satisfied return done. Otherwise use Settings search, Ctrl+F where supported, Tab or scroll in the relevant pane. If unsure ask_user or fail.";
+        if self.revisited_navs >= REVISITED_NAV_WARN
+            || self.unrelated_navs >= UNRELATED_NAV_WARN
+            || self.stalled_clicks >= 2
+            || self.stalled_settings_steps >= 3
+        {
+            let recovery = if self.revisited_navs >= REVISITED_NAV_WARN {
+                "You returned to a previously visited page without progress. Stop looping between pages — use direct navigation (open_url/open_app), verified search, or ask_user/fail."
+            } else {
+                "No progress toward the target confirmed. Stop guessing clicks. Compare the page heading with the goal. If satisfied return done. Otherwise use Settings search, Ctrl+F where supported, Tab or scroll in the relevant pane. If unsure ask_user or fail."
+            };
             return Some(match hint {
                 Some(h) => format!("{h} {recovery}"),
                 None => recovery.into(),
@@ -246,10 +440,10 @@ mod tests {
             before = after;
         }
         assert_eq!(detector.stalled_clicks, 5);
-        let target = screen(8, "Advanced display");
+        let target = screen(8, "Refresh rate");
         detector.observe_transition(&AgentAction::Scroll { delta_y: -360 }, goal, &before, &target);
         assert_eq!(detector.stalled_clicks, 0);
-        let renumbered = screen(12, "Advanced display");
+        let renumbered = screen(12, "Refresh rate");
         detector.observe_transition(&AgentAction::ClickElement { id: 8 }, goal, &target, &renumbered);
         assert_eq!(detector.stalled_clicks, 1);
         assert!(detector.stall_reason().is_none());
@@ -344,5 +538,109 @@ mod tests {
         detector.reset();
         assert!(detector.is_empty());
         assert!(detector.record_and_check(&action, false).is_none());
+    }
+
+    #[test]
+    fn detects_revisited_pages_and_blocks_duplicate_launch_and_submission() {
+        let mut detector = LoopDetector::new();
+        let make_screen = |title: &str, name: &str| ObservedScreen {
+            width: 1920,
+            height: 1080,
+            jpeg_base64: String::new(),
+            changed: true,
+            foreground_title: title.into(),
+            elements: vec![crate::uia::UiElement {
+                id: 1,
+                role: "button".into(),
+                name: name.into(),
+                value: None,
+                bounds: [200, 100, 400, 150],
+            }],
+        };
+
+        let a = make_screen("App A", "Alpha");
+        let open_notepad = AgentAction::OpenApp { name: "notepad".into() };
+        detector.observe_transition(&open_notepad, "open notepad and type hello", &a, &make_screen("Untitled - Notepad", "Editor"));
+        assert!(detector.would_repeat_launch(&open_notepad, "Untitled - Notepad"));
+
+        let type_hello = AgentAction::TypeText { text: "hello world".into(), press_enter: false };
+        let notepad = make_screen("Untitled - Notepad", "Editor");
+        detector.observe_transition(&type_hello, "open notepad and type hello", &notepad, &notepad);
+        assert!(detector.would_duplicate_submission(&type_hello, "Untitled - Notepad"));
+        assert!(!detector.would_duplicate_submission(&type_hello, "Other App"));
+
+        // Oscillating between already-visited Settings pages triggers revisited warning
+        let s1 = make_screen("Settings", "Sound");
+        let s2 = make_screen("Settings", "Network");
+        let s3 = make_screen("Settings", "Privacy");
+        let click = AgentAction::ClickElement { id: 1 };
+        detector.observe_transition(&click, "open bluetooth in settings", &s1, &s2);
+        detector.observe_transition(&click, "open bluetooth in settings", &s2, &s1);
+        detector.observe_transition(&click, "open bluetooth in settings", &s1, &s3);
+        let hint = detector.observe_transition(&click, "open bluetooth in settings", &s3, &s1);
+        assert!(hint.as_deref().unwrap_or("").contains("previously visited"));
+    }
+
+    #[test]
+    fn blocks_blind_xy_guesses_after_two_stalled_coordinate_clicks() {
+        let mut detector = LoopDetector::new();
+        let screen = ObservedScreen {
+            width: 1920,
+            height: 1080,
+            jpeg_base64: String::new(),
+            changed: false,
+            foreground_title: "Settings".into(),
+            elements: vec![crate::uia::UiElement {
+                id: 1,
+                role: "button".into(),
+                name: "Sound".into(),
+                value: None,
+                bounds: [200, 100, 400, 150],
+            }],
+        };
+        let xy1 = AgentAction::ClickXy { x: 100, y: 100 };
+        let xy2 = AgentAction::ClickXy { x: 500, y: 500 };
+        assert!(!detector.should_block_blind_xy(&xy1));
+        detector.observe_transition(&xy1, "open bluetooth in settings", &screen, &screen);
+        assert!(!detector.should_block_blind_xy(&xy2));
+        detector.observe_transition(&xy2, "open bluetooth in settings", &screen, &screen);
+        assert!(detector.should_block_blind_xy(&AgentAction::ClickXy { x: 800, y: 300 }));
+        assert!(!detector.should_block_blind_xy(&AgentAction::Scroll { delta_y: -360 }));
+    }
+
+    #[test]
+    fn stops_unrelated_navigation_outside_settings() {
+        let mut detector = LoopDetector::new();
+        let mut current = ObservedScreen {
+            width: 1920,
+            height: 1080,
+            jpeg_base64: String::new(),
+            changed: true,
+            foreground_title: "Explorer".into(),
+            elements: vec![crate::uia::UiElement {
+                id: 1,
+                role: "list_item".into(),
+                name: "Home".into(),
+                value: None,
+                bounds: [200, 100, 400, 150],
+            }],
+        };
+        let goal = "open bluetooth in settings";
+        for label in ["Music", "Pictures", "Videos", "Music", "Pictures", "Videos"] {
+            let next = ObservedScreen {
+                foreground_title: "Explorer".into(),
+                elements: vec![crate::uia::UiElement {
+                    id: 1,
+                    role: "list_item".into(),
+                    name: label.into(),
+                    value: None,
+                    bounds: [200, 100, 400, 150],
+                }],
+                ..current.clone()
+            };
+            detector.observe_transition(&AgentAction::ClickElement { id: 1 }, goal, &current, &next);
+            current = next;
+        }
+        assert!(detector.stall_reason().is_some());
     }
 }

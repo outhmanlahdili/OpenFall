@@ -1,5 +1,9 @@
-use super::{filter_and_dedup_elements, normalize_rect, truncate_chars, UiElement};
+use super::{
+    filter_and_dedup_elements, is_compatible_target, normalize_rect, truncate_chars, UiElement,
+};
 use std::collections::VecDeque;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 use tracing::warn;
 use windows::core::{w, Interface};
 use windows::Win32::Foundation::{HWND, RPC_E_CHANGED_MODE, S_FALSE, S_OK};
@@ -10,13 +14,15 @@ use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomationCondition, IUIAutomationElement,
     IUIAutomationTreeWalker, IUIAutomationValuePattern, TreeScope_Descendants,
-    UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId, UIA_ComboBoxControlTypeId,
-    UIA_ControlTypePropertyId, UIA_CONTROLTYPE_ID, UIA_EditControlTypeId,
-    UIA_HyperlinkControlTypeId, UIA_IsEnabledPropertyId, UIA_IsOffscreenPropertyId,
-    UIA_ListItemControlTypeId, UIA_MenuItemControlTypeId, UIA_RadioButtonControlTypeId,
-    UIA_SliderControlTypeId, UIA_SplitButtonControlTypeId, UIA_TabItemControlTypeId,
-    UIA_TreeItemControlTypeId, UIA_ValuePatternId, UIA_TextControlTypeId, UIA_InvokePatternId, UIA_GroupControlTypeId,
-    UIA_IsInvokePatternAvailablePropertyId, UIA_NamePropertyId, UIA_BoundingRectanglePropertyId,
+    UIA_BoundingRectanglePropertyId, UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId,
+    UIA_ComboBoxControlTypeId, UIA_ControlTypePropertyId, UIA_CustomControlTypeId,
+    UIA_DataItemControlTypeId, UIA_DocumentControlTypeId, UIA_EditControlTypeId,
+    UIA_GroupControlTypeId, UIA_HyperlinkControlTypeId, UIA_InvokePatternId,
+    UIA_IsEnabledPropertyId, UIA_IsInvokePatternAvailablePropertyId, UIA_IsOffscreenPropertyId,
+    UIA_ListItemControlTypeId, UIA_MenuItemControlTypeId, UIA_NamePropertyId,
+    UIA_PaneControlTypeId, UIA_RadioButtonControlTypeId, UIA_SliderControlTypeId,
+    UIA_SplitButtonControlTypeId, UIA_TabItemControlTypeId, UIA_TextControlTypeId,
+    UIA_TreeItemControlTypeId, UIA_ValuePatternId, UIA_CONTROLTYPE_ID,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     FindWindowW, GetForegroundWindow, GetWindowTextLengthW, GetWindowTextW,
@@ -24,9 +30,25 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 const MAX_DEPTH: usize = 16;
 const MAX_VISITED_NODES: usize = 900;
-const MAX_FIND_ALL_SCAN: usize = 600;
+const MAX_FIND_ALL_SCAN: usize = 480;
 const MAX_NAME_CHARS: usize = 120;
 const MAX_VALUE_CHARS: usize = 200;
+const TASKBAR_CACHE_TTL: Duration = Duration::from_secs(10);
+
+struct CachedTaskbar {
+    screen_w: u32,
+    screen_h: u32,
+    captured_at: Instant,
+    elements: Vec<UiElement>,
+}
+
+static TASKBAR_CACHE: Mutex<Option<CachedTaskbar>> = Mutex::new(None);
+
+pub(super) fn invalidate_taskbar_cache() {
+    if let Ok(mut guard) = TASKBAR_CACHE.lock() {
+        *guard = None;
+    }
+}
 
 const INTERACTIVE_TYPES: &[UIA_CONTROLTYPE_ID] = &[
     UIA_ButtonControlTypeId,
@@ -38,6 +60,7 @@ const INTERACTIVE_TYPES: &[UIA_CONTROLTYPE_ID] = &[
     UIA_RadioButtonControlTypeId,
     UIA_ComboBoxControlTypeId,
     UIA_ListItemControlTypeId,
+    UIA_DataItemControlTypeId,
     UIA_TreeItemControlTypeId,
     UIA_SliderControlTypeId,
     UIA_SplitButtonControlTypeId,
@@ -87,7 +110,7 @@ fn interactive_role(control_type: UIA_CONTROLTYPE_ID) -> Option<&'static str> {
         UIA_CheckBoxControlTypeId => Some("checkbox"),
         UIA_RadioButtonControlTypeId => Some("radio_button"),
         UIA_ComboBoxControlTypeId => Some("combo_box"),
-        UIA_ListItemControlTypeId => Some("list_item"),
+        UIA_ListItemControlTypeId | UIA_DataItemControlTypeId => Some("list_item"),
         UIA_TreeItemControlTypeId => Some("tree_item"),
         UIA_SliderControlTypeId => Some("slider"),
         UIA_SplitButtonControlTypeId => Some("split_button"),
@@ -187,8 +210,10 @@ fn build_interactive_condition(
         .map_err(|e| format!("CreateAndCondition(interactive) failed: {e}"))
 }
 
-// Walk past decorative children, then require a live match at the first
-// interactive control. Allow only minor normalized bounds drift.
+// Walk past decorative children and container wrappers (WinUI 3 cards,
+// browsers, Explorer rows, scrollable panes) and verify compatibility via the
+// pure `is_compatible_target` matcher.
+#[allow(non_upper_case_globals)]
 pub(super) fn matches_control_at(
     expected: &UiElement,
     x: i32,
@@ -200,33 +225,69 @@ pub(super) fn matches_control_at(
     let Ok(automation): Result<IUIAutomation, _> =
         (unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) })
     else { return false };
-    let matches = |candidate: &IUIAutomationElement| {
-        read_control(candidate, expected.id, w, h, false).is_some_and(|current| {
-            current.role == expected.role && current.name == expected.name
-                && current.value == expected.value
-                && current.bounds.iter().zip(expected.bounds).all(|(a, b)| a.abs_diff(b) <= 3)
-        })
+    let (norm_x, norm_y) = crate::capture::physical_to_normalized(x, y, w, h);
+    let matches_el = |candidate: &IUIAutomationElement, cached: bool| {
+        read_control(candidate, expected.id, w, h, cached)
+            .is_some_and(|current| is_compatible_target(expected, &current, norm_x, norm_y))
+    };
+    let is_container = |ct: UIA_CONTROLTYPE_ID| {
+        matches!(
+            ct,
+            UIA_GroupControlTypeId
+                | UIA_CustomControlTypeId
+                | UIA_PaneControlTypeId
+                | UIA_ListItemControlTypeId
+                | UIA_DataItemControlTypeId
+                | UIA_DocumentControlTypeId
+        )
     };
     let point = windows::Win32::Foundation::POINT { x, y };
     let Ok(mut node) = (unsafe { automation.ElementFromPoint(point) }) else { return false };
     let Ok(walker) = (unsafe { automation.ControlViewWalker() }) else { return false };
+    let mut interactive_checked = 0u8;
+    let mut container_checked = false;
 
     for _ in 0..=MAX_DEPTH {
         let Ok(ct) = (unsafe { node.CurrentControlType() }) else { return false };
         if interactive_role(ct).is_some()
             && (ct != UIA_TextControlTypeId || unsafe { node.GetCurrentPattern(UIA_InvokePatternId) }.is_ok())
         {
-            return matches(&node);
+            if matches_el(&node, false) {
+                return true;
+            }
+            interactive_checked += 1;
+            if interactive_checked >= 2 {
+                return false;
+            }
         }
-        // WinUI settings cards hit-test as a Group even over their chevron.
-        // Require the original named button to still exist within that same row.
-        if ct == UIA_GroupControlTypeId && expected.role == "button" && !expected.name.is_empty() {
+        if !container_checked && !expected.name.trim().is_empty() && is_container(ct) {
             if let Ok(rect) = unsafe { node.CurrentBoundingRectangle() } {
-                if rect.bottom - rect.top <= (h / 8) as i32 {
-                    let Ok(cond) = build_interactive_condition(&automation) else { return false };
-                    let Ok(children) = (unsafe { node.FindAll(TreeScope_Descendants, &cond) }) else { return false };
-                    let count = unsafe { children.Length() }.unwrap_or(0);
-                    return (0..count.min(16)).any(|i| unsafe { children.GetElement(i) }.is_ok_and(|el| matches(&el)));
+                let row_h = rect.bottom.saturating_sub(rect.top);
+                if row_h > 0 && row_h <= (h / 3) as i32 {
+                    container_checked = true;
+                    if let Ok(cond) = build_interactive_condition(&automation) {
+                        let cached = unsafe {
+                            automation.CreateCacheRequest().and_then(|cache| {
+                                for property in [
+                                    UIA_ControlTypePropertyId,
+                                    UIA_NamePropertyId,
+                                    UIA_BoundingRectanglePropertyId,
+                                ] {
+                                    cache.AddProperty(property)?;
+                                }
+                                node.FindAllBuildCache(TreeScope_Descendants, &cond, &cache)
+                            })
+                        };
+                        if let Ok(children) = cached {
+                            let count = unsafe { children.Length() }.unwrap_or(0);
+                            if (0..count.min(24)).any(|i| {
+                                unsafe { children.GetElement(i) }
+                                    .is_ok_and(|el| matches_el(&el, true))
+                            }) {
+                                return true;
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -239,7 +300,7 @@ pub(super) fn matches_control_at(
 #[allow(clippy::too_many_arguments)]
 fn collect_elements_from_hwnd(
     automation: &IUIAutomation,
-    walker: &IUIAutomationTreeWalker,
+    walker: &mut Option<IUIAutomationTreeWalker>,
     hwnd: HWND,
     screen_w: u32,
     screen_h: u32,
@@ -296,6 +357,12 @@ fn collect_elements_from_hwnd(
     }
 
     // Fallback BFS walk when FindAll is unsupported or returns empty.
+    if walker.is_none() {
+        *walker = unsafe { automation.ControlViewWalker() }.ok();
+    }
+    let Some(walker) = walker.as_ref() else {
+        return;
+    };
     let mut queue: VecDeque<(IUIAutomationElement, usize)> = VecDeque::new();
     queue.push_back((root, 0));
     let mut visited = 0usize;
@@ -359,13 +426,7 @@ pub(crate) fn capture_foreground_elements(
             }
         };
 
-    let walker = match unsafe { automation.ControlViewWalker() } {
-        Ok(w) => w,
-        Err(err) => {
-            warn!("UIA ControlViewWalker failed, falling back to vision-only: {err}");
-            return Ok(Vec::new());
-        }
-    };
+    let mut walker: Option<IUIAutomationTreeWalker> = None;
 
     let fg_hwnd = unsafe { GetForegroundWindow() };
     let taskbar_hwnd = unsafe { FindWindowW(w!("Shell_TrayWnd"), None) }.unwrap_or_default();
@@ -399,7 +460,7 @@ pub(crate) fn capture_foreground_elements(
         if !is_self {
             collect_elements_from_hwnd(
                 &automation,
-                &walker,
+                &mut walker,
                 fg_hwnd,
                 screen_w,
                 screen_h,
@@ -411,25 +472,51 @@ pub(crate) fn capture_foreground_elements(
         }
     }
 
-    // Always append Windows Taskbar controls so pinned apps are clickable by ID.
-    let mut taskbar_elements = Vec::new();
-    if has_taskbar {
-        collect_elements_from_hwnd(
-            &automation,
-            &walker,
-            taskbar_hwnd,
-            screen_w,
-            screen_h,
-            60,
-            200,
-            &mut taskbar_elements,
-            &mut next_id,
-        );
-    }
+    // Cache Windows Taskbar controls briefly (10s TTL) to avoid repeating
+    // cross-process UIA walks on every step.
+    let taskbar_clean = if has_taskbar {
+        let cached = TASKBAR_CACHE.lock().ok().and_then(|guard| {
+            guard.as_ref().filter(|c| {
+                c.screen_w == screen_w
+                    && c.screen_h == screen_h
+                    && c.captured_at.elapsed() < TASKBAR_CACHE_TTL
+            }).map(|c| c.elements.clone())
+        });
+        if let Some(items) = cached {
+            items
+        } else {
+            let mut taskbar_elements = Vec::new();
+            collect_elements_from_hwnd(
+                &automation,
+                &mut walker,
+                taskbar_hwnd,
+                screen_w,
+                screen_h,
+                60,
+                200,
+                &mut taskbar_elements,
+                &mut next_id,
+            );
+            taskbar_elements.retain(|el| !el.name.starts_with("OpenFall"));
+            let cleaned = filter_and_dedup_elements(taskbar_elements, 12.min(max_elements / 4));
+            if let Ok(mut guard) = TASKBAR_CACHE.lock() {
+                *guard = Some(CachedTaskbar {
+                    screen_w,
+                    screen_h,
+                    captured_at: Instant::now(),
+                    elements: cleaned.clone(),
+                });
+            }
+            cleaned
+        }
+    } else {
+        if taskbar_hwnd == fg_hwnd {
+            invalidate_taskbar_cache();
+        }
+        Vec::new()
+    };
 
     fg_elements.sort_by_cached_key(|el| super::priority(el, goal));
-    taskbar_elements.retain(|el| !el.name.starts_with("OpenFall"));
-    let taskbar_clean = filter_and_dedup_elements(taskbar_elements, 12.min(max_elements / 4));
     let fg_cap = max_elements.saturating_sub(taskbar_clean.len());
     let mut elements = filter_and_dedup_elements(fg_elements, fg_cap);
     elements.extend(taskbar_clean);

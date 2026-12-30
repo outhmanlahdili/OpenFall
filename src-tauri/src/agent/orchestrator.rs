@@ -249,6 +249,37 @@ impl AgentOrchestrator {
         env.set_active(true);
         let _active_guard = ActiveGuard { env: env.as_ref() };
 
+        let result = self
+            .run_task_inner(
+                prompt,
+                provider.clone(),
+                env.clone(),
+                confirm_high_risk,
+                speed_percent,
+                max_steps,
+            )
+            .await;
+
+        let aborted = self.should_abort(env.as_ref())
+            || matches!(
+                result.as_ref(),
+                Ok(status) if status.phase == AgentPhase::Paused && status.error_message.is_some()
+            )
+            || result.is_err();
+        provider.end_task(aborted).await;
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_task_inner(
+        &self,
+        prompt: String,
+        provider: Arc<dyn VisionProvider>,
+        env: Arc<dyn AgentEnvironment>,
+        confirm_high_risk: bool,
+        speed_percent: u8,
+        max_steps: u32,
+    ) -> Result<AgentStatus, String> {
         if self.should_abort(env.as_ref()) {
             return Ok(self.finish_aborted(env.as_ref()));
         }
@@ -296,10 +327,8 @@ impl AgentOrchestrator {
             };
 
             let inference_started = std::time::Instant::now();
-            let response = if refresh_rate_visible(&goal_lower, &observed) {
-                Ok(AgentAction::Done {
-                    summary: "Opened Advanced display. The refresh rate control is visible.".into(),
-                })
+            let response = if let Some(summary) = goal_visibly_satisfied(&goal_lower, &observed) {
+                Ok(AgentAction::Done { summary })
             } else {
                 tokio::select! {
                     result = provider.next_action(&req) => result,
@@ -388,6 +417,43 @@ impl AgentOrchestrator {
                     env.as_ref(),
                     "Stopped after repeated actions produced no visible progress. Check the target window and try again.".into(),
                 ));
+            }
+
+            if loop_detector.should_block_blind_xy(&action) {
+                if consecutive_recoverable_errors < 1 {
+                    consecutive_recoverable_errors += 1;
+                    stuck_hint = Some(
+                        "Coordinate clicks stalled without progress. Do NOT guess coordinates — click a numbered badge ID, use direct navigation (open_app/open_url), search, or ask_user/fail."
+                            .to_string(),
+                    );
+                    continue;
+                }
+                return Err(self.finish_error(
+                    env.as_ref(),
+                    "Stopped after repeated blind coordinate clicks without confirmed progress. Specify the control or use a numbered UI element.".into(),
+                ));
+            }
+
+            if loop_detector.would_repeat_launch(&action, &observed.foreground_title)
+                && consecutive_recoverable_errors < 2
+            {
+                consecutive_recoverable_errors += 1;
+                stuck_hint = Some(
+                    "That app or URL was already launched and is active. Do NOT relaunch it — verify the current window and proceed with the next unfinished step or return done."
+                        .to_string(),
+                );
+                continue;
+            }
+
+            if loop_detector.would_duplicate_submission(&action, &observed.foreground_title)
+                && consecutive_recoverable_errors < 2
+            {
+                consecutive_recoverable_errors += 1;
+                stuck_hint = Some(
+                    "That exact text was already entered in this window. Do NOT type it again — verify the screen and call done if satisfied, or advance to the next step."
+                        .to_string(),
+                );
+                continue;
             }
 
             let target_label = resolve_target_label(&action, &observed.elements);
@@ -647,23 +713,195 @@ impl AgentOrchestrator {
     }
 }
 
-// Only short navigation requests qualify. Never short-circuit a request to
-// inspect a value, change the display mode or continue with another task.
-fn refresh_rate_visible(goal: &str, screen: &ObservedScreen) -> bool {
-    if !screen.foreground_title.eq_ignore_ascii_case("settings") {
-        return false;
+// Generalized, conservative completion check for read-only navigation goals
+// (e.g. "open bluetooth settings without changing anything",
+// "open advanced display and locate refresh rate", "open notepad").
+// Never short-circuits mutating, typing, clicking, or multi-step action goals.
+fn goal_visibly_satisfied(goal: &str, screen: &ObservedScreen) -> Option<String> {
+    let cleaned = goal
+        .trim()
+        .trim_end_matches(['.', '!', '?'])
+        .to_ascii_lowercase();
+    let cleaned = [
+        " without changing anything",
+        " without changing it",
+        " without modifying anything",
+    ]
+    .iter()
+    .find_map(|suffix| cleaned.strip_suffix(suffix))
+    .unwrap_or(&cleaned)
+    .trim();
+
+    let is_nav_prefix = [
+        "open ",
+        "go to ",
+        "navigate to ",
+        "show ",
+        "locate ",
+        "find ",
+    ]
+    .iter()
+    .find_map(|prefix| cleaned.strip_prefix(prefix));
+    let body = is_nav_prefix?;
+
+    // Reject any mutating or non-navigation intent anywhere in the goal.
+    let mutating_verbs = [
+        "change", "set", "toggle", "enable", "disable", "turn on", "turn off", "type", "write",
+        "enter", "send", "delete", "remove", "create", "save", "close", "install", "download",
+        "click", "press", "scroll", "rename", "copy", "move", "paste", "switch to", "adjust",
+        "increase", "decrease", "submit", "post", "buy", "pay", "clear", "reset", "update",
+    ];
+    if body
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|tok| mutating_verbs.contains(&tok))
+        || mutating_verbs
+            .iter()
+            .filter(|v| v.contains(' '))
+            .any(|phrase| body.contains(phrase))
+    {
+        return None;
     }
-    let Some(target) = goal.trim_end_matches(['.', '!', '?']).strip_prefix("open ") else {
-        return false;
+
+    // Support "open <container> and locate/find/show <target>" read-only goals.
+    let (container_clause, target_clause) = if let Some((left, right)) = body
+        .split_once(" and locate ")
+        .or_else(|| body.split_once(" and find "))
+        .or_else(|| body.split_once(" and show "))
+    {
+        (Some(left.trim()), right.trim())
+    } else if let Some((left, right)) = body
+        .rsplit_once(" in the ")
+        .or_else(|| body.rsplit_once(" in "))
+    {
+        (Some(right.trim()), left.trim())
+    } else {
+        (None, body.trim())
     };
-    let target = target.strip_prefix("the ").unwrap_or(target);
-    let target = [" in the settings", " in settings", " in windows settings"]
-        .iter().find_map(|suffix| target.strip_suffix(suffix)).unwrap_or(target);
-    matches!(target, "refresh rate" | "refresh rate settings" | "display refresh rate")
-        && screen.elements.iter().any(|e| e.role == "button" && e.bounds[1] < 200
-            && e.name.to_ascii_lowercase().contains("advanced display"))
-        && screen.elements.iter().any(|e| e.role == "combo_box"
-            && e.name.to_ascii_lowercase().contains("refresh rate"))
+
+    let extract_keywords = |s: &str| -> Vec<String> {
+        s.split(|c: char| !c.is_alphanumeric())
+            .filter(|w| {
+                w.len() >= 3
+                    && !matches!(
+                        *w,
+                        "the" | "and" | "for" | "windows" | "page" | "section" | "panel"
+                            | "menu" | "tab" | "app" | "application" | "window"
+                    )
+            })
+            .map(str::to_string)
+            .collect()
+    };
+
+    let target_words = extract_keywords(target_clause);
+    if target_words.is_empty() {
+        return None;
+    }
+
+    let title_lower = screen.foreground_title.trim().to_ascii_lowercase();
+    if title_lower.is_empty() {
+        return None;
+    }
+
+    let is_content_control = |el: &UiElement| {
+        el.bounds[1] < 930
+            && !el.name.trim().is_empty()
+            && matches!(
+                el.role.as_str(),
+                "heading"
+                    | "button"
+                    | "combo_box"
+                    | "slider"
+                    | "checkbox"
+                    | "radio_button"
+                    | "hyperlink"
+                    | "list_item"
+                    | "tree_item"
+                    | "edit"
+                    | "text_button"
+                    | "tab_item"
+            )
+    };
+
+    let control_matches_all = |words: &[String], max_top: u32| -> bool {
+        if words.is_empty() {
+            return true;
+        }
+        let haystacks: Vec<String> = screen
+            .elements
+            .iter()
+            .filter(|el| is_content_control(el) && el.bounds[1] < max_top)
+            .map(|el| el.name.to_ascii_lowercase())
+            .collect();
+        words.iter().all(|kw| {
+            title_lower.contains(kw)
+                || haystacks.iter().any(|name| name.contains(kw))
+        })
+    };
+
+    if let Some(container) = container_clause {
+        let container_words = extract_keywords(container);
+        // Container must match foreground title or a top-level heading/control.
+        if !control_matches_all(&container_words, 260) {
+            return None;
+        }
+    }
+
+    // Ignore generic container words when verifying target controls in content area.
+    let specific_target: Vec<String> = target_words
+        .into_iter()
+        .filter(|w| w != "settings" && w != "setting")
+        .collect();
+    if specific_target.is_empty() {
+        // E.g. "open settings" — foreground title must actually contain "settings".
+        return title_lower
+            .contains("settings")
+            .then(|| format!("Opened {}.", screen.foreground_title.trim()));
+    }
+
+    let title_hits_all = specific_target.iter().all(|kw| title_lower.contains(kw));
+    if title_hits_all {
+        return Some(format!(
+            "{} is already open and active.",
+            screen.foreground_title.trim()
+        ));
+    }
+
+    // Require a non-taskbar, non-sidebar content element matching every specific keyword.
+    // Ignore the left navigation rail (bounds[0] < 180) and tree items inside container apps
+    // (Settings, File Explorer, etc.) so a sidebar link doesn't trigger premature completion.
+    let is_sidebar_nav = |el: &UiElement| {
+        (title_lower == "settings" || container_clause.is_some())
+            && (el.bounds[0] < 180 || el.role == "tree_item")
+    };
+    let has_content_match = screen.elements.iter().any(|el| {
+        if !is_content_control(el) || is_sidebar_nav(el) {
+            return false;
+        }
+        let name = el.name.to_ascii_lowercase();
+        specific_target.iter().all(|kw| name.contains(kw))
+    });
+    if has_content_match {
+        // For container subpages, also require a non-navigation control (not just a link/row)
+        // when the goal names a container such as Settings or File Explorer.
+        let non_link_match = screen.elements.iter().any(|el| {
+            is_content_control(el)
+                && !is_sidebar_nav(el)
+                && el.role != "hyperlink"
+                && el.role != "list_item"
+                && specific_target
+                    .iter()
+                    .all(|kw| el.name.to_ascii_lowercase().contains(kw))
+        });
+        if non_link_match || container_clause.is_none() {
+            return Some(format!(
+                "Verified '{}' is visible in {}.",
+                target_clause,
+                screen.foreground_title.trim()
+            ));
+        }
+    }
+
+    None
 }
 
 fn resolve_target_label(action: &AgentAction, elements: &[UiElement]) -> Option<String> {
@@ -879,20 +1117,45 @@ mod tests {
     }
 
     #[test]
-    fn refresh_completion_requires_both_controls_and_navigation_only() {
+    fn generalized_completion_verifies_read_only_goals_without_hardcoding() {
         let mut screen = MockEnv::new().observe().unwrap();
         screen.foreground_title = "Settings".into();
         screen.elements[0].role = "button".into();
         screen.elements[0].name = "Advanced display".into();
+        screen.elements[0].bounds = [220, 40, 500, 90];
+        screen.elements[1].role = "hyperlink".into();
         screen.elements[1].name = "Choose a refresh rate".into();
+        screen.elements[1].bounds = [220, 260, 520, 310];
+
         let goal = "open refresh rate in the settings";
-        assert!(!refresh_rate_visible(goal, &screen));
+        // A hyperlink alone in a Settings subpage does not prove the control loaded.
+        assert!(goal_visibly_satisfied(goal, &screen).is_none());
         screen.elements[1].role = "combo_box".into();
-        assert!(refresh_rate_visible(goal, &screen));
-        assert!(!refresh_rate_visible("open refresh rate and set 60 Hz", &screen));
-        assert!(!refresh_rate_visible("what is the refresh rate?", &screen));
-        screen.elements.remove(0);
-        assert!(!refresh_rate_visible(goal, &screen));
+        assert!(goal_visibly_satisfied(goal, &screen).is_some());
+
+        // Sidebar link (bounds[0] < 180) must never trigger premature completion.
+        screen.elements[1].bounds = [20, 260, 160, 310];
+        assert!(goal_visibly_satisfied(goal, &screen).is_none());
+        screen.elements[1].bounds = [220, 260, 520, 310];
+
+        // Mutating or multi-step goals must never short-circuit.
+        assert!(goal_visibly_satisfied("open refresh rate and set 60 Hz", &screen).is_none());
+        assert!(goal_visibly_satisfied("open notepad and type hello world", &screen).is_none());
+        assert!(goal_visibly_satisfied("what is the refresh rate?", &screen).is_none());
+
+        // Bluetooth settings without changing anything
+        screen.elements[0].role = "heading".into();
+        screen.elements[0].name = "Bluetooth & devices".into();
+        assert!(goal_visibly_satisfied(
+            "open bluetooth settings without changing anything",
+            &screen
+        )
+        .is_some());
+
+        // Already-open app/folder matched by foreground title
+        let mut explorer = MockEnv::new().observe().unwrap();
+        explorer.foreground_title = "Downloads - File Explorer".into();
+        assert!(goal_visibly_satisfied("open downloads", &explorer).is_some());
     }
 
     #[tokio::test]
@@ -944,9 +1207,9 @@ mod tests {
             "Open refresh rate".into(), provider.clone(), env.clone(), "test".into(),
             "test".into(), false, 70, 25,
         ).await;
-        assert!(result.unwrap_err().contains("six clicks"));
-        assert_eq!(env.executed.lock().unwrap().len(), 6);
-        assert_eq!(orch.history().last().unwrap().action_label, "fail");
+        // Stops early after 2 stalled blind coordinate clicks + 1 ignored refusal
+        assert!(result.unwrap_err().contains("blind coordinate clicks"));
+        assert_eq!(env.executed.lock().unwrap().len(), 2);
         assert!(provider.seen_hints()[2].as_deref().unwrap().contains("Settings search"));
     }
 

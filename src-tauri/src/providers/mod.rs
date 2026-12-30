@@ -56,6 +56,12 @@ pub trait VisionProvider: Send + Sync {
     ) -> BoxFuture<'a, Result<AgentAction, String>>;
 
     fn test_connection<'a>(&'a self) -> BoxFuture<'a, Result<String, String>>;
+
+    /// Called when a task finishes (normally or aborted) so stateful streaming
+    /// providers can discard pending tool calls or stale buffered frames.
+    fn end_task<'a>(&'a self, _aborted: bool) -> BoxFuture<'a, ()> {
+        Box::pin(async {})
+    }
 }
 
 pub fn build_provider(

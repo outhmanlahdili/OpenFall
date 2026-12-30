@@ -1,5 +1,7 @@
 use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
-use image::{codecs::jpeg::JpegEncoder, imageops::FilterType, ExtendedColorType, RgbImage};
+use image::{codecs::jpeg::JpegEncoder, ExtendedColorType, RgbImage};
+#[cfg(test)]
+use image::imageops::FilterType;
 use serde::{Deserialize, Serialize};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -17,6 +19,17 @@ pub(crate) fn foreground_id() -> usize {
     #[cfg(not(windows))]
     {
         0
+    }
+}
+
+pub(crate) fn foreground_title() -> String {
+    #[cfg(windows)]
+    {
+        win32::foreground_window_title()
+    }
+    #[cfg(not(windows))]
+    {
+        String::new()
     }
 }
 
@@ -125,7 +138,7 @@ impl RawScreenCapture {
         }
 
         let mut jpeg_bytes = Vec::new();
-        let quality = if self.resized.width() > 1024 { 82 } else { JPEG_QUALITY };
+        let quality = if self.resized.width() > 1024 { 74 } else { JPEG_QUALITY };
         let mut encoder = JpegEncoder::new_with_quality(&mut jpeg_bytes, quality);
         encoder
             .encode(
@@ -207,13 +220,70 @@ pub(crate) fn current_timestamp_ms() -> u64 {
 
 pub(crate) fn bgra_to_rgb(bgra: &[u8]) -> Vec<u8> {
     let pixel_count = bgra.len() / 4;
-    let mut rgb = Vec::with_capacity(pixel_count * 3);
-    for chunk in bgra.as_chunks::<4>().0 {
-        rgb.push(chunk[2]);
-        rgb.push(chunk[1]);
-        rgb.push(chunk[0]);
+    let mut rgb = vec![0u8; pixel_count * 3];
+    for (src, dst) in bgra.as_chunks::<4>().0.iter().zip(rgb.as_chunks_mut::<3>().0) {
+        dst[0] = src[2];
+        dst[1] = src[1];
+        dst[2] = src[0];
     }
     rgb
+}
+
+pub(crate) fn target_dimensions(width: u32, height: u32, max_width: u32) -> (u32, u32) {
+    if max_width > 0 && width > max_width {
+        let ratio = max_width as f64 / width as f64;
+        let new_h = ((height as f64 * ratio).round() as u32).max(1);
+        (max_width, new_h)
+    } else {
+        (width, height)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_raw_capture_prescaled(
+    bgra: &[u8],
+    src_width: u32,
+    src_height: u32,
+    dst_width: u32,
+    dst_height: u32,
+    prev_sample: Option<&[u8]>,
+    diff_threshold: f32,
+    foreground_title: String,
+    timestamp_ms: u64,
+) -> Result<RawScreenCapture, String> {
+    let expected = (dst_width as usize)
+        .checked_mul(dst_height as usize)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or_else(|| "Frame dimensions overflow".to_string())?;
+    if bgra.len() < expected {
+        return Err(format!(
+            "Incomplete frame buffer: got {} bytes, expected {}",
+            bgra.len(),
+            expected
+        ));
+    }
+
+    let rgb = bgra_to_rgb(&bgra[..expected]);
+    let resized = RgbImage::from_raw(dst_width, dst_height, rgb)
+        .ok_or_else(|| "Failed to construct RGB image from captured pixels".to_string())?;
+
+    let sample_hash_bytes = compute_sample_hash(resized.as_raw(), SAMPLE_HASH_LEN);
+    let changed = match prev_sample {
+        Some(prev) => {
+            frame_diff_ratio(prev, &sample_hash_bytes, DEFAULT_BYTE_TOLERANCE) > diff_threshold
+        }
+        None => true,
+    };
+
+    Ok(RawScreenCapture {
+        width: src_width,
+        height: src_height,
+        resized,
+        sample_hash_bytes,
+        timestamp_ms,
+        changed,
+        foreground_title,
+    })
 }
 
 pub(crate) fn compute_sample_hash(rgb_bytes: &[u8], target_len: usize) -> Vec<u8> {
@@ -232,6 +302,7 @@ pub(crate) fn compute_sample_hash(rgb_bytes: &[u8], target_len: usize) -> Vec<u8
         .collect()
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_raw_capture(
     bgra: &[u8],

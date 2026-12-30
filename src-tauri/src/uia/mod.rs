@@ -43,6 +43,11 @@ impl UiElement {
     }
 }
 
+pub(crate) fn invalidate_taskbar_cache() {
+    #[cfg(windows)]
+    win32::invalidate_taskbar_cache();
+}
+
 /// Captures interactive UI Automation elements from the foreground window.
 ///
 /// Bounding rectangles are normalized into `[0..1000]` relative to `(screen_w, screen_h)`.
@@ -73,16 +78,73 @@ pub(crate) fn capture_for_goal(
 }
 
 pub(crate) fn is_settings_goal(goal: &str) -> bool {
-    goal.contains("settings") || goal.contains("refresh rate") || goal.contains("advanced display")
+    let lower = goal.to_ascii_lowercase();
+    lower.contains("settings") || lower.contains("ms-settings:")
+}
+
+/// Pure target-compatibility check used when re-verifying a UIA element right
+/// before clicking. Handles WinUI wrappers, Explorer rows, browsers, and minor
+/// hover/scroll layout drift without accepting unrelated controls.
+pub fn is_compatible_target(
+    expected: &UiElement,
+    current: &UiElement,
+    norm_x: u32,
+    norm_y: u32,
+) -> bool {
+    let exp_name = expected.name.trim();
+    let cur_name = current.name.trim();
+    if !exp_name.eq_ignore_ascii_case(cur_name) {
+        return false;
+    }
+
+    let is_clickable_wrapper = |role: &str| {
+        matches!(
+            role,
+            "button"
+                | "text_button"
+                | "hyperlink"
+                | "list_item"
+                | "tree_item"
+                | "tab_item"
+                | "menu_item"
+                | "split_button"
+                | "radio_button"
+                | "checkbox"
+        )
+    };
+    let role_ok = expected.role == current.role
+        || (!exp_name.is_empty()
+            && is_clickable_wrapper(&expected.role)
+            && is_clickable_wrapper(&current.role));
+    if !role_ok {
+        return false;
+    }
+
+    let edge_ok = current
+        .bounds
+        .iter()
+        .zip(expected.bounds)
+        .all(|(a, b)| a.abs_diff(b) <= 8);
+    if edge_ok {
+        return true;
+    }
+
+    let [l, t, r, b] = current.bounds;
+    let point_in_padded = norm_x >= l.saturating_sub(6)
+        && norm_x <= r.saturating_add(6)
+        && norm_y >= t.saturating_sub(6)
+        && norm_y <= b.saturating_add(6);
+    let (ex, ey) = expected.center();
+    let (cx, cy) = current.center();
+    point_in_padded && ex.abs_diff(cx) <= 24 && ey.abs_diff(cy) <= 24
 }
 
 /// Lower ranks win. Rank before capping so deep controls survive crowded pages.
 pub(crate) fn priority(el: &UiElement, goal: &str) -> u8 {
     let name = el.name.to_lowercase();
     if goal.split(|c: char| !c.is_alphanumeric())
-        .any(|word| word.len() >= 3 && !matches!(word, "the" | "open" | "and" | "settings" | "windows" | "find" | "show" | "for")
+        .any(|word| word.len() >= 3 && !matches!(word, "the" | "open" | "and" | "settings" | "windows" | "find" | "show" | "for" | "locate" | "without" | "changing" | "anything")
             && name.contains(word))
-        || (goal.contains("refresh rate") && name.contains("display"))
     {
         return 0;
     }
@@ -257,8 +319,8 @@ mod tests {
         ];
         raw.sort_by_cached_key(|el| priority(el, "open refresh rate in the settings"));
         let out = filter_and_dedup_elements(raw, 2);
-        assert_eq!(out[0].name, "Advanced display");
-        assert_eq!(out[1].name, "Choose a refresh rate");
+        assert_eq!(out[0].name, "Choose a refresh rate");
+        assert_eq!(out[1].name, "Find a setting");
         assert_eq!(out[1].id, 2);
     }
 
@@ -306,5 +368,37 @@ mod tests {
         assert_eq!(out[0].id, 1);
         assert_eq!(out[1].name, "First");
         assert_eq!(out[1].id, 2);
+    }
+
+    #[test]
+    fn compatible_target_handles_wrappers_hover_drift_and_rejects_mismatch() {
+        let expected = make_el(4, "button", "Advanced display", None, [220, 400, 760, 460]);
+        // WinUI/browser wrapper role equivalence + minor scroll drift + hover value churn
+        let wrapped = make_el(9, "hyperlink", "advanced display", Some("focused"), [224, 406, 764, 466]);
+        assert!(is_compatible_target(&expected, &wrapped, 490, 430));
+
+        // Larger shift still accepted when click lands inside padded bounds and center drift <= 24
+        let drifted = make_el(9, "list_item", "Advanced display", None, [232, 412, 772, 472]);
+        assert!(is_compatible_target(&expected, &drifted, 490, 430));
+
+        // Different name rejected
+        let wrong_name = make_el(9, "button", "Graphics", None, [220, 400, 760, 460]);
+        assert!(!is_compatible_target(&expected, &wrong_name, 490, 430));
+
+        // Edit box never matches a clickable button wrapper
+        let input = make_el(9, "edit", "Advanced display", None, [220, 400, 760, 460]);
+        assert!(!is_compatible_target(&expected, &input, 490, 430));
+    }
+
+    #[test]
+    fn normalizes_rects_across_dpi_and_negative_monitor_offsets() {
+        // 150% DPI 2560x1600 monitor
+        assert_eq!(normalize_rect(1280, 800, 1920, 1200, 2560, 1600), Some([500, 500, 750, 750]));
+        // 200% DPI 3840x2160 monitor
+        assert_eq!(normalize_rect(960, 540, 2880, 1620, 3840, 2160), Some([250, 250, 750, 750]));
+        // Secondary monitor to the left (negative coordinates) is fully outside primary
+        assert_eq!(normalize_rect(-1920, 0, -100, 1080, 1920, 1080), None);
+        // Window spanning left edge onto primary monitor clips cleanly at 0
+        assert_eq!(normalize_rect(-400, 100, 480, 300, 1920, 1080), Some([0, 93, 250, 278]));
     }
 }

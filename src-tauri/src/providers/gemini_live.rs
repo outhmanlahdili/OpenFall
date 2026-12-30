@@ -45,6 +45,33 @@ Anti-hallucination & completion rules:
 struct LiveSession {
     ws: WsStream,
     pending_tool_call: Option<(String, String)>,
+    active_goal: Option<String>,
+    turns_used: u32,
+}
+
+const MAX_REUSED_TURNS: u32 = 10;
+const STALE_DRAIN_POLL: Duration = Duration::from_millis(5);
+const MAX_STALE_DRAIN_FRAMES: usize = 64;
+
+fn should_reset_session_for_turn(
+    is_new_task: bool,
+    has_pending_tool: bool,
+    turns_used: u32,
+    active_goal: Option<&str>,
+    goal: &str,
+) -> bool {
+    if turns_used >= MAX_REUSED_TURNS {
+        return true;
+    }
+    if is_new_task {
+        if has_pending_tool {
+            return true;
+        }
+        if active_goal.is_some_and(|prev| !prev.eq_ignore_ascii_case(goal.trim())) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Configuration for the Gemini Live API bidirectional WebSocket endpoint.
@@ -842,6 +869,8 @@ impl GeminiLiveProvider {
                         return Ok(LiveSession {
                             ws,
                             pending_tool_call: None,
+                            active_goal: None,
+                            turns_used: 0,
                         });
                     }
                     if let Some(err) = json.get("error") {
@@ -939,18 +968,75 @@ impl GeminiLiveProvider {
         .map_err(|_| "Timed out waiting for Gemini Live response".to_string())?
     }
 
+    /// Drains any buffered server frames already waiting on the socket before
+    /// sending a new observation. Returns `Err` if a stale `toolCall` or socket
+    /// error is found so the caller discards the contaminated session.
+    async fn drain_stale_frames(session: &mut LiveSession, api_key: &str) -> Result<(), String> {
+        for _ in 0..MAX_STALE_DRAIN_FRAMES {
+            match timeout(STALE_DRAIN_POLL, session.ws.next()).await {
+                Err(_) => return Ok(()), // Nothing else buffered
+                Ok(None) => return Err("Gemini Live stream closed while draining".into()),
+                Ok(Some(Err(e))) => {
+                    return Err(format!(
+                        "Gemini Live drain error: {}",
+                        redact_secret(&e.to_string(), api_key)
+                    ));
+                }
+                Ok(Some(Ok(msg))) => {
+                    if let Some(json) = decode_ws_json(msg, api_key)? {
+                        if tool_calls(&json).next().is_some() {
+                            return Err("Discarding Gemini Live session with stale toolCall".into());
+                        }
+                        if json.get("error").is_some() {
+                            return Err("Discarding Gemini Live session after server error".into());
+                        }
+                    }
+                }
+            }
+        }
+        Err("Discarding Gemini Live session with excessive buffered frames".into())
+    }
+
     async fn execute_turn_with_reconnect(
         &self,
         req: &ModelRequest<'_>,
         prompt: &str,
     ) -> Result<TurnResult, String> {
         let mut guard = self.session.lock().await;
-        // Only put a healthy socket back. Cancellation must discard an unfinished turn.
-        tracing::info!(reused = guard.is_some(), "Starting Gemini Live turn");
+        let is_new_task = req.history.is_empty();
+        let goal = req.goal.trim();
         let mut session = match guard.take() {
-            Some(session) => session,
+            Some(mut existing) => {
+                let reset = should_reset_session_for_turn(
+                    is_new_task,
+                    existing.pending_tool_call.is_some(),
+                    existing.turns_used,
+                    existing.active_goal.as_deref(),
+                    goal,
+                );
+                if reset {
+                    tracing::info!(
+                        is_new_task,
+                        has_pending = existing.pending_tool_call.is_some(),
+                        turns_used = existing.turns_used,
+                        "Resetting Gemini Live session for clean grounding"
+                    );
+                    self.connect_and_setup().await?
+                } else if Self::drain_stale_frames(&mut existing, &self.api_key).await.is_err() {
+                    tracing::info!("Drained stale frame/toolCall; reconnecting Gemini Live");
+                    self.connect_and_setup().await?
+                } else {
+                    existing
+                }
+            }
             None => self.connect_and_setup().await?,
         };
+        session.active_goal = Some(goal.to_string());
+        tracing::info!(
+            turns_used = session.turns_used,
+            reused = session.turns_used > 0,
+            "Starting Gemini Live turn"
+        );
         let (media, frame) = self.config.desktop_turn(
             session.pending_tool_call.take(), req.screenshot_base64, prompt,
         );
@@ -972,6 +1058,7 @@ impl GeminiLiveProvider {
             Err(_) => {
                 tracing::info!("Reconnecting Gemini Live");
                 session = self.connect_and_setup().await?;
+                session.active_goal = Some(goal.to_string());
                 let media = (!req.screenshot_base64.is_empty())
                     .then(|| self.config.build_realtime_image_frame(req.screenshot_base64));
                 let text = self.config.build_client_text_frame(prompt, true);
@@ -980,6 +1067,7 @@ impl GeminiLiveProvider {
                 ).await?
             }
         };
+        session.turns_used = session.turns_used.saturating_add(1);
         *guard = Some(session);
         Ok(result)
     }
@@ -1012,6 +1100,22 @@ impl VisionProvider for GeminiLiveProvider {
                     self.fallback.next_action(req).await
                 }
                 Err(err) => Err(err),
+            }
+        })
+    }
+
+    fn end_task<'a>(&'a self, aborted: bool) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            let mut guard = self.session.lock().await;
+            let should_drop = guard.as_ref().is_some_and(|s| {
+                aborted || s.pending_tool_call.is_some() || s.turns_used >= MAX_REUSED_TURNS
+            });
+            if should_drop {
+                tracing::info!(aborted, "Closing Gemini Live session on task end");
+                let _ = guard.take();
+            } else if let Some(s) = guard.as_mut() {
+                // Keep a healthy idle session (e.g. from Test Connection), clearing its goal.
+                s.active_goal = None;
             }
         })
     }
@@ -1314,5 +1418,39 @@ mod tests {
                 json!({ "keys": ["win", "r"] })
             ))
         );
+    }
+
+    #[test]
+    fn resets_live_session_on_stale_pending_tool_goal_change_or_turn_cap() {
+        // New task with leftover pending tool call must reset
+        assert!(should_reset_session_for_turn(true, true, 1, Some("old"), "new"));
+        // New task with different goal must reset
+        assert!(should_reset_session_for_turn(true, false, 1, Some("open chrome"), "open notepad"));
+        // Same goal mid-task with healthy count reuses session
+        assert!(!should_reset_session_for_turn(false, true, 2, Some("open notepad"), "open notepad"));
+        // Fresh idle session (no goal yet, e.g. from test_connection) reuses session
+        assert!(!should_reset_session_for_turn(true, false, 0, None, "open notepad"));
+        // Exceeding max reused turns always resets
+        assert!(should_reset_session_for_turn(false, false, MAX_REUSED_TURNS, Some("a"), "a"));
+    }
+
+    #[test]
+    fn desktop_turn_emits_single_trigger_without_duplicate_client_content() {
+        let cfg = GeminiLiveConfig::default();
+        // With a pending tool call, send realtime image + toolResponse (NOT a second clientContent turn).
+        let (media, primary) = cfg.desktop_turn(
+            Some(("call-7".into(), "open_app".into())),
+            "ZmFrZQ==",
+            "Next observation",
+        );
+        assert!(media.is_some());
+        assert!(primary.get("toolResponse").is_some());
+        assert!(primary.get("clientContent").is_none());
+
+        // Without a pending tool call, send one atomic multimodal clientContent frame.
+        let (media2, primary2) = cfg.desktop_turn(None, "ZmFrZQ==", "First observation");
+        assert!(media2.is_none());
+        assert!(primary2.get("clientContent").is_some());
+        assert!(primary2.get("toolResponse").is_none());
     }
 }

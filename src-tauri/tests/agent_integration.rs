@@ -527,3 +527,306 @@ async fn sensitive_window_privacy_blocklist_halts_before_model_call() {
     assert_eq!(orch.status().phase, AgentPhase::Error);
     assert_eq!(*env.active_events.lock().unwrap(), vec![true, false]);
 }
+
+struct TrackingProvider {
+    responses: Mutex<VecDeque<AgentAction>>,
+    end_task_calls: Mutex<Vec<bool>>,
+    calls: Mutex<u32>,
+    delay_ms: u64,
+}
+
+impl TrackingProvider {
+    fn new(responses: Vec<AgentAction>, delay_ms: u64) -> Self {
+        Self {
+            responses: Mutex::new(VecDeque::from(responses)),
+            end_task_calls: Mutex::new(Vec::new()),
+            calls: Mutex::new(0),
+            delay_ms,
+        }
+    }
+}
+
+impl VisionProvider for TrackingProvider {
+    fn next_action<'a>(
+        &'a self,
+        _req: &'a ModelRequest<'a>,
+    ) -> BoxFuture<'a, Result<AgentAction, String>> {
+        *self.calls.lock().unwrap() += 1;
+        let next = self.responses.lock().unwrap().pop_front();
+        let delay = self.delay_ms;
+        Box::pin(async move {
+            if delay > 0 {
+                tokio::time::sleep(Duration::from_millis(delay)).await;
+            }
+            next.ok_or_else(|| "TrackingProvider exhausted".to_string())
+        })
+    }
+
+    fn test_connection<'a>(&'a self) -> BoxFuture<'a, Result<String, String>> {
+        Box::pin(async { Ok("ok".to_string()) })
+    }
+
+    fn end_task<'a>(&'a self, aborted: bool) -> BoxFuture<'a, ()> {
+        self.end_task_calls.lock().unwrap().push(aborted);
+        Box::pin(async {})
+    }
+}
+
+struct RichTestEnv {
+    frames: Mutex<VecDeque<ObservedScreen>>,
+    executed: Mutex<Vec<AgentAction>>,
+    watchdog: SafetyWatchdog,
+}
+
+impl RichTestEnv {
+    fn new(frames: Vec<ObservedScreen>, watchdog: SafetyWatchdog) -> Self {
+        Self {
+            frames: Mutex::new(VecDeque::from(frames)),
+            executed: Mutex::new(Vec::new()),
+            watchdog,
+        }
+    }
+}
+
+impl AgentEnvironment for RichTestEnv {
+    fn observe(&self) -> Result<ObservedScreen, String> {
+        let mut guard = self.frames.lock().unwrap();
+        if guard.len() > 1 {
+            Ok(guard.pop_front().unwrap())
+        } else {
+            Ok(guard.front().cloned().expect("at least one frame"))
+        }
+    }
+
+    fn execute(
+        &self,
+        action: &AgentAction,
+        _elements: &[UiElement],
+        _speed_percent: u8,
+    ) -> Result<Option<(i32, i32)>, String> {
+        self.executed.lock().unwrap().push(action.clone());
+        Ok(None)
+    }
+
+    fn check_risk(&self, action: &AgentAction, target_label: Option<&str>) -> Option<String> {
+        is_high_risk_action(action, target_label).then(|| "risk".into())
+    }
+
+    fn is_aborted(&self) -> bool {
+        self.watchdog.is_aborted()
+    }
+
+    fn abort_reason(&self) -> Option<String> {
+        self.watchdog.abort_reason()
+    }
+
+    fn set_active(&self, active: bool) {
+        self.watchdog.set_agent_active(active);
+    }
+
+    fn on_status(&self, _status: &AgentStatus) {}
+    fn on_step(&self, _step: &StepRecord) {}
+    fn on_confirm_request(&self, _req: &ConfirmRequest) {}
+    fn on_ripple(&self, _x: i32, _y: i32, _label: Option<&str>) {}
+}
+
+fn screen(title: &str, elements: Vec<UiElement>) -> ObservedScreen {
+    ObservedScreen {
+        width: 2560,
+        height: 1600,
+        jpeg_base64: "ZmFrZS1qcGVn".into(),
+        changed: true,
+        foreground_title: title.into(),
+        elements,
+    }
+}
+
+#[tokio::test]
+async fn workflow_open_advanced_display_and_bluetooth_read_only() {
+    // 1. Open Advanced display and locate refresh rate -> finishes with 0 model calls once visible
+    let display_screen = screen(
+        "Settings",
+        vec![
+            UiElement { id: 1, role: "heading".into(), name: "Advanced display".into(), value: None, bounds: [220, 40, 560, 90] },
+            UiElement { id: 2, role: "combo_box".into(), name: "Choose a refresh rate".into(), value: Some("120 Hz".into()), bounds: [220, 260, 560, 310] },
+        ],
+    );
+    let orch = AgentOrchestrator::new();
+    let provider = Arc::new(TrackingProvider::new(vec![], 0));
+    let env = Arc::new(RichTestEnv::new(vec![display_screen.clone()], SafetyWatchdog::new(500, 40)));
+    let st = orch.run_task(
+        "Open Advanced display and locate refresh rate".into(),
+        provider.clone(),
+        env.clone(),
+        "gemini-live".into(),
+        "gemini-live-1".into(),
+        false,
+        80,
+        10,
+    ).await.unwrap();
+    assert_eq!(st.phase, AgentPhase::Done);
+    assert_eq!(st.steps_completed, 0);
+    assert_eq!(*provider.calls.lock().unwrap(), 0);
+    assert_eq!(*provider.end_task_calls.lock().unwrap(), vec![false]);
+
+    // 2. Open Bluetooth settings without changing anything
+    let bt_screen = screen(
+        "Settings",
+        vec![
+            UiElement { id: 1, role: "heading".into(), name: "Bluetooth & devices".into(), value: None, bounds: [220, 40, 560, 90] },
+            UiElement { id: 2, role: "checkbox".into(), name: "Bluetooth".into(), value: Some("On".into()), bounds: [220, 140, 560, 200] },
+        ],
+    );
+    let provider2 = Arc::new(TrackingProvider::new(
+        vec![AgentAction::OpenUrl { url: "ms-settings:bluetooth".into() }],
+        0,
+    ));
+    let env2 = Arc::new(RichTestEnv::new(vec![screen("Desktop", vec![]), bt_screen], SafetyWatchdog::new(500, 40)));
+    let st2 = orch.run_task(
+        "Open Bluetooth settings without changing anything".into(),
+        provider2.clone(),
+        env2.clone(),
+        "gemini-live".into(),
+        "gemini-live-1".into(),
+        false,
+        80,
+        10,
+    ).await.unwrap();
+    assert_eq!(st2.phase, AgentPhase::Done);
+    assert_eq!(st2.steps_completed, 1);
+    assert_eq!(env2.executed.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn workflow_notepad_types_sentence_exactly_once_and_explorer_navigates() {
+    // 3. Notepad: second identical TypeText is blocked and recovered into Done
+    let notepad = screen(
+        "Untitled - Notepad",
+        vec![UiElement { id: 1, role: "edit".into(), name: "Text editor".into(), value: Some("".into()), bounds: [50, 100, 900, 900] }],
+    );
+    let notepad_typed = screen(
+        "Untitled - Notepad",
+        vec![UiElement { id: 1, role: "edit".into(), name: "Text editor".into(), value: Some("Hello OpenFall".into()), bounds: [50, 100, 900, 900] }],
+    );
+    let orch = AgentOrchestrator::new();
+    let provider = Arc::new(TrackingProvider::new(
+        vec![
+            AgentAction::TypeText { text: "Hello OpenFall".into(), press_enter: false },
+            AgentAction::TypeText { text: "Hello OpenFall".into(), press_enter: false },
+            AgentAction::Done { summary: "Typed once.".into() },
+        ],
+        0,
+    ));
+    let env = Arc::new(RichTestEnv::new(vec![notepad, notepad_typed], SafetyWatchdog::new(500, 40)));
+    let st = orch.run_task(
+        "Open Notepad and type Hello OpenFall".into(),
+        provider,
+        env.clone(),
+        "gemini-live".into(),
+        "gemini-live-1".into(),
+        false,
+        80,
+        10,
+    ).await.unwrap();
+    assert_eq!(st.phase, AgentPhase::Done);
+    assert_eq!(env.executed.lock().unwrap().len(), 1);
+
+    // 4. File Explorer navigation to Downloads
+    let explorer_home = screen(
+        "Home - File Explorer",
+        vec![UiElement { id: 1, role: "tree_item".into(), name: "Downloads".into(), value: None, bounds: [20, 180, 180, 220] }],
+    );
+    let explorer_downloads = screen(
+        "Downloads - File Explorer",
+        vec![UiElement { id: 1, role: "list_item".into(), name: "notes.txt".into(), value: None, bounds: [220, 180, 600, 220] }],
+    );
+    let provider2 = Arc::new(TrackingProvider::new(
+        vec![AgentAction::ClickElement { id: 1 }],
+        0,
+    ));
+    let env2 = Arc::new(RichTestEnv::new(vec![explorer_home, explorer_downloads], SafetyWatchdog::new(500, 40)));
+    let st2 = orch.run_task(
+        "Open Downloads in File Explorer".into(),
+        provider2,
+        env2.clone(),
+        "gemini-live".into(),
+        "gemini-live-1".into(),
+        false,
+        80,
+        10,
+    ).await.unwrap();
+    assert_eq!(st2.phase, AgentPhase::Done);
+    assert_eq!(st2.steps_completed, 1);
+}
+
+#[tokio::test]
+async fn workflow_cancel_during_inference_calls_end_task_aborted_and_executes_nothing() {
+    let watchdog = SafetyWatchdog::new(500, 40);
+    let orch = Arc::new(AgentOrchestrator::new());
+    let provider = Arc::new(TrackingProvider::new(
+        vec![AgentAction::ClickElement { id: 1 }],
+        400,
+    ));
+    let env = Arc::new(RichTestEnv::new(
+        vec![screen("Desktop", vec![UiElement { id: 1, role: "button".into(), name: "Run".into(), value: None, bounds: [100, 100, 200, 140] }])],
+        watchdog,
+    ));
+
+    let orch_stopper = orch.clone();
+    let stopper = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        orch_stopper.stop();
+    });
+
+    let st = orch.run_task(
+        "Click Run".into(),
+        provider.clone(),
+        env.clone(),
+        "gemini-live".into(),
+        "gemini-live-1".into(),
+        false,
+        80,
+        5,
+    ).await.unwrap();
+    stopper.await.unwrap();
+
+    assert_eq!(st.phase, AgentPhase::Paused);
+    assert!(env.executed.lock().unwrap().is_empty());
+    assert_eq!(*provider.end_task_calls.lock().unwrap(), vec![true]);
+
+    // Subsequent task starts cleanly with no stale action contamination
+    let provider_next = Arc::new(TrackingProvider::new(
+        vec![AgentAction::Done { summary: "Clean".into() }],
+        0,
+    ));
+    let st_next = orch.run_task(
+        "Open Settings".into(),
+        provider_next.clone(),
+        Arc::new(RichTestEnv::new(vec![screen("Settings", vec![])], SafetyWatchdog::new(500, 40))),
+        "gemini-live".into(),
+        "gemini-live-1".into(),
+        false,
+        80,
+        5,
+    ).await.unwrap();
+    assert_eq!(st_next.phase, AgentPhase::Done);
+    assert_eq!(st_next.steps_completed, 0);
+    assert_eq!(*provider_next.end_task_calls.lock().unwrap(), vec![false]);
+}
+
+#[test]
+fn workflow_dpi_scaling_and_pill_repositioning_matrix() {
+    for (pill, screen) in [((480u32, 60u32), (1920u32, 1080u32)), ((720, 90), (2560, 1600)), ((960, 120), (3840, 2160))] {
+        let moved = openfall_lib::compute_non_overlapping_pill_pos(
+            (400, 200, 520, 260),
+            (400, 200),
+            pill,
+            screen,
+        );
+        assert!(moved.is_some());
+        let (x, y) = moved.unwrap();
+        assert!(x >= 0 && y >= 0);
+        assert!(x + pill.0 as i32 <= screen.0 as i32);
+        assert!(y + pill.1 as i32 <= screen.1 as i32);
+    }
+}

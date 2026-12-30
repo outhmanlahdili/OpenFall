@@ -69,6 +69,56 @@ struct WindowsAgentEnv {
     prev_sample: Arc<Mutex<Option<Vec<u8>>>>,
 }
 
+/// Computes a safe physical position for the floating pill so it does not
+/// overlap `target` (`(left, top, right, bottom)` in physical pixels).
+/// Returns `None` if the pill already clears the target rectangle plus a 12px margin.
+pub fn compute_non_overlapping_pill_pos(
+    target: (i32, i32, i32, i32),
+    pill_pos: (i32, i32),
+    pill_size: (u32, u32),
+    screen: (u32, u32),
+) -> Option<(i32, i32)> {
+    let margin = 12i32;
+    let pw = pill_size.0 as i32;
+    let ph = pill_size.1 as i32;
+    let sw = screen.0 as i32;
+    let sh = screen.1 as i32;
+    let (tl, tt, tr, tb) = target;
+    let (px, py) = pill_pos;
+
+    let overlaps = |x: i32, y: i32| {
+        x - margin < tr && x + pw + margin > tl && y - margin < tb && y + ph + margin > tt
+    };
+    if !overlaps(px, py) {
+        return None;
+    }
+
+    let max_x = (sw - pw - margin).max(margin);
+    let max_y = (sh - ph - 64).max(margin); // keep above typical taskbar height
+    let center_x = ((sw - pw) / 2).clamp(margin, max_x);
+    let target_cy = (tt + tb) / 2;
+
+    let mut candidates = if target_cy >= sh / 2 {
+        vec![
+            (center_x, margin),
+            (margin, margin),
+            (max_x, margin),
+            (center_x, max_y),
+        ]
+    } else {
+        vec![
+            (center_x, max_y),
+            (max_x, max_y),
+            (margin, max_y),
+            (center_x, margin),
+        ]
+    };
+    candidates.push((margin, (sh - ph - margin).max(margin)));
+    candidates.push((max_x, (sh - ph - margin).max(margin)));
+
+    candidates.into_iter().find(|&(cx, cy)| !overlaps(cx, cy))
+}
+
 impl WindowsAgentEnv {
     fn resolve_target(&self, action: &AgentAction, elements: &[UiElement], w: u32, h: u32) -> Result<Option<(i32, i32)>, String> {
         match action {
@@ -87,6 +137,7 @@ impl WindowsAgentEnv {
     }
 
     fn observe_once(&self) -> Result<Option<ObservedScreen>, String> {
+        let total_started = Instant::now();
         let prev = self
             .prev_sample
             .lock()
@@ -94,16 +145,34 @@ impl WindowsAgentEnv {
             .and_then(|g| g.clone());
 
         let foreground = capture::foreground_id();
-        let width = if uia::is_settings_goal(&self.goal) { 1440 } else { 1024 };
-        #[cfg(windows)]
-        let mut raw = {
-            let pill = self.app.get_webview_window("pill")
-                .ok_or("Cannot exclude the command bar from capture.")?;
-            let hwnd = pill.hwnd().map_err(|e| e.to_string())?;
-            capture::capture_agent_screen(prev.as_deref(), width, 0.02, hwnd)?
-        };
-        #[cfg(not(windows))]
-        let mut raw = capture::capture_raw_screen(prev.as_deref(), width, 0.02)?;
+        let (screen_w, screen_h) = capture::get_screen_dimensions();
+        let width = if uia::is_settings_goal(&self.goal) { 1280 } else { 1024 };
+
+        let (raw_res, uia_res, capture_ms, uia_ms) = std::thread::scope(|s| {
+            let goal = &self.goal;
+            let uia_handle = s.spawn(move || {
+                let uia_started = Instant::now();
+                let els = uia::capture_for_goal(screen_w, screen_h, 96, goal).unwrap_or_default();
+                (els, uia_started.elapsed().as_millis() as u64)
+            });
+
+            let cap_started = Instant::now();
+            #[cfg(windows)]
+            let raw_res = (|| {
+                let pill = self.app.get_webview_window("pill")
+                    .ok_or("Cannot exclude the command bar from capture.")?;
+                let hwnd = pill.hwnd().map_err(|e| e.to_string())?;
+                capture::capture_agent_screen(prev.as_deref(), width, 0.02, hwnd)
+            })();
+            #[cfg(not(windows))]
+            let raw_res = capture::capture_raw_screen(prev.as_deref(), width, 0.02);
+            let capture_ms = cap_started.elapsed().as_millis() as u64;
+
+            let (els, uia_ms) = uia_handle.join().unwrap_or_else(|_| (Vec::new(), 0));
+            (raw_res, els, capture_ms, uia_ms)
+        });
+
+        let mut raw = raw_res?;
         let settings = self.settings_store.load();
         if let Some(kw) =
             safety::check_sensitive_window(&raw.foreground_title, &settings.blocked_window_keywords)
@@ -116,11 +185,11 @@ impl WindowsAgentEnv {
             ));
         }
 
-        let elements = uia::capture_for_goal(raw.width, raw.height, 96, &self.goal)
-            .unwrap_or_default();
+        let elements = uia_res;
 
         if foreground != capture::foreground_id()
             || capture::get_screen_dimensions() != (raw.width, raw.height)
+            || (raw.width, raw.height) != (screen_w, screen_h)
         {
             raw.clear_sensitive();
             return Ok(None);
@@ -133,7 +202,19 @@ impl WindowsAgentEnv {
             .filter(|&(x, y)| (x as u32) < raw.width && (y as u32) < raw.height)
             .map(|(cx, cy)| physical_to_normalized(cx, cy, raw.width, raw.height));
 
+        let jpeg_started = Instant::now();
         let frame = raw.finalize_jpeg(&elements, cursor_norm)?;
+        let jpeg_ms = jpeg_started.elapsed().as_millis() as u64;
+
+        tracing::info!(
+            capture_ms,
+            uia_ms,
+            jpeg_ms,
+            total_observe_ms = total_started.elapsed().as_millis() as u64,
+            elements = elements.len(),
+            jpeg_bytes = frame.jpeg_bytes.len(),
+            "Observed desktop"
+        );
 
         if let Ok(mut guard) = self.prev_sample.lock() {
             *guard = Some(frame.sample_hash_bytes.clone());
@@ -152,31 +233,49 @@ impl WindowsAgentEnv {
     fn settle(&self, foreground: usize, timeout_ms: u64, stable_ms: u64) {
         let started = Instant::now();
         let mut last = foreground;
+        let mut last_title = capture::foreground_title();
         let mut changed_at = None;
         while !self.is_aborted() {
             let current = capture::foreground_id();
-            if current != last {
+            let title = capture::foreground_title();
+            if current != last || title != last_title {
                 changed_at = Some(Instant::now());
                 last = current;
+                last_title = title;
             }
             if started.elapsed() >= Duration::from_millis(timeout_ms)
                 || changed_at.is_some_and(|t| t.elapsed() >= Duration::from_millis(stable_ms))
             {
                 break;
             }
-            std::thread::sleep(Duration::from_millis(20));
+            std::thread::sleep(Duration::from_millis(16));
         }
     }
 
-    fn check_pill_hit(&self, x: i32, y: i32) -> Result<(), String> {
-        if let Some(pill) = self.app.get_webview_window("pill") {
-            if pill.is_visible().map_err(|e| e.to_string())? {
-                let pos = pill.outer_position().map_err(|e| e.to_string())?;
-                let size = pill.outer_size().map_err(|e| e.to_string())?;
-                if ((x - pos.x) as u32) < size.width && ((y - pos.y) as u32) < size.height {
-                    return Err("Target is behind OpenFall. Move the command bar and retry.".into());
-                }
-            }
+    fn ensure_pill_clear_of(&self, x: i32, y: i32, screen_w: u32, screen_h: u32) -> Result<(), String> {
+        let Some(pill) = self.app.get_webview_window("pill") else {
+            return Ok(());
+        };
+        if !pill.is_visible().map_err(|e| e.to_string())? {
+            return Ok(());
+        }
+        let pos = pill.outer_position().map_err(|e| e.to_string())?;
+        let size = pill.outer_size().map_err(|e| e.to_string())?;
+        let target = (x, y, x.saturating_add(1), y.saturating_add(1));
+        if let Some((nx, ny)) = compute_non_overlapping_pill_pos(
+            target,
+            (pos.x, pos.y),
+            (size.width, size.height),
+            (screen_w, screen_h),
+        ) {
+            tracing::info!(from_x = pos.x, from_y = pos.y, to_x = nx, to_y = ny, "Auto-repositioning command bar clear of target");
+            pill.set_position(tauri::PhysicalPosition::new(nx, ny))
+                .map_err(|e| format!("Failed to move command bar clear of target: {e}"))?;
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let final_pos = pill.outer_position().map_err(|e| e.to_string())?;
+        if ((x - final_pos.x) as u32) < size.width && ((y - final_pos.y) as u32) < size.height {
+            return Err("Target is behind OpenFall. Move the command bar and retry.".into());
         }
         Ok(())
     }
@@ -213,6 +312,7 @@ impl AgentEnvironment for WindowsAgentEnv {
                 let (x, y) = self
                     .resolve_target(action, elements, w, h)?
                     .ok_or_else(|| "Missing click coordinates".to_string())?;
+                self.ensure_pill_clear_of(x, y, w, h)?;
                 input::move_mouse_smooth(x, y, speed_percent)?;
                 if let AgentAction::ClickElement { id } = action {
                     // Hover may change the UI. Never follow a recycled ID.
@@ -232,10 +332,9 @@ impl AgentEnvironment for WindowsAgentEnv {
                     MouseButton::Left
                 };
                 let double = matches!(action, AgentAction::DoubleClickXy { .. });
-                self.check_pill_hit(x, y)?;
                 input::click_at_cursor(x, y, button, double)?;
                 tracing::info!(w, h, x, y, "Verified physical click");
-                self.settle(view.0, 120, 60);
+                self.settle(view.0, 90, 50);
                 Ok(Some((x, y)))
             }
             AgentAction::TypeText { text, press_enter } => {
@@ -254,17 +353,17 @@ impl AgentEnvironment for WindowsAgentEnv {
             }
             AgentAction::PressKey { key } => {
                 input::press_key(key)?;
-                self.settle(view.0, 120, 60);
+                self.settle(view.0, 80, 40);
                 Ok(None)
             }
             AgentAction::Hotkey { keys } => {
                 input::hotkey(keys)?;
-                self.settle(view.0, 120, 60);
+                self.settle(view.0, 80, 40);
                 Ok(None)
             }
             AgentAction::Scroll { delta_y } => {
                 input::scroll(*delta_y)?;
-                self.settle(view.0, 120, 60);
+                self.settle(view.0, 80, 40);
                 Ok(None)
             }
             AgentAction::Drag {
@@ -275,20 +374,22 @@ impl AgentEnvironment for WindowsAgentEnv {
             } => {
                 let (fx, fy) = normalized_to_physical(*from_x, *from_y, w, h);
                 let (tx, ty) = normalized_to_physical(*to_x, *to_y, w, h);
-                self.check_pill_hit(fx, fy)?;
-                self.check_pill_hit(tx, ty)?;
+                self.ensure_pill_clear_of(fx, fy, w, h)?;
+                self.ensure_pill_clear_of(tx, ty, w, h)?;
                 input::drag(fx, fy, tx, ty, speed_percent)?;
                 self.settle(view.0, 120, 60);
                 Ok(Some((tx, ty)))
             }
             AgentAction::OpenApp { name } => {
                 input::open_app(name)?;
-                self.settle(view.0, 1200, 180);
+                uia::invalidate_taskbar_cache();
+                self.settle(view.0, 900, 140);
                 Ok(None)
             }
             AgentAction::OpenUrl { url } => {
                 input::open_url(url)?;
-                self.settle(view.0, 1200, 180);
+                uia::invalidate_taskbar_cache();
+                self.settle(view.0, 900, 140);
                 Ok(None)
             }
             AgentAction::Wait { ms } => {
@@ -996,4 +1097,55 @@ pub fn run() {
                 watchdog.stop();
             }
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::compute_non_overlapping_pill_pos;
+
+    #[test]
+    fn pill_repositioning_stays_clear_across_quadrants_and_dpi() {
+        let cases = [
+            // 100% DPI 1920x1080
+            ((480u32, 60u32), (1920u32, 1080u32)),
+            // 125% DPI
+            ((600, 75), (1920, 1080)),
+            // 150% DPI 2560x1600
+            ((720, 90), (2560, 1600)),
+            // 200% DPI 3840x2160
+            ((960, 120), (3840, 2160)),
+        ];
+
+        for (pill_size, screen) in cases {
+            let sw = screen.0 as i32;
+            let sh = screen.1 as i32;
+            // Non-overlapping target returns None
+            let far_pill = (20, sh - pill_size.1 as i32 - 80);
+            assert_eq!(
+                compute_non_overlapping_pill_pos((sw - 100, 20, sw - 20, 60), far_pill, pill_size, screen),
+                None
+            );
+
+            // Targets in all 4 quadrants covered by the pill force a valid non-overlapping move
+            let quadrants = [
+                (100, 100, 260, 160),
+                (sw - 300, 100, sw - 100, 160),
+                (100, sh - 200, 260, sh - 120),
+                (sw - 300, sh - 200, sw - 100, sh - 120),
+            ];
+            for target in quadrants {
+                let overlapping_pill = (target.0, target.1);
+                let moved = compute_non_overlapping_pill_pos(target, overlapping_pill, pill_size, screen)
+                    .expect("overlapping pill must reposition");
+                assert!(moved.0 >= 0 && moved.1 >= 0);
+                assert!(moved.0 + pill_size.0 as i32 <= sw);
+                assert!(moved.1 + pill_size.1 as i32 <= sh);
+                let overlaps = moved.0 - 12 < target.2
+                    && moved.0 + pill_size.0 as i32 + 12 > target.0
+                    && moved.1 - 12 < target.3
+                    && moved.1 + pill_size.1 as i32 + 12 > target.1;
+                assert!(!overlaps, "moved pill {moved:?} still overlaps {target:?}");
+            }
+        }
+    }
 }
