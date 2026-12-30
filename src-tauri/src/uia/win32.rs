@@ -34,7 +34,7 @@ const MAX_DEPTH: usize = 16;
 const MAX_VISITED_NODES: usize = 900;
 const MAX_FIND_ALL_SCAN: usize = 900;
 const MAX_NAME_CHARS: usize = 120;
-const MAX_VALUE_CHARS: usize = 200;
+use super::MAX_OBSERVED_VALUE_CHARS;
 const TASKBAR_CACHE_TTL: Duration = Duration::from_secs(10);
 
 struct CachedTaskbar {
@@ -128,12 +128,7 @@ fn try_read_value(element: &IUIAutomationElement) -> Option<String> {
     let pattern: IUIAutomationValuePattern = unknown.cast().ok()?;
     let raw_bstr = unsafe { pattern.CurrentValue() }.ok()?;
     let raw = String::from_utf16_lossy(&raw_bstr);
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        None
-    } else {
-        Some(truncate_chars(trimmed, MAX_VALUE_CHARS))
-    }
+    Some(truncate_chars(&raw, MAX_OBSERVED_VALUE_CHARS))
 }
 
 fn try_read_cached_value(element: &IUIAutomationElement) -> Option<String> {
@@ -144,12 +139,7 @@ fn try_read_cached_value(element: &IUIAutomationElement) -> Option<String> {
     let val = unsafe { element.GetCachedPropertyValue(UIA_ValueValuePropertyId) }.ok()?;
     let raw_bstr = BSTR::try_from(&val).ok()?;
     let raw = String::from_utf16_lossy(&raw_bstr);
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        None
-    } else {
-        Some(truncate_chars(trimmed, MAX_VALUE_CHARS))
-    }
+    Some(truncate_chars(&raw, MAX_OBSERVED_VALUE_CHARS))
 }
 
 fn focused_text_input(node: &IUIAutomationElement, cached: bool) -> bool {
@@ -199,8 +189,14 @@ fn read_control(node: &IUIAutomationElement, id: u32, w: u32, h: u32, cached: bo
     } else {
         None
     };
+    let focused = matches!(role, "edit" | "combo_box") && focused_text_input(node, cached);
+    // Preserve the actual value, including whitespace, for focused-field
+    // verification. Non-focused summaries retain the previous trimmed display.
+    let value = if focused { value } else {
+        value.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
+    };
     Some(UiElement {
-        focused_text_input: matches!(role, "edit" | "combo_box") && focused_text_input(node, cached),
+        focused_text_input: focused,
         id,
         role: role.into(),
         name: truncate_chars(name.trim(), MAX_NAME_CHARS),
@@ -209,16 +205,55 @@ fn read_control(node: &IUIAutomationElement, id: u32, w: u32, h: u32, cached: bo
     })
 }
 
-pub(super) fn still_focused(expected: &UiElement, w: u32, h: u32) -> bool {
+/// Retained only on the synchronous dispatch thread. Drop the UIA interfaces
+/// before the COM apartment guard (fields drop in declaration order).
+pub(crate) struct FocusBinding {
+    node: IUIAutomationElement,
+    automation: IUIAutomation,
+    expected: UiElement,
+    _com: ComGuard,
+}
+
+/// An unrecognized rich editor can lack ValuePattern. Preserve draft-only
+/// fallback for unknown editors, but never type through a positive refusal.
+pub(crate) fn fallback_focus_is_unsafe() -> bool {
     let Ok(_com) = ComGuard::init_sta() else { return false };
-    let Ok(automation): Result<IUIAutomation, _> =
+    let Ok(auto): Result<IUIAutomation, _> =
         (unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) })
     else { return false };
-    let Ok(node) = (unsafe { automation.GetFocusedElement() }) else { return false };
-    let (x, y) = expected.center();
-    read_control(&node, expected.id, w, h, false).is_some_and(|current| {
-        current.focused_text_input && is_compatible_target(expected, &current, x, y)
-    })
+    let Ok(node) = (unsafe { auto.GetFocusedElement() }) else { return false };
+    let password = unsafe { node.CurrentIsPassword() }.ok().map(|v| v.as_bool());
+    let enabled = unsafe { node.CurrentIsEnabled() }.ok().map(|v| v.as_bool());
+    let role = unsafe { node.CurrentControlType() }.ok().and_then(interactive_role);
+    let readonly = unsafe {
+        node.GetCurrentPattern(UIA_ValuePatternId)
+            .and_then(|p| p.cast::<IUIAutomationValuePattern>())
+            .and_then(|p| p.CurrentIsReadOnly())
+    }.ok().map(|v| v.as_bool());
+    super::reject_unsafe_fallback(password, enabled, role, readonly)
+}
+
+impl FocusBinding {
+    pub(crate) fn bind(expected: &UiElement, w: u32, h: u32) -> Option<Self> {
+        let com = ComGuard::init_sta().ok()?;
+        let automation: IUIAutomation = unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }.ok()?;
+        let node = unsafe { automation.GetFocusedElement() }.ok()?;
+        let current = read_control(&node, expected.id, w, h, false)?;
+        let (x, y) = expected.center();
+        if !current.focused_text_input || !is_compatible_target(expected, &current, x, y) {
+            return None;
+        }
+        Some(Self { node, automation, expected: current, _com: com })
+    }
+
+    pub(crate) fn holds_draft(&self, text: &str, w: u32, h: u32) -> bool {
+        let Ok(node) = (unsafe { self.automation.GetFocusedElement() }) else { return false };
+        if !unsafe { self.automation.CompareElements(&self.node, &node) }.is_ok_and(|v| v.as_bool()) {
+            return false;
+        }
+        read_control(&node, self.expected.id, w, h, false)
+            .is_some_and(|now| super::same_field_holds_draft(&self.expected, &now, text))
+    }
 }
 
 fn build_interactive_condition(

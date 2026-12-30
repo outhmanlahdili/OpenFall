@@ -8,20 +8,27 @@ pub(super) struct SiteSearch {
     pub query: String,
 }
 
+/// Match the application suffix, never a document or inactive tab name.
+pub(super) fn browser_title_brand(title: &str) -> Option<&'static str> {
+    let normalized = title.trim().to_ascii_lowercase().replace(['\u{2014}', '\u{2013}'], " - ");
+    let (_, app) = normalized.rsplit_once(" - ")?;
+    match app.trim() {
+        "google chrome" | "chrome" => Some("chrome"),
+        "microsoft edge" | "edge" => Some("edge"),
+        "mozilla firefox" | "firefox" => Some("firefox"),
+        "brave" | "brave browser" => Some("brave"),
+        "opera" | "opera gx" => Some("opera"),
+        "chromium" => Some("chromium"),
+        "vivaldi" => Some("vivaldi"),
+        _ => None,
+    }
+}
+
 // A browser profile chooser or a file manager must not receive a page action.
 // Require a tab title or a web address in the browser toolbar.
 pub(super) fn has_browser_tab(screen: &ObservedScreen) -> bool {
     let title = screen.foreground_title.to_ascii_lowercase();
-    if [" - ", "\u{2014}", "\u{2013}"]
-        .iter()
-        .any(|separator| title.contains(separator))
-        && title.split(|c: char| !c.is_alphanumeric()).any(|word| {
-            matches!(
-                word,
-                "chrome" | "chromium" | "edge" | "firefox" | "brave" | "opera" | "vivaldi"
-            )
-        })
-    {
+    if browser_title_brand(&title).is_some() {
         return true;
     }
     screen.elements.iter().any(|el| {

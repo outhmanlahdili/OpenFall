@@ -360,16 +360,33 @@ impl AgentEnvironment for WindowsAgentEnv {
             }
             AgentAction::TypeText { text, press_enter } => {
                 #[cfg(windows)]
-                if let Some(field) = elements.iter().find(|el| el.focused_text_input) {
-                    if !field.still_focused(w, h) || capture::foreground_id() != view.0 || self.is_aborted() {
-                        return Err("Focused text input not found in current view".into());
+                let binding = match elements.iter().find(|el| el.focused_text_input) {
+                    Some(field) => Some(uia::FocusBinding::bind(field, w, h)
+                        .ok_or("Focused text input not found in current view")?),
+                    None if *press_enter => {
+                        return Err("No verified writable field for a type-and-submit request. Nothing was typed or sent; focus the intended editor first.".into());
                     }
+                    None if uia::fallback_focus_is_unsafe() => {
+                        return Err("Typing was blocked: the focused control is protected, disabled, read-only, or not an editor.".into());
+                    }
+                    None => None,
+                };
+                if capture::foreground_id() != view.0 || capture::get_screen_dimensions() != (w, h) || self.is_aborted() {
+                    return Err("Focused text input not found in current view".into());
                 }
                 input::type_text(text)?;
                 if *press_enter {
                     std::thread::sleep(Duration::from_millis(40));
-                    if self.is_aborted() || capture::foreground_id() != view.0 {
-                        return Err("Text entered, but focus changed or the task stopped. Enter was cancelled.".into());
+                    #[cfg(windows)]
+                    let verified = binding.as_ref().is_some_and(|field| field.holds_draft(text, w, h));
+                    #[cfg(not(windows))]
+                    let verified = false;
+                    if !verified || self.is_aborted() || capture::foreground_id() != view.0
+                        || capture::get_screen_dimensions() != (w, h)
+                    {
+                        // Typing may already have landed. Never classify this as
+                        // recoverable, replay it, or submit to an unverified field.
+                        return Err("Typing was attempted, but the exact draft and focus could not be verified. Enter was not pressed. Check the draft before retrying.".into());
                     }
                     input::press_key("enter")?;
                     self.settle(view.0, 180, 80);

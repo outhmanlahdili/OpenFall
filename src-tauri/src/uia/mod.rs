@@ -1,10 +1,12 @@
 use serde::{Deserialize, Serialize};
 
+pub(crate) const MAX_OBSERVED_VALUE_CHARS: usize = 200;
+
 #[cfg(windows)]
 mod win32;
 
 #[cfg(windows)]
-pub(crate) use win32::browser_search_loaded;
+pub(crate) use win32::{browser_search_loaded, fallback_focus_is_unsafe, FocusBinding};
 
 pub(crate) fn matches_search_url(expected: &reqwest::Url, value: &str) -> bool {
     let Ok(actual) = reqwest::Url::parse(value) else { return false };
@@ -33,11 +35,6 @@ pub struct UiElement {
 }
 
 impl UiElement {
-    #[cfg(windows)]
-    pub(crate) fn still_focused(&self, w: u32, h: u32) -> bool {
-        win32::still_focused(self, w, h)
-    }
-
     pub(crate) fn matches_point(&self, x: i32, y: i32, w: u32, h: u32) -> bool {
         #[cfg(windows)]
         {
@@ -161,6 +158,64 @@ pub fn is_compatible_target(
     let (ex, ey) = expected.center();
     let (cx, cy) = current.center();
     point_in_padded && ex.abs_diff(cx) <= 24 && ey.abs_diff(cy) <= 24
+}
+
+/// Positive hazards only. A pane/document with no editable role can still be
+/// an opaque editor, so it may receive a draft but cannot authorize Enter.
+#[cfg(any(windows, test))]
+fn reject_unsafe_fallback(password: Option<bool>, enabled: Option<bool>, role: Option<&str>, readonly: Option<bool>) -> bool {
+    password == Some(true) || enabled == Some(false) || readonly == Some(true)
+        || matches!(role, Some("button" | "checkbox" | "radio_button" | "slider" | "tab_item" | "split_button" | "menu_item" | "hyperlink"))
+}
+
+/// A combined type-and-submit action may not send pre-existing or partial
+/// text. Exact, untruncated readback only; inaccessible views remain unknown.
+#[cfg(any(windows, test))]
+fn same_field_holds_draft(before: &UiElement, now: &UiElement, text: &str) -> bool {
+    let intended = text;
+    let (Some(old), Some(value)) = (&before.value, &now.value) else { return false };
+    before.focused_text_input && now.focused_text_input && before.role == now.role
+        && before.name == now.name
+        && !intended.trim().is_empty()
+        && intended.chars().count() < MAX_OBSERVED_VALUE_CHARS
+        && old != value && value == intended
+}
+
+#[cfg(test)]
+mod draft_dispatch_tests {
+    use super::*;
+    #[test]
+    fn unknown_draft_fallback_never_overrules_a_known_unsafe_control() {
+        assert!(reject_unsafe_fallback(Some(true), Some(true), Some("edit"), None));
+        assert!(reject_unsafe_fallback(None, Some(false), None, None));
+        assert!(reject_unsafe_fallback(None, Some(true), Some("edit"), Some(true)));
+        assert!(reject_unsafe_fallback(None, Some(true), Some("button"), None));
+        assert!(!reject_unsafe_fallback(Some(false), Some(true), None, None));
+        assert!(!reject_unsafe_fallback(Some(false), Some(true), Some("text_button"), None));
+    }
+
+    #[test]
+    fn enter_requires_the_exact_new_draft_in_the_original_readable_field() {
+        let field = UiElement { focused_text_input: true, id: 3, role: "edit".into(),
+            name: "Message".into(), value: Some(String::new()), bounds: [5, 40, 110, 90] };
+        let text = "Bonjour مرحبا";
+        let mut read = field.clone();
+        read.value = Some(text.into());
+        assert!(same_field_holds_draft(&field, &read, text));
+        assert!(!same_field_holds_draft(&read, &read, text));
+        read.name = "Other".into();
+        assert!(!same_field_holds_draft(&field, &read, text));
+        read.name = field.name.clone();
+        read.bounds[3] += 16; // a multiline composer can grow on the same bound object
+        assert!(same_field_holds_draft(&field, &read, text));
+        read.value = Some(format!(" {text} "));
+        assert!(!same_field_holds_draft(&field, &read, text));
+        assert!(same_field_holds_draft(&field, &read, &format!(" {text} ")));
+        read.value = Some(format!("old {text}"));
+        assert!(!same_field_holds_draft(&field, &read, text));
+        read.value = None;
+        assert!(!same_field_holds_draft(&field, &read, text));
+    }
 }
 
 /// Lower ranks win. Rank before capping so deep controls survive crowded pages.

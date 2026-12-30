@@ -460,14 +460,20 @@ impl LoopDetector {
         let repeated_action = recent.iter().all(|(s, _)| s == &recent[0].0);
         let no_screen_change = recent.iter().all(|(_, changed)| !*changed);
 
+        // Retain useful numeric target IDs but never echo draft text.
+        let hint_label = if matches!(action, AgentAction::TypeText { .. }) {
+            action.label()
+        } else {
+            recent[0].0.as_str()
+        };
         match (repeated_action, no_screen_change) {
             (true, true) => Some(format!(
                 "You repeated '{}' {} times in a row and the screen did not change. If the goal is satisfied, emit done now. Otherwise choose a verified alternative or ask_user/fail.",
-                recent[0].0, REPEAT_THRESHOLD
+                hint_label, REPEAT_THRESHOLD
             )),
             (true, false) => Some(format!(
                 "You repeated the exact same action '{}' {} times consecutively. Choose a different strategy or check whether the goal is already complete.",
-                recent[0].0, REPEAT_THRESHOLD
+                hint_label, REPEAT_THRESHOLD
             )),
             (false, true) => Some(format!(
                 "The screen did not visibly change after the last {} actions. Verify window focus, try clicking a different UI element or using a keyboard shortcut, wait if content is loading, or emit ask_user/fail.",
@@ -481,6 +487,16 @@ impl LoopDetector {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeated_typing_hints_never_echo_the_typed_value() {
+        let mut detector = LoopDetector::new();
+        let action = AgentAction::TypeText { text: "private draft".into(), press_enter: false };
+        for _ in 1..REPEAT_THRESHOLD { detector.record_and_check(&action, false); }
+        let hint = detector.record_and_check(&action, false).unwrap();
+        assert!(hint.contains("type_text"));
+        assert!(!hint.contains("private draft"));
+    }
 
     #[test]
     fn settings_progress_requires_new_relevant_controls() {

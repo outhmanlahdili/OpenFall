@@ -3,7 +3,7 @@ use crate::providers::ModelRequest;
 use std::fmt::Write;
 
 const MAX_ELEMENTS_IN_PROMPT: usize = 64;
-const MAX_HISTORY_STEPS_IN_PROMPT: usize = 15;
+pub(crate) const MAX_HISTORY_STEPS_IN_PROMPT: usize = 15;
 
 pub const SYSTEM_PROMPT: &str = r#"You are OpenFall, an autonomous Windows desktop computer-use agent.
 You receive a screenshot of the user's screen, a list of detected UI Automation elements, and recent step history.

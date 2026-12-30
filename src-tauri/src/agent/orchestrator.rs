@@ -47,8 +47,34 @@ pub struct ObservedScreen {
 
 impl ObservedScreen {
     pub(super) fn gained_text_focus(&self, previous: &Self) -> bool {
-        self.elements.iter().any(|el| el.focused_text_input)
-            && !previous.elements.iter().any(|el| el.focused_text_input)
+        let Some(now) = self.elements.iter().find(|el| el.focused_text_input) else { return false };
+        let Some(old) = previous.elements.iter().find(|el| el.focused_text_input) else { return true };
+        // A click can legitimately move focus from one text field to another.
+        // Per-frame IDs and scrolling geometry by themselves are not identity.
+        self.foreground_title != previous.foreground_title || old.role != now.role
+            || (!old.name.is_empty() && !now.name.is_empty() && old.name != now.name)
+    }
+}
+
+/// Only infer a contradiction from two complete values on the same visibly
+/// focused control. Missing UIA values are not empty strings; unsupported
+/// contenteditable controls and submitted messages need different evidence.
+fn draft_value_unchanged(action: &AgentAction, before: &ObservedScreen, after: &ObservedScreen) -> bool {
+    let AgentAction::TypeText { text, press_enter: false } = action else { return false };
+    let intended = text.trim();
+    if intended.is_empty() || before.foreground_title != after.foreground_title {
+        return false;
+    }
+    let focused = |s: &ObservedScreen| s.elements.iter().position(|e| e.focused_text_input);
+    let (Some(i), Some(j)) = (focused(before), focused(after)) else { return false };
+    let (a, b) = (&before.elements[i], &after.elements[j]);
+    if a.role != b.role || a.name != b.name || a.bounds != b.bounds {
+        return false;
+    }
+    match (&a.value, &b.value) {
+        (Some(old), Some(new)) => old == new && new.chars().count() < crate::uia::MAX_OBSERVED_VALUE_CHARS
+            && !new.contains(intended),
+        _ => false,
     }
 }
 
@@ -142,6 +168,12 @@ impl AgentOrchestrator {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
+    }
+
+    fn provider_history(&self) -> Vec<StepRecord> {
+        let all = self.history.lock().unwrap_or_else(|e| e.into_inner());
+        let start = all.len().saturating_sub(crate::providers::prompts::MAX_HISTORY_STEPS_IN_PROMPT);
+        all[start..].to_vec()
     }
 
     pub fn reset_history(&self) {
@@ -346,7 +378,7 @@ impl AgentOrchestrator {
                 st.error_message = None;
             });
 
-            let history_snapshot = self.history();
+            let history_snapshot = self.provider_history();
             let req = ModelRequest {
                 goal: &prompt,
                 screenshot_base64: &observed.jpeg_base64,
@@ -513,7 +545,7 @@ impl AgentOrchestrator {
                 if consecutive_recoverable_errors < 2 {
                     consecutive_recoverable_errors += 1;
                     stuck_hint = Some(
-                        "That exact text was already entered in this window. Do NOT type it again — verify the screen and call done if satisfied, or advance to the next step."
+                        "That exact text was already attempted in this window. Do NOT type it again — verify the screen and call done if satisfied, or advance to the next step."
                             .to_string(),
                     );
                     continue;
@@ -565,7 +597,7 @@ impl AgentOrchestrator {
             if self.needs_refresh.load(Ordering::SeqCst) {
                 continue;
             }
-            let action_display = format_action_detail(&action, target_label.as_deref());
+            let action_display = trace_action_detail(&action, target_label.as_deref());
             self.update_status(env.as_ref(), |st| {
                 st.phase = AgentPhase::Acting;
                 st.last_action = action_display.clone();
@@ -639,7 +671,7 @@ impl AgentOrchestrator {
 
             info!(step, elapsed_ms = step_started.elapsed().as_millis() as u64, "Agent step complete");
             step_started = std::time::Instant::now();
-            let next_observed = match observe_blocking(&env).await {
+            let mut next_observed = match observe_blocking(&env).await {
                 Ok(screen) => screen,
                 Err(err) => {
                     self.record_step_with_change(
@@ -653,6 +685,17 @@ impl AgentOrchestrator {
                 }
             };
 
+            // One local resample accommodates a delayed accessibility update.
+            // Never replay the keystrokes or pay for a model call to guess.
+            let mut draft_unverified = false;
+            if draft_value_unchanged(&action, &observed, &next_observed) {
+                if self.should_abort(env.as_ref()) {
+                    return Ok(self.finish_aborted(env.as_ref()));
+                }
+                next_observed = observe_blocking(&env).await
+                    .map_err(|e| self.finish_error(env.as_ref(), e))?;
+                draft_unverified = draft_value_unchanged(&action, &observed, &next_observed);
+            }
             self.record_step_with_change(
                 env.as_ref(),
                 step,
@@ -660,6 +703,19 @@ impl AgentOrchestrator {
                 next_observed.changed || next_observed.gained_text_focus(&observed),
                 target_label.as_deref(),
             );
+            if draft_unverified {
+                if self.should_abort(env.as_ref()) {
+                    return Ok(self.finish_aborted(env.as_ref()));
+                }
+                let question = "I tried typing, but the focused field still shows its previous value. Check the draft before continuing; I did not retry or press Enter.";
+                self.record_step(env.as_ref(), step.saturating_add(1), &AgentAction::AskUser { question: question.into() });
+                return Ok(self.update_status(env.as_ref(), |st| {
+                    st.phase = AgentPhase::Paused;
+                    st.last_action = question.into();
+                    st.steps_completed = executed_actions;
+                    st.error_message = None;
+                }));
+            }
             stuck_hint = loop_detector.observe_transition(&action, &goal_lower, &observed, &next_observed);
             if executed_actions == max_steps {
                 stuck_hint = Some("Action limit reached. Verify the full goal now. Return done if satisfied, otherwise fail with what remains.".into());
@@ -705,7 +761,7 @@ impl AgentOrchestrator {
 
         self.update_status(env, |st| {
             st.phase = AgentPhase::Confirming;
-            st.last_action = format!("Awaiting confirmation: {detail}");
+            st.last_action = format!("Awaiting confirmation: {}", trace_action_detail(action, target_label));
         });
         env.on_confirm_request(&req);
 
@@ -763,7 +819,7 @@ impl AgentOrchestrator {
         screen_changed: bool,
         target_label: Option<&str>,
     ) {
-        let mut detail = format_action_detail(action, target_label);
+        let mut detail = trace_action_detail(action, target_label);
         if !screen_changed
             && !matches!(
                 action,
@@ -841,10 +897,10 @@ async fn execute_blocking(
 ) -> Result<Option<(i32, i32)>, String> {
     let env = Arc::clone(env);
     let action = action.clone();
-    let elements = if matches!(action, AgentAction::ClickElement { .. }) {
-        elements.to_vec()
-    } else {
-        Vec::new()
+    let elements = match &action {
+        AgentAction::ClickElement { id } => elements.iter().find(|el| el.id == *id).cloned().into_iter().collect(),
+        AgentAction::TypeText { .. } => elements.iter().find(|el| el.focused_text_input).cloned().into_iter().collect(),
+        _ => Vec::new(),
     };
     let refresh = control.needs_refresh.clone();
     let stopped = control.stop_requested.clone();
@@ -998,6 +1054,16 @@ fn goal_visibly_satisfied(goal: &str, screen: &ObservedScreen) -> Option<String>
             )
         });
     let is_browser_tab = super::site_search::has_browser_tab(screen);
+    if wants_browser {
+        if !is_browser_tab { return None; }
+        // "Chrome - Notepad" and "Chrome - Mozilla Firefox" are not Chrome.
+        let actual = super::site_search::browser_title_brand(&title_lower);
+        for brand in ["chrome", "chromium", "edge", "firefox", "brave", "opera", "vivaldi"] {
+            if target_words.iter().any(|w| w == brand) && actual != Some(brand) {
+                return None;
+            }
+        }
+    }
 
     // Ignore generic container words when verifying target controls in content area.
     let wants_settings = target_words.iter().any(|w| w == "settings" || w == "setting");
@@ -1075,6 +1141,16 @@ fn is_recoverable_execution_error(err: &str) -> bool {
     ]
     .iter()
     .any(|needle| err.contains(needle))
+}
+
+/// Trace history is sent back to the provider and also shown outside the
+/// focused confirmation dialog. Preserve intent, not the typed contents.
+fn trace_action_detail(action: &AgentAction, target_label: Option<&str>) -> String {
+    if let AgentAction::TypeText { text, press_enter } = action {
+        let suffix = if *press_enter { " + Enter" } else { "" };
+        return format!("Type {} characters{suffix}", text.chars().count());
+    }
+    format_action_detail(action, target_label)
 }
 
 fn format_action_detail(action: &AgentAction, target_label: Option<&str>) -> String {
@@ -1166,6 +1242,8 @@ mod tests {
 
     struct MockEnv {
         changed_sequence: Mutex<VecDeque<bool>>,
+        draft_values: Mutex<VecDeque<String>>,
+        dispatched_focus: Mutex<Vec<bool>>,
         executed: Mutex<Vec<AgentAction>>,
         ripples: Mutex<Vec<(i32, i32, Option<String>)>>,
         confirm_requests: Mutex<Vec<ConfirmRequest>>,
@@ -1183,6 +1261,8 @@ mod tests {
         fn new() -> Self {
             Self {
                 changed_sequence: Mutex::new(VecDeque::new()),
+                draft_values: Mutex::new(VecDeque::new()),
+                dispatched_focus: Mutex::new(Vec::new()),
                 executed: Mutex::new(Vec::new()),
                 ripples: Mutex::new(Vec::new()),
                 confirm_requests: Mutex::new(Vec::new()),
@@ -1231,7 +1311,12 @@ mod tests {
                 jpeg_base64: "fakejpeg".into(),
                 changed,
                 foreground_title: "Test Window".into(),
-                elements: vec![
+                elements: if let Some(value) = self.draft_values.lock().unwrap().pop_front() {
+                    vec![UiElement {
+                        focused_text_input: true, id: 1, role: "edit".into(), name: "Draft".into(),
+                        value: Some(value), bounds: [10, 10, 300, 70],
+                    }]
+                } else { vec![
                     UiElement {
                         focused_text_input: false,
                         id: 1,
@@ -1248,16 +1333,17 @@ mod tests {
                         value: None,
                         bounds: [100, 10, 200, 50],
                     },
-                ],
+                ] },
             })
         }
 
         fn execute(
             &self,
             action: &AgentAction,
-            _elements: &[UiElement],
+            elements: &[UiElement],
             _speed_percent: u8,
         ) -> Result<Option<(i32, i32)>, String> {
+            self.dispatched_focus.lock().unwrap().push(elements.iter().any(|e| e.focused_text_input));
             self.executed.lock().unwrap().push(action.clone());
             match action {
                 AgentAction::ClickElement { .. } | AgentAction::ClickXy { .. } => {
@@ -1427,6 +1513,82 @@ mod tests {
         mock.set_aborted("mouse_takeover");
         assert!(execute_blocking(&AgentOrchestrator::new(), &env, &action, &[], 70).await.is_err());
         assert!(mock.executed.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn browser_name_in_document_or_other_browser_tab_is_not_completion() {
+        let mut screen = MockEnv::new().observe().unwrap();
+        for title in ["Chrome - Notepad", "Chrome - Mozilla Firefox", "Chrome profile picker"] {
+            screen.foreground_title = title.into();
+            assert!(goal_visibly_satisfied("open chrome", &screen).is_none());
+        }
+        screen.foreground_title = "New tab - Google Chrome".into();
+        assert!(goal_visibly_satisfied("open chrome", &screen).is_some());
+    }
+
+    #[test]
+    fn provider_history_copies_only_the_visible_tail_without_truncating_the_trace() {
+        let orch = AgentOrchestrator::new();
+        let env = MockEnv::new();
+        for n in 1..=50 {
+            orch.record_step(&env, n, &AgentAction::Wait { ms: 0 });
+        }
+        let short = orch.provider_history();
+        assert_eq!(short.len(), crate::providers::prompts::MAX_HISTORY_STEPS_IN_PROMPT);
+        assert_eq!(short.last().unwrap().step, 50);
+        assert_eq!(short.first().unwrap().step, 51 - short.len() as u32);
+        assert_eq!(orch.history().len(), 50);
+    }
+
+    #[test]
+    fn typed_content_is_not_echoed_into_trace_but_approval_is_informed() {
+        let a = AgentAction::TypeText { text: "draft-example".into(), press_enter: true };
+        assert_eq!(trace_action_detail(&a, None), "Type 13 characters + Enter");
+        assert!(format_action_detail(&a, None).contains("draft-example"));
+    }
+
+    #[test]
+    fn focused_field_switch_is_progress_but_geometry_or_id_churn_is_not() {
+        let env = MockEnv::new();
+        *env.draft_values.lock().unwrap() = ["x".to_string()].into();
+        let before = env.observe().unwrap();
+        let mut after = before.clone();
+        after.elements[0].id += 1;
+        after.elements[0].bounds[1] += 15;
+        assert!(!after.gained_text_focus(&before));
+        after.elements[0].name = "Subject".into();
+        assert!(after.gained_text_focus(&before));
+        let draft = AgentAction::TypeText { text: "hello".into(), press_enter: false };
+        assert!(!draft_value_unchanged(&draft, &before, &after));
+        let mut inaccessible = before.clone();
+        inaccessible.elements[0].value = None;
+        assert!(!draft_value_unchanged(&draft, &before, &inaccessible));
+        let submitted = AgentAction::TypeText { text: "hello".into(), press_enter: true };
+        assert!(!draft_value_unchanged(&submitted, &before, &before));
+    }
+
+    #[tokio::test]
+    async fn draft_outcome_uses_bounded_local_evidence_before_model_done() {
+        for (values, phase, calls) in [
+            (["", "", ""], AgentPhase::Paused, 1),
+            (["old", "old", "old Bonjour"], AgentPhase::Done, 2),
+        ] {
+            let env = Arc::new(MockEnv::new());
+            *env.draft_values.lock().unwrap() = values.map(String::from).into();
+            let provider = Arc::new(MockProvider::new(vec![
+                AgentAction::TypeText { text: "Bonjour".into(), press_enter: false },
+                AgentAction::Done { summary: "Draft written".into() },
+            ]));
+            let status = AgentOrchestrator::new().run_task(
+                "Draft Bonjour".into(), provider.clone(), env.clone(),
+                "mock".into(), "mock".into(), false, 70, 1,
+            ).await.unwrap();
+            assert_eq!(status.phase, phase);
+            assert_eq!(env.executed.lock().unwrap().len(), 1);
+            assert_eq!(provider.seen_hints().len(), calls);
+            assert_eq!(*env.dispatched_focus.lock().unwrap(), [true]);
+            assert!(env.draft_values.lock().unwrap().is_empty());
+        }
     }
 
     #[tokio::test]

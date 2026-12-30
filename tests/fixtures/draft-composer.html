@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en" data-test="not-run">
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'none'; form-action 'none'; base-uri 'none'">
+<title>OpenFall disposable draft fixture</title>
+<style>body{font:18px system-ui;max-width:42rem;margin:2rem auto;padding:0 1rem}label,h1,p{display:block}label{margin:1rem 0 .4rem}[role=textbox],input,select{border:1px solid #777;padding:.7rem;min-height:1.5rem}output{display:block;margin-top:1rem}</style>
+<h1>Disposable chat draft</h1>
+<p>No network, account or message delivery. Use only synthetic text.</p>
+<label for="mode">Fixture behavior</label>
+<select id="mode"><option value="normal">Accept typing</option><option value="ignore">Ignore typing</option><option value="switch">Move focus after typing</option></select>
+<label id="draft-label">Draft</label>
+<div id="draft" role="textbox" aria-labelledby="draft-label" contenteditable="true" aria-multiline="true"></div>
+<label for="other">Second field</label><input id="other" autocomplete="off">
+<output id="status" aria-live="polite">Draft attempts: 0; Enter presses: 0</output>
+<script>
+"use strict";
+const draft=document.querySelector("#draft"), other=document.querySelector("#other"), mode=document.querySelector("#mode"), statusLine=document.querySelector("#status");
+let attempts=0, enters=0;
+const status=()=>{statusLine.textContent="Draft attempts: "+attempts+"; Enter presses: "+enters};
+draft.addEventListener("beforeinput",e=>{attempts++;if(mode.value==="ignore")e.preventDefault();status()});
+draft.addEventListener("input",()=>{if(mode.value==="switch")other.focus()});
+for(const field of [draft,other])field.addEventListener("keydown",e=>{if(e.key==="Enter"){e.preventDefault();enters++;status()}});
+if(new URLSearchParams(location.search).get("selftest")==="1"){
+ const verify=(ok)=>{if(!ok)throw Error("fixture assertion failed")};
+ try{
+  mode.value="ignore";draft.focus();
+  verify(!draft.dispatchEvent(new InputEvent("beforeinput",{inputType:"insertText",data:"x",cancelable:true})));verify(draft.textContent==="");
+  mode.value="normal";verify(draft.dispatchEvent(new InputEvent("beforeinput",{inputType:"insertText",data:"x",cancelable:true})));
+  draft.textContent="Bonjour مرحبا";draft.dispatchEvent(new Event("input"));verify(draft.textContent==="Bonjour مرحبا");
+  mode.value="switch";draft.dispatchEvent(new Event("input"));verify(document.activeElement===other);
+  other.dispatchEvent(new KeyboardEvent("keydown",{key:"Enter",cancelable:true}));verify(enters===1&&attempts===2);
+  document.documentElement.dataset.test="passed";
+ }catch(e){document.documentElement.dataset.test="failed";}
+}
+</script></html>
