@@ -15,7 +15,7 @@ use windows::Win32::UI::Accessibility::{
     UIA_HyperlinkControlTypeId, UIA_IsEnabledPropertyId, UIA_IsOffscreenPropertyId,
     UIA_ListItemControlTypeId, UIA_MenuItemControlTypeId, UIA_RadioButtonControlTypeId,
     UIA_SliderControlTypeId, UIA_SplitButtonControlTypeId, UIA_TabItemControlTypeId,
-    UIA_TreeItemControlTypeId, UIA_ValuePatternId, UIA_TextControlTypeId, UIA_InvokePatternId,
+    UIA_TreeItemControlTypeId, UIA_ValuePatternId, UIA_TextControlTypeId, UIA_InvokePatternId, UIA_GroupControlTypeId,
     UIA_IsInvokePatternAvailablePropertyId, UIA_NamePropertyId, UIA_BoundingRectanglePropertyId,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -200,6 +200,13 @@ pub(super) fn matches_control_at(
     let Ok(automation): Result<IUIAutomation, _> =
         (unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) })
     else { return false };
+    let matches = |candidate: &IUIAutomationElement| {
+        read_control(candidate, expected.id, w, h, false).is_some_and(|current| {
+            current.role == expected.role && current.name == expected.name
+                && current.value == expected.value
+                && current.bounds.iter().zip(expected.bounds).all(|(a, b)| a.abs_diff(b) <= 3)
+        })
+    };
     let point = windows::Win32::Foundation::POINT { x, y };
     let Ok(mut node) = (unsafe { automation.ElementFromPoint(point) }) else { return false };
     let Ok(walker) = (unsafe { automation.ControlViewWalker() }) else { return false };
@@ -209,11 +216,19 @@ pub(super) fn matches_control_at(
         if interactive_role(ct).is_some()
             && (ct != UIA_TextControlTypeId || unsafe { node.GetCurrentPattern(UIA_InvokePatternId) }.is_ok())
         {
-            return read_control(&node, expected.id, w, h, false).is_some_and(|current| {
-                current.role == expected.role && current.name == expected.name
-                    && current.value == expected.value
-                    && current.bounds.iter().zip(expected.bounds).all(|(a,b)| a.abs_diff(b) <= 3)
-            });
+            return matches(&node);
+        }
+        // WinUI settings cards hit-test as a Group even over their chevron.
+        // Require the original named button to still exist within that same row.
+        if ct == UIA_GroupControlTypeId && expected.role == "button" && !expected.name.is_empty() {
+            if let Ok(rect) = unsafe { node.CurrentBoundingRectangle() } {
+                if rect.bottom - rect.top <= (h / 8) as i32 {
+                    let Ok(cond) = build_interactive_condition(&automation) else { return false };
+                    let Ok(children) = (unsafe { node.FindAll(TreeScope_Descendants, &cond) }) else { return false };
+                    let count = unsafe { children.Length() }.unwrap_or(0);
+                    return (0..count.min(16)).any(|i| unsafe { children.GetElement(i) }.is_ok_and(|el| matches(&el)));
+                }
+            }
         }
         let Ok(parent) = (unsafe { walker.GetParentElement(&node) }) else { break };
         node = parent;

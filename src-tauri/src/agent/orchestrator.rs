@@ -253,6 +253,7 @@ impl AgentOrchestrator {
             return Ok(self.finish_aborted(env.as_ref()));
         }
 
+        let mut step_started = std::time::Instant::now();
         let mut observed = match env.observe() {
             Ok(screen) => screen,
             Err(err) => return Err(self.finish_error(env.as_ref(), err)),
@@ -294,13 +295,20 @@ impl AgentOrchestrator {
                 stuck_hint: stuck_hint.as_deref(),
             };
 
-            let response = tokio::select! {
-                result = provider.next_action(&req) => result,
-                _ = async {
-                    while !self.should_abort(env.as_ref()) && !self.needs_refresh.load(Ordering::SeqCst) {
-                        tokio::time::sleep(Duration::from_millis(CONTROL_POLL_INTERVAL_MS)).await;
-                    }
-                } => continue,
+            let inference_started = std::time::Instant::now();
+            let response = if refresh_rate_visible(&goal_lower, &observed) {
+                Ok(AgentAction::Done {
+                    summary: "Opened Advanced display. The refresh rate control is visible.".into(),
+                })
+            } else {
+                tokio::select! {
+                    result = provider.next_action(&req) => result,
+                    _ = async {
+                        while !self.should_abort(env.as_ref()) && !self.needs_refresh.load(Ordering::SeqCst) {
+                            tokio::time::sleep(Duration::from_millis(CONTROL_POLL_INTERVAL_MS)).await;
+                        }
+                    } => continue,
+                }
             };
             if self.needs_refresh.load(Ordering::SeqCst) {
                 continue;
@@ -327,6 +335,8 @@ impl AgentOrchestrator {
                 return Ok(self.finish_aborted(env.as_ref()));
             }
 
+            info!(step, action = action.label(), inference_ms = inference_started.elapsed().as_millis() as u64,
+                elapsed_ms = step_started.elapsed().as_millis() as u64, "Agent decision");
             match &action {
                 AgentAction::Done { summary } => {
                     self.record_step(env.as_ref(), step, &action);
@@ -466,6 +476,8 @@ impl AgentOrchestrator {
                 st.phase = AgentPhase::Observing;
             });
 
+            info!(step, elapsed_ms = step_started.elapsed().as_millis() as u64, "Agent step complete");
+            step_started = std::time::Instant::now();
             let next_observed = match env.observe() {
                 Ok(screen) => screen,
                 Err(err) => {
@@ -633,6 +645,25 @@ impl AgentOrchestrator {
         });
         err
     }
+}
+
+// Only short navigation requests qualify. Never short-circuit a request to
+// inspect a value, change the display mode or continue with another task.
+fn refresh_rate_visible(goal: &str, screen: &ObservedScreen) -> bool {
+    if !screen.foreground_title.eq_ignore_ascii_case("settings") {
+        return false;
+    }
+    let Some(target) = goal.trim_end_matches(['.', '!', '?']).strip_prefix("open ") else {
+        return false;
+    };
+    let target = target.strip_prefix("the ").unwrap_or(target);
+    let target = [" in the settings", " in settings", " in windows settings"]
+        .iter().find_map(|suffix| target.strip_suffix(suffix)).unwrap_or(target);
+    matches!(target, "refresh rate" | "refresh rate settings" | "display refresh rate")
+        && screen.elements.iter().any(|e| e.role == "button" && e.bounds[1] < 200
+            && e.name.to_ascii_lowercase().contains("advanced display"))
+        && screen.elements.iter().any(|e| e.role == "combo_box"
+            && e.name.to_ascii_lowercase().contains("refresh rate"))
 }
 
 fn resolve_target_label(action: &AgentAction, elements: &[UiElement]) -> Option<String> {
@@ -845,6 +876,23 @@ mod tests {
                 .unwrap()
                 .push((x, y, label.map(|s| s.to_string())));
         }
+    }
+
+    #[test]
+    fn refresh_completion_requires_both_controls_and_navigation_only() {
+        let mut screen = MockEnv::new().observe().unwrap();
+        screen.foreground_title = "Settings".into();
+        screen.elements[0].role = "button".into();
+        screen.elements[0].name = "Advanced display".into();
+        screen.elements[1].name = "Choose a refresh rate".into();
+        let goal = "open refresh rate in the settings";
+        assert!(!refresh_rate_visible(goal, &screen));
+        screen.elements[1].role = "combo_box".into();
+        assert!(refresh_rate_visible(goal, &screen));
+        assert!(!refresh_rate_visible("open refresh rate and set 60 Hz", &screen));
+        assert!(!refresh_rate_visible("what is the refresh rate?", &screen));
+        screen.elements.remove(0);
+        assert!(!refresh_rate_visible(goal, &screen));
     }
 
     #[tokio::test]

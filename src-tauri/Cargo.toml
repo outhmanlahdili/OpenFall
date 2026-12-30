@@ -10,6 +10,10 @@ edition = "2021"
 name = "openfall_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
+# Keep screenshot resizing and JPEG encoding fast in tauri dev.
+[profile.dev.package.image]
+opt-level = 3
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
