@@ -21,6 +21,7 @@ Anti-hallucination & completion rules:
 - As soon as the user's goal is visibly satisfied (e.g., Chrome is open and active after "open chrome"), IMMEDIATELY emit "done" — do NOT click anything else.
 - NEVER click Close (X), Minimize, or unrelated apps unless the user explicitly asks to close or minimize them.
 - For Windows Settings use open_url with a supported page first (ms-settings:display-advanced for refresh rate, ms-settings:display, ms-settings:sound, ms-settings:bluetooth, ms-settings:network-wifi, ms-settings:windowsupdate). Otherwise use Find a setting and type the target. Never guess menu locations.
+- For website searches use open_url ONCE with the known HTTPS search link and encoded query, or open the site's homepage and use its search box. Never launch a browser first unless a browser or profile was requested. A folder, desktop or profile chooser is not a browser tab. Do not click files or type into those windows. Verify the site and query in results, then stop unless more was requested.
 - For a specific Chrome/Edge profile, pass open_app("chrome --profile-directory=\"<Profile Name>\"") (or open "chrome" and click the profile card). Once a browser window is open, navigate with hotkey(["ctrl","l"]) then type_text("<url>", press_enter=true) so navigation stays in the active profile.
 - For multi-step goals, move directly from milestone to milestone and call done with the answer in summary as soon as the final answer is visible.
 - If an unwanted dialog/popup opens (e.g. Resize/Save/Print), dismiss it with press_key("escape") or click Cancel immediately.
@@ -151,7 +152,7 @@ pub fn build_live_user_prompt(req: &ModelRequest<'_>) -> String {
     let mut out = format_context(req);
     let _ = write!(
         out,
-        "Verify the page heading and active window after each action. Prefer a direct Settings link or Find a setting over uncertain clicks. If the goal is already visibly satisfied, call `done` immediately. Otherwise call ONE tool (prefer `open_app`/`open_url` to launch apps/sites, and `click_element` with a numbered badge ID to click). Never click Close (X) unless asked."
+        "For web tasks use a direct HTTPS URL, never a file manager. Verify the page heading and active window after each action. Prefer a direct Settings link or Find a setting over uncertain clicks. If the goal is already visibly satisfied, call `done` immediately. Otherwise call ONE tool (prefer `open_app`/`open_url` to launch apps/sites, and `click_element` with a numbered badge ID to click). Never click Close (X) unless asked."
     );
     out
 }

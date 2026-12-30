@@ -461,11 +461,21 @@ pub(crate) fn open_app(name: &str) -> Result<(), String> {
 }
 
 pub(crate) fn open_url(url: &str) -> Result<(), String> {
-    let safe_url = validate_open_url(url)?;
-    Command::new("explorer.exe")
-        .arg(&safe_url)
-        .spawn()
-        .map_err(|e| format!("Failed to open URL '{safe_url}': {e}"))?;
+    use windows::core::{w, HSTRING, PCWSTR};
+    use windows::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
+
+    // Dispatch the URI to its registered handler. Launching explorer.exe with
+    // a URL can open a folder in third-party file managers instead.
+    let target = HSTRING::from(validate_open_url(url)?);
+    let result = unsafe {
+        ShellExecuteW(None, w!("open"), &target, PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL)
+    };
+    if result.0 as isize <= 32 {
+        return Err(format!(
+            "Windows could not open the link (code {}). Check the default app for this protocol.",
+            result.0 as isize
+        ));
+    }
     Ok(())
 }
 

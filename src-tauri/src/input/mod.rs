@@ -262,6 +262,12 @@ pub fn validate_open_url(url: &str) -> Result<String, String> {
     if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return Err("URL contains invalid whitespace or control characters".into());
     }
+    let parsed = reqwest::Url::parse(trimmed).map_err(|_| "Invalid web address")?;
+    if !parsed.has_host() || !parsed.username().is_empty() || parsed.password().is_some()
+        || trimmed.contains(['\\', '"', '<', '>'])
+    {
+        return Err("Use a web address without embedded credentials or invalid characters".into());
+    }
     Ok(trimmed.to_string())
 }
 
@@ -655,6 +661,9 @@ mod tests {
         assert!(validate_open_url("javascript:alert(1)").is_err());
         assert!(validate_open_url("file:///C:/Windows/System32").is_err());
         assert!(validate_open_url("https://bad url.com").is_err());
+        for bad in ["https://", "https://user:pass@example.org", r"https://example.org\file"] {
+            assert!(validate_open_url(bad).is_err());
+        }
 
         assert_eq!(resolve_app_target("Chrome").unwrap(), ("chrome.exe".into(), vec![]));
         assert_eq!(resolve_app_target("edge").unwrap(), ("msedge.exe".into(), vec![]));

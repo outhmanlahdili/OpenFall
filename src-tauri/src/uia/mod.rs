@@ -3,6 +3,22 @@ use serde::{Deserialize, Serialize};
 #[cfg(windows)]
 mod win32;
 
+#[cfg(windows)]
+pub(crate) use win32::browser_search_loaded;
+
+pub(crate) fn matches_search_url(expected: &reqwest::Url, value: &str) -> bool {
+    let Ok(actual) = reqwest::Url::parse(value) else { return false };
+    fn host(url: &reqwest::Url) -> &str {
+        let name = url.host_str().unwrap_or_default();
+        name.strip_prefix("www.").unwrap_or(name)
+    }
+    actual.scheme() == "https" && actual.port().is_none()
+        && actual.username().is_empty() && actual.password().is_none()
+        && host(&actual) == host(expected)
+        && actual.path().trim_end_matches('/') == expected.path().trim_end_matches('/')
+        && expected.query_pairs().all(|pair| actual.query_pairs().any(|p| p == pair))
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UiElement {
     pub id: u32,

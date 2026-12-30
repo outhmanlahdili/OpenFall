@@ -445,6 +445,11 @@ impl AgentEnvironment for WindowsAgentEnv {
         }
     }
 
+    #[cfg(windows)]
+    fn browser_search_loaded(&self, site: &str, query: &str, url: &reqwest::Url) -> bool {
+        uia::browser_search_loaded(site, query, url, &self.settings_store.load().blocked_window_keywords)
+    }
+
     fn is_aborted(&self) -> bool {
         self.watchdog.is_aborted()
     }

@@ -170,7 +170,7 @@ impl LoopDetector {
                     .iter()
                     .find(|(k, _)| k == &key)
                     .map_or(0, |(_, c)| *c);
-                count >= 2
+                count >= 2 || self.history.back().is_some_and(|(last, _)| last == &action.signature())
             }
             _ => false,
         }
@@ -592,6 +592,12 @@ mod tests {
         };
 
         let a = make_screen("App A", "Alpha");
+        let link = AgentAction::OpenUrl { url: "https://example.com/search?q=one".into() };
+        detector.observe_transition(&link, "search", &a, &a);
+        assert!(detector.would_repeat_launch(&link, "Documents"));
+        assert!(!detector.would_repeat_launch(&AgentAction::OpenUrl {
+            url: "https://example.com/search?q=two".into(),
+        }, "Documents"));
         let open_notepad = AgentAction::OpenApp { name: "notepad".into() };
         detector.observe_transition(&open_notepad, "open notepad and type hello", &a, &make_screen("Untitled - Notepad", "Editor"));
         assert!(detector.would_repeat_launch(&open_notepad, "Untitled - Notepad"));

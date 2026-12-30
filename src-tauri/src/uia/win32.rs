@@ -400,6 +400,48 @@ fn collect_elements_from_hwnd(
     }
 }
 
+// Windows may open a link without granting foreground activation. Inspect only
+// the visible document of matching browser windows. Never return page contents.
+pub(crate) fn browser_search_loaded(
+    site: &str, query: &str, expected: &reqwest::Url, blocked: &[String],
+) -> bool {
+    use windows::core::PCWSTR;
+    use windows::Win32::UI::WindowsAndMessaging::{FindWindowExW, IsWindowVisible};
+    let Ok(_com) = ComGuard::init_sta() else { return false };
+    for class in [w!("Chrome_WidgetWin_1"), w!("MozillaWindowClass")] {
+        let mut previous = None;
+        for _ in 0..64 {
+            let Ok(hwnd) = (unsafe { FindWindowExW(None, previous, class, PCWSTR::null()) }) else { break };
+            previous = Some(hwnd);
+            if !unsafe { IsWindowVisible(hwnd) }.as_bool() {
+                continue;
+            }
+            let mut buf = [0; 512];
+            let len = unsafe { GetWindowTextW(hwnd, &mut buf) };
+            let title = String::from_utf16_lossy(&buf[..len as usize]).to_ascii_lowercase();
+            if !title.split(|c: char| !c.is_alphanumeric()).any(|word| word == site)
+                || !title.contains(query)
+                || crate::safety::check_sensitive_window(&title, blocked).is_some()
+            {
+                continue;
+            }
+            let Ok(automation): Result<IUIAutomation, _> =
+                (unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }) else { return false };
+            let Ok(doc) = (unsafe {
+                automation.CreatePropertyCondition(UIA_ControlTypePropertyId, &VARIANT::from(UIA_DocumentControlTypeId.0))
+                    .and_then(|condition| automation.ElementFromHandle(hwnd)?.FindFirst(TreeScope_Descendants, &condition))
+            }) else { continue };
+            if !unsafe { doc.CurrentIsOffscreen() }.is_ok_and(|v| !v.as_bool()) {
+                continue;
+            }
+            if try_read_value(&doc).is_some_and(|v| super::matches_search_url(expected, &v)) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 pub(crate) fn capture_foreground_elements(
     screen_w: u32,
     screen_h: u32,

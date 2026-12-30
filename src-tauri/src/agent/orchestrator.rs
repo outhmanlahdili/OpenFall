@@ -47,6 +47,9 @@ pub struct ObservedScreen {
 
 pub trait AgentEnvironment: Send + Sync {
     fn observe(&self) -> Result<ObservedScreen, String>;
+    fn browser_search_loaded(&self, _site: &str, _query: &str, _url: &reqwest::Url) -> bool {
+        false
+    }
     fn execute(
         &self,
         action: &AgentAction,
@@ -292,6 +295,8 @@ impl AgentOrchestrator {
 
         let mut loop_detector = LoopDetector::new();
         let goal_lower = prompt.to_lowercase();
+        let search = super::site_search::SiteSearch::parse(&prompt);
+        let mut pending_web_launch: Option<std::time::Instant> = None;
         let mut stuck_hint: Option<String> = None;
         let mut allow_task_risk = false;
         let mut executed_actions: u32 = 0;
@@ -311,6 +316,20 @@ impl AgentOrchestrator {
                 loop_detector.reset();
                 stuck_hint = None;
             }
+            // Do not hand a folder or a browser profile picker to the model
+            // as the next interactive page after a web launch.
+            if let Some(started) = pending_web_launch {
+                if super::site_search::has_browser_tab(&observed) {
+                    pending_web_launch = None;
+                } else if started.elapsed() < Duration::from_secs(5) {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    if !self.should_abort(env.as_ref()) && !self.needs_refresh.load(Ordering::SeqCst) {
+                        observed = observe_blocking(&env).await
+                            .map_err(|e| self.finish_error(env.as_ref(), e))?;
+                    }
+                    continue;
+                }
+            }
             self.update_status(env.as_ref(), |st| {
                 st.phase = AgentPhase::Thinking;
                 st.error_message = None;
@@ -329,17 +348,38 @@ impl AgentOrchestrator {
             };
 
             let inference_started = std::time::Instant::now();
-            let response = if let Some(summary) = goal_visibly_satisfied(&goal_lower, &observed) {
-                Ok(AgentAction::Done { summary })
-            } else {
-                tokio::select! {
-                    result = provider.next_action(&req) => result,
-                    _ = async {
-                        while !self.should_abort(env.as_ref()) && !self.needs_refresh.load(Ordering::SeqCst) {
-                            tokio::time::sleep(Duration::from_millis(CONTROL_POLL_INTERVAL_MS)).await;
-                        }
-                    } => continue,
+            let decide = async {
+                if pending_web_launch.is_some() {
+                    return Ok(AgentAction::AskUser {
+                        question: "I opened the link but couldn't find an active browser tab. Bring the page forward or choose a browser profile.".into(),
+                    });
                 }
+                if let Some(search) = &search {
+                    if search.verified(&observed)
+                        || (executed_actions > 0 && search.wait_for_document(env.clone()).await)
+                    {
+                        return Ok(AgentAction::Done { summary: "Search results are open.".into() });
+                    }
+                    return Ok(if executed_actions == 0 {
+                        AgentAction::OpenUrl { url: search.url.to_string() }
+                    } else {
+                        AgentAction::AskUser {
+                            question: "I couldn't verify the search. Check your default browser for a profile prompt or a page that failed to load.".into(),
+                        }
+                    });
+                }
+                if let Some(summary) = goal_visibly_satisfied(&goal_lower, &observed) {
+                    return Ok(AgentAction::Done { summary });
+                }
+                provider.next_action(&req).await
+            };
+            let response = tokio::select! {
+                result = decide => result,
+                _ = async {
+                    while !self.should_abort(env.as_ref()) && !self.needs_refresh.load(Ordering::SeqCst) {
+                        tokio::time::sleep(Duration::from_millis(CONTROL_POLL_INTERVAL_MS)).await;
+                    }
+                } => continue,
             };
             if self.needs_refresh.load(Ordering::SeqCst) {
                 continue;
@@ -441,15 +481,19 @@ impl AgentOrchestrator {
             if loop_detector.would_repeat_launch(&action, &observed.foreground_title) {
                 if consecutive_recoverable_errors < 2 {
                     consecutive_recoverable_errors += 1;
+                    // A slow launch can finish during inference. Never send the
+                    // same stale frame back for another launch decision.
+                    observed = observe_blocking(&env).await
+                        .map_err(|e| self.finish_error(env.as_ref(), e))?;
                     stuck_hint = Some(
-                        "That app or URL was already launched and is active. Do NOT relaunch it — verify the current window and proceed with the next unfinished step or return done."
+                        "Launch already attempted. Check this fresh view. Do not relaunch or interact with an unrelated window. If the target is loading, wait. If absent, ask_user. If ready, continue or return done."
                             .to_string(),
                     );
                     continue;
                 }
                 return Err(self.finish_error(
                     env.as_ref(),
-                    "Stopped to avoid repeatedly relaunching an already-active app or URL."
+                    "The same launch was requested repeatedly. Check whether the target opened behind another window."
                         .into(),
                 ));
             }
@@ -556,6 +600,11 @@ impl AgentOrchestrator {
                 env.on_ripple(x, y, target_label.as_deref());
             }
 
+            if search.is_none() && matches!(&action, AgentAction::OpenUrl { url }
+                if !url.trim().to_ascii_lowercase().starts_with("ms-settings:"))
+            {
+                pending_web_launch = Some(std::time::Instant::now());
+            }
             executed_actions += 1;
             self.update_status(env.as_ref(), |st| {
                 st.steps_completed = executed_actions;
@@ -1071,6 +1120,7 @@ mod tests {
         abort_reason: Mutex<Option<String>>,
         active_transitions: Mutex<Vec<bool>>,
         risk_on_label: Option<String>,
+        loaded_search: Option<String>,
     }
 
     impl MockEnv {
@@ -1087,6 +1137,7 @@ mod tests {
                 abort_reason: Mutex::new(None),
                 active_transitions: Mutex::new(Vec::new()),
                 risk_on_label: None,
+                loaded_search: None,
             }
         }
 
@@ -1107,6 +1158,10 @@ mod tests {
     }
 
     impl AgentEnvironment for MockEnv {
+        fn browser_search_loaded(&self, _: &str, _: &str, url: &reqwest::Url) -> bool {
+            self.loaded_search.as_deref() == Some(url.as_str())
+        }
+
         fn observe(&self) -> Result<ObservedScreen, String> {
             let changed = self
                 .changed_sequence
@@ -1248,6 +1303,55 @@ mod tests {
         let mut explorer = MockEnv::new().observe().unwrap();
         explorer.foreground_title = "Downloads - File Explorer".into();
         assert!(goal_visibly_satisfied("open downloads", &explorer).is_some());
+    }
+
+    #[tokio::test]
+    async fn web_launch_waits_without_typing_into_unrelated_window_and_can_stop() {
+        let orch = AgentOrchestrator::new();
+        let provider = Arc::new(MockProvider::new(vec![
+            AgentAction::OpenUrl { url: "https://example.org".into() },
+            AgentAction::TypeText { text: "wrong window".into(), press_enter: true },
+        ]));
+        let env = Arc::new(MockEnv::new());
+        let task = orch.run_task(
+            "Search the example site".into(), provider.clone(), env.clone(),
+            "test".into(), "test".into(), true, 70, 5,
+        );
+        let stop = async {
+            while env.executed.lock().unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            orch.stop();
+        };
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let _ = tokio::join!(task, stop);
+        }).await.unwrap();
+        assert_eq!(env.executed.lock().unwrap().len(), 1);
+        assert_eq!(provider.seen_hints().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn direct_search_opens_one_url_and_stops_even_if_a_folder_has_focus() {
+        let orch = AgentOrchestrator::new();
+        let provider = Arc::new(MockProvider::new(vec![
+            AgentAction::OpenApp { name: "explorer".into() },
+            AgentAction::ClickXy { x: 100, y: 200 },
+        ]));
+        let url = "https://www.twitch.tv/search?term=kai+cenat";
+        let env = Arc::new(MockEnv {
+            loaded_search: Some(url.into()),
+            ..MockEnv::new()
+        });
+        let status = orch.run_task(
+            "Open twich adn search for kai cenat".into(),
+            provider.clone(), env.clone(), "test".into(), "test".into(), true, 70, 1,
+        ).await.unwrap();
+        assert_eq!(status.phase, AgentPhase::Done);
+        assert_eq!(status.steps_completed, 1);
+        assert!(provider.seen_hints().is_empty());
+        let actions = env.executed.lock().unwrap();
+        assert!(matches!(actions.as_slice(), [AgentAction::OpenUrl { url: target }] if target == url));
     }
 
     #[tokio::test]

@@ -37,6 +37,7 @@ Anti-hallucination & completion rules:
 - STOP IMMEDIATELY and call `done` as soon as the user's goal is visibly satisfied (e.g., Chrome is open and active after \"open chrome\").
 - NEVER click Close (X), Minimize, or unrelated apps unless the user explicitly asks to close or minimize them.
 - For Windows Settings use open_url with a supported page first (ms-settings:display-advanced for refresh rate, ms-settings:display, ms-settings:sound, ms-settings:bluetooth, ms-settings:network-wifi, ms-settings:windowsupdate). Otherwise use Find a setting and type the target. Never guess menu locations.
+- For a website, use open_url directly unless a particular browser or profile was requested. Never click folders or type into a file manager for a website task. For searches, verify the site and query before done.
 - For a specific Chrome/Edge profile, pass open_app(\"chrome --profile-directory=\\\"<Profile Name>\\\"\") (or open \"chrome\" and click the profile card). Once a browser window is open, navigate with hotkey([\"ctrl\",\"l\"]) then type_text(\"<url>\", press_enter=true) so navigation stays in the active profile.
 - For multi-step goals, move directly from milestone to milestone and call `done` with the answer in `summary` as soon as the final answer is visible.
 - If an unwanted dialog/popup opens (e.g. Resize/Save/Print), dismiss it with `press_key(\"escape\")` or click Cancel immediately.
