@@ -5,7 +5,7 @@ use std::collections::VecDeque;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use tracing::warn;
-use windows::core::{w, Interface};
+use windows::core::{w, BSTR, Interface};
 use windows::Win32::Foundation::{HWND, RPC_E_CHANGED_MODE, S_FALSE, S_OK};
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
@@ -19,10 +19,11 @@ use windows::Win32::UI::Accessibility::{
     UIA_DataItemControlTypeId, UIA_DocumentControlTypeId, UIA_EditControlTypeId,
     UIA_GroupControlTypeId, UIA_HyperlinkControlTypeId, UIA_InvokePatternId,
     UIA_IsEnabledPropertyId, UIA_IsInvokePatternAvailablePropertyId, UIA_IsOffscreenPropertyId,
-    UIA_ListItemControlTypeId, UIA_MenuItemControlTypeId, UIA_NamePropertyId,
-    UIA_PaneControlTypeId, UIA_RadioButtonControlTypeId, UIA_SliderControlTypeId,
-    UIA_SplitButtonControlTypeId, UIA_TabItemControlTypeId, UIA_TextControlTypeId,
-    UIA_TreeItemControlTypeId, UIA_ValuePatternId, UIA_CONTROLTYPE_ID,
+    UIA_IsPasswordPropertyId, UIA_ListItemControlTypeId, UIA_MenuItemControlTypeId,
+    UIA_NamePropertyId, UIA_PaneControlTypeId, UIA_RadioButtonControlTypeId,
+    UIA_SliderControlTypeId, UIA_SplitButtonControlTypeId, UIA_TabItemControlTypeId,
+    UIA_TextControlTypeId, UIA_TreeItemControlTypeId, UIA_ValuePatternId,
+    UIA_ValueValuePropertyId, UIA_CONTROLTYPE_ID,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     FindWindowW, GetForegroundWindow, GetWindowTextLengthW, GetWindowTextW,
@@ -135,6 +136,22 @@ fn try_read_value(element: &IUIAutomationElement) -> Option<String> {
     }
 }
 
+fn try_read_cached_value(element: &IUIAutomationElement) -> Option<String> {
+    let is_pw = unsafe { element.GetCachedPropertyValue(UIA_IsPasswordPropertyId) }.ok()?;
+    if bool::try_from(&is_pw).unwrap_or(true) {
+        return None;
+    }
+    let val = unsafe { element.GetCachedPropertyValue(UIA_ValueValuePropertyId) }.ok()?;
+    let raw_bstr = BSTR::try_from(&val).ok()?;
+    let raw = String::from_utf16_lossy(&raw_bstr);
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(truncate_chars(trimmed, MAX_VALUE_CHARS))
+    }
+}
+
 fn read_control(node: &IUIAutomationElement, id: u32, w: u32, h: u32, cached: bool) -> Option<UiElement> {
     let (role, rect, name) = unsafe {
         if cached {
@@ -157,7 +174,11 @@ fn read_control(node: &IUIAutomationElement, id: u32, w: u32, h: u32, cached: bo
     }
     let bounds = normalize_rect(rect.left, rect.top, rect.right, rect.bottom, w, h)?;
     let value = if matches!(role, "edit" | "combo_box") {
-        try_read_value(node)
+        if cached {
+            try_read_cached_value(node)
+        } else {
+            try_read_value(node)
+        }
     } else {
         None
     };
@@ -227,9 +248,9 @@ pub(super) fn matches_control_at(
         (unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) })
     else { return false };
     let (norm_x, norm_y) = crate::capture::physical_to_normalized(x, y, w, h);
-    let matches_el = |candidate: &IUIAutomationElement, cached: bool| {
+    let matches_el = |candidate: &IUIAutomationElement, cached: bool| -> Option<bool> {
         read_control(candidate, expected.id, w, h, cached)
-            .is_some_and(|current| is_compatible_target(expected, &current, norm_x, norm_y))
+            .map(|current| is_compatible_target(expected, &current, norm_x, norm_y))
     };
     let is_container = |ct: UIA_CONTROLTYPE_ID| {
         matches!(
@@ -253,12 +274,16 @@ pub(super) fn matches_control_at(
         if interactive_role(ct).is_some()
             && (ct != UIA_TextControlTypeId || unsafe { node.GetCurrentPattern(UIA_InvokePatternId) }.is_ok())
         {
-            if matches_el(&node, false) {
-                return true;
-            }
-            interactive_checked += 1;
-            if interactive_checked >= 2 {
-                return false;
+            match matches_el(&node, false) {
+                Some(true) => return true,
+                Some(false) => {
+                    interactive_checked += 1;
+                    if interactive_checked >= 2 {
+                        return false;
+                    }
+                }
+                // Ignore unnamed decorative wrappers so parent rows/controls can still match.
+                None => {}
             }
         }
         if !container_checked && !expected.name.trim().is_empty() && is_container(ct) {
@@ -273,6 +298,8 @@ pub(super) fn matches_control_at(
                                     UIA_ControlTypePropertyId,
                                     UIA_NamePropertyId,
                                     UIA_BoundingRectanglePropertyId,
+                                    UIA_IsPasswordPropertyId,
+                                    UIA_ValueValuePropertyId,
                                 ] {
                                     cache.AddProperty(property)?;
                                 }
@@ -283,7 +310,7 @@ pub(super) fn matches_control_at(
                             let count = unsafe { children.Length() }.unwrap_or(0);
                             if (0..count.min(24)).any(|i| {
                                 unsafe { children.GetElement(i) }
-                                    .is_ok_and(|el| matches_el(&el, true))
+                                    .is_ok_and(|el| matches_el(&el, true) == Some(true))
                             }) {
                                 return true;
                             }
@@ -327,10 +354,17 @@ fn collect_elements_from_hwnd(
     // Prefer native server-side FindAll so deep WinUI 3 / Windows Settings panes
     // are captured quickly without BFS depth cutoff.
     if let Ok(cond) = build_interactive_condition(automation) {
-        // Batch properties across process boundaries, including scroll-pane descendants.
+        // Batch properties (including input password/value) across process boundaries
+        // to avoid extra per-input COM RPCs inside scroll panes and web documents.
         let cached = unsafe {
             automation.CreateCacheRequest().and_then(|cache| {
-                for property in [UIA_ControlTypePropertyId, UIA_NamePropertyId, UIA_BoundingRectanglePropertyId] {
+                for property in [
+                    UIA_ControlTypePropertyId,
+                    UIA_NamePropertyId,
+                    UIA_BoundingRectanglePropertyId,
+                    UIA_IsPasswordPropertyId,
+                    UIA_ValueValuePropertyId,
+                ] {
                     cache.AddProperty(property)?;
                 }
                 root.FindAllBuildCache(TreeScope_Descendants, &cond, &cache)
@@ -338,9 +372,9 @@ fn collect_elements_from_hwnd(
         };
         if let Ok(array) = cached {
             if let Ok(len) = unsafe { array.Length() } {
-                let scan_limit = len.max(0).min((budget.saturating_mul(4)).min(MAX_FIND_ALL_SCAN) as i32);
+                let scan_limit = len.max(0).min(MAX_FIND_ALL_SCAN as i32);
                 for idx in 0..scan_limit {
-                    if elements.len() - start_len >= budget {
+                    if budget <= 100 && elements.len() - start_len >= budget {
                         break;
                     }
                     if let Ok(el) = unsafe { array.GetElement(idx) } {
@@ -408,16 +442,23 @@ pub(crate) fn browser_search_loaded(
     use windows::core::PCWSTR;
     use windows::Win32::UI::WindowsAndMessaging::{FindWindowExW, IsWindowVisible};
     let Ok(_com) = ComGuard::init_sta() else { return false };
+    let mut automation: Option<IUIAutomation> = None;
     for class in [w!("Chrome_WidgetWin_1"), w!("MozillaWindowClass")] {
         let mut previous = None;
         for _ in 0..64 {
             let Ok(hwnd) = (unsafe { FindWindowExW(None, previous, class, PCWSTR::null()) }) else { break };
+            if hwnd.is_invalid() {
+                break;
+            }
             previous = Some(hwnd);
             if !unsafe { IsWindowVisible(hwnd) }.as_bool() {
                 continue;
             }
             let mut buf = [0; 512];
             let len = unsafe { GetWindowTextW(hwnd, &mut buf) };
+            if len <= 0 {
+                continue;
+            }
             let title = String::from_utf16_lossy(&buf[..len as usize]).to_ascii_lowercase();
             if !title.split(|c: char| !c.is_alphanumeric()).any(|word| word == site)
                 || !title.contains(query)
@@ -425,11 +466,20 @@ pub(crate) fn browser_search_loaded(
             {
                 continue;
             }
-            let Ok(automation): Result<IUIAutomation, _> =
-                (unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }) else { return false };
+            let auto = match &automation {
+                Some(existing) => existing,
+                None => {
+                    let Ok(created): Result<IUIAutomation, _> =
+                        (unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) })
+                    else {
+                        return false;
+                    };
+                    automation.insert(created)
+                }
+            };
             let Ok(doc) = (unsafe {
-                automation.CreatePropertyCondition(UIA_ControlTypePropertyId, &VARIANT::from(UIA_DocumentControlTypeId.0))
-                    .and_then(|condition| automation.ElementFromHandle(hwnd)?.FindFirst(TreeScope_Descendants, &condition))
+                auto.CreatePropertyCondition(UIA_ControlTypePropertyId, &VARIANT::from(UIA_DocumentControlTypeId.0))
+                    .and_then(|condition| auto.ElementFromHandle(hwnd)?.FindFirst(TreeScope_Descendants, &condition))
             }) else { continue };
             if !unsafe { doc.CurrentIsOffscreen() }.is_ok_and(|v| !v.as_bool()) {
                 continue;

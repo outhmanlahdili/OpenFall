@@ -25,9 +25,15 @@ pub(super) fn has_browser_tab(screen: &ObservedScreen) -> bool {
         return true;
     }
     screen.elements.iter().any(|el| {
-        el.bounds[1] <= 200
-            && matches!(el.role.as_str(), "edit" | "combo_box")
-            && el.name.to_ascii_lowercase().contains("address")
+        if el.bounds[1] > 200 || !matches!(el.role.as_str(), "edit" | "combo_box") {
+            return false;
+        }
+        let name = el.name.to_ascii_lowercase();
+        let is_address_bar = name.contains("address")
+            || name.contains("adresse")
+            || name.contains("dirección")
+            || name.contains("url");
+        is_address_bar
             && el
                 .value
                 .as_deref()
@@ -263,5 +269,22 @@ mod tests {
         assert!(search.verified(&screen));
         screen.elements[0].value = Some("tauri".into());
         assert!(!search.verified(&screen));
+
+        // Localized browser toolbar address bar still detects active browser tab.
+        let french_browser = ObservedScreen {
+            width: 1920,
+            height: 1080,
+            jpeg_base64: String::new(),
+            changed: true,
+            foreground_title: "Accueil".into(),
+            elements: vec![UiElement {
+                id: 1,
+                name: "Barre d'adresse et de recherche".into(),
+                role: "edit".into(),
+                value: Some("https://example.com".into()),
+                bounds: [120, 40, 820, 70],
+            }],
+        };
+        assert!(has_browser_tab(&french_browser));
     }
 }

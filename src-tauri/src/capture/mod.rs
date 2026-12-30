@@ -121,8 +121,8 @@ pub struct RawScreenCapture {
 impl RawScreenCapture {
     /// Zeroes raw pixel and hash buffers immediately (used for blocked sensitive windows).
     pub fn clear_sensitive(&mut self) {
-        self.resized.as_mut().fill(0);
-        self.sample_hash_bytes.fill(0);
+        zero_sensitive_bytes(self.resized.as_mut());
+        zero_sensitive_bytes(&mut self.sample_hash_bytes);
         self.sample_hash_bytes.clear();
     }
 
@@ -286,6 +286,11 @@ pub(crate) fn build_raw_capture_prescaled(
     })
 }
 
+pub(crate) fn zero_sensitive_bytes(buf: &mut [u8]) {
+    buf.fill(0);
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
 pub(crate) fn compute_sample_hash(rgb_bytes: &[u8], target_len: usize) -> Vec<u8> {
     if rgb_bytes.is_empty() || target_len == 0 {
         return Vec::new();
@@ -293,13 +298,22 @@ pub(crate) fn compute_sample_hash(rgb_bytes: &[u8], target_len: usize) -> Vec<u8
     if rgb_bytes.len() <= target_len {
         return rgb_bytes.to_vec();
     }
-    let step = rgb_bytes.len() as f64 / target_len as f64;
-    (0..target_len)
-        .map(|i| {
-            let idx = ((i as f64 * step) as usize).min(rgb_bytes.len() - 1);
-            rgb_bytes[idx]
-        })
-        .collect()
+    // Sample complete RGB triplets so aspect ratios where byte_len/target_len
+    // is a multiple of 3 (e.g. 1024x576, 1024x640, 1280x800) still detect pure
+    // green/blue UI changes instead of inspecting only the red channel.
+    let pixel_count = rgb_bytes.len() / 3;
+    let sample_pixels = (target_len / 3).max(1);
+    if pixel_count <= sample_pixels {
+        return rgb_bytes[..pixel_count * 3].to_vec();
+    }
+    let step = pixel_count as f64 / sample_pixels as f64;
+    let mut out = Vec::with_capacity(sample_pixels * 3);
+    for i in 0..sample_pixels {
+        let px_idx = ((i as f64 * step) as usize).min(pixel_count - 1);
+        let offset = px_idx * 3;
+        out.extend_from_slice(&rgb_bytes[offset..offset + 3]);
+    }
+    out
 }
 
 #[cfg(test)]
@@ -412,10 +426,55 @@ mod tests {
     fn sample_hash_bounds_length() {
         let data: Vec<u8> = (0..10_000).map(|i| (i % 256) as u8).collect();
         let sample = compute_sample_hash(&data, SAMPLE_HASH_LEN);
-        assert_eq!(sample.len(), SAMPLE_HASH_LEN);
+        assert!(sample.len() <= SAMPLE_HASH_LEN);
+        assert_eq!(sample.len() % 3, 0);
+        assert!(!sample.is_empty());
 
         let small = vec![1u8, 2, 3];
         assert_eq!(compute_sample_hash(&small, SAMPLE_HASH_LEN), small);
+    }
+
+    #[test]
+    fn sample_hash_detects_pure_green_and_blue_changes_on_16_9_and_16_10() {
+        // 1024x576 and 1024x640 have byte_len/8192 exactly divisible by 3.
+        for (w, h) in [(1024usize, 576usize), (1024, 640), (1280, 800)] {
+            let mut base = vec![0u8; w * h * 3];
+            let base_hash = compute_sample_hash(&base, SAMPLE_HASH_LEN);
+            assert_eq!(base_hash.len() % 3, 0);
+
+            // Pure green change (red stays 0)
+            for px in base.as_chunks_mut::<3>().0 {
+                px[1] = 200;
+            }
+            let green_hash = compute_sample_hash(&base, SAMPLE_HASH_LEN);
+            assert!(
+                frame_diff_ratio(&base_hash, &green_hash, DEFAULT_BYTE_TOLERANCE) > 0.30,
+                "pure green change missed on {w}x{h}"
+            );
+
+            // Pure blue change (red and green stay 0)
+            for px in base.as_chunks_mut::<3>().0 {
+                px[1] = 0;
+                px[2] = 200;
+            }
+            let blue_hash = compute_sample_hash(&base, SAMPLE_HASH_LEN);
+            assert!(
+                frame_diff_ratio(&base_hash, &blue_hash, DEFAULT_BYTE_TOLERANCE) > 0.30,
+                "pure blue change missed on {w}x{h}"
+            );
+        }
+    }
+
+    #[test]
+    fn clear_sensitive_zeroes_pixels_and_hash() {
+        let bgra = vec![0xAAu8; 4 * 4 * 4];
+        let mut raw =
+            build_raw_capture(&bgra, 4, 4, None, 1024, 0.01, "1Password".into(), 1).unwrap();
+        assert!(raw.resized.as_raw().iter().any(|&b| b != 0));
+        assert!(raw.sample_hash_bytes.iter().any(|&b| b != 0));
+        raw.clear_sensitive();
+        assert!(raw.resized.as_raw().iter().all(|&b| b == 0));
+        assert!(raw.sample_hash_bytes.is_empty());
     }
 
     #[test]

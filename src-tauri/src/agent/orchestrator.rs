@@ -266,7 +266,10 @@ impl AgentOrchestrator {
         let aborted = self.should_abort(env.as_ref())
             || matches!(
                 result.as_ref(),
-                Ok(status) if status.phase == AgentPhase::Paused && status.error_message.is_some()
+                Ok(status)
+                    if (status.phase == AgentPhase::Paused && status.error_message.is_some())
+                        || (status.phase == AgentPhase::Idle
+                            && status.last_action == "Cancelled by user")
             )
             || result.is_err();
         provider.end_task(aborted).await;
@@ -315,6 +318,7 @@ impl AgentOrchestrator {
                     .map_err(|e| self.finish_error(env.as_ref(), e))?;
                 loop_detector.reset();
                 stuck_hint = None;
+                pending_web_launch = None;
             }
             // Do not hand a folder or a browser profile picker to the model
             // as the next interactive page after a web launch.
@@ -852,6 +856,9 @@ async fn execute_blocking(
 // "open advanced display and locate refresh rate", "open notepad").
 // Never short-circuits mutating, typing, clicking, or multi-step action goals.
 fn goal_visibly_satisfied(goal: &str, screen: &ObservedScreen) -> Option<String> {
+    if goal.contains(['\n', '\r']) {
+        return None;
+    }
     let cleaned = goal
         .trim()
         .trim_end_matches(['.', '!', '?'])
@@ -886,7 +893,13 @@ fn goal_visibly_satisfied(goal: &str, screen: &ObservedScreen) -> Option<String>
         "increase", "decrease", "submit", "post", "buy", "pay", "clear", "reset", "update",
         "draw", "sketch", "paint", "play", "search", "ask", "select", "choose", "pick", "drag",
         "edit", "fill", "run", "start", "check", "read", "watch", "reply", "compose", "maximize",
-        "minimize", "resize", "zoom", "sign", "login", "logout",
+        "minimize", "resize", "zoom", "sign", "login", "logout", "verify", "compare", "list",
+        "count", "tell", "summarize", "explain", "answer", "inspect", "measure", "test", "debug",
+        "fix", "sort", "filter", "export", "import", "upload", "print", "share", "mute", "unmute",
+        "pause", "stop", "record", "capture", "screenshot", "reload", "restart",
+        "uninstall", "pin", "unpin", "archive", "bookmark", "subscribe", "follow", "like", "add",
+        "append", "insert", "replace", "format", "convert", "extract", "unzip", "zip", "mount",
+        "connect", "disconnect", "pair", "unpair", "sign in", "log in", "sign out", "log out",
     ];
     if body
         .split(|c: char| !c.is_alphanumeric())
@@ -895,6 +908,9 @@ fn goal_visibly_satisfied(goal: &str, screen: &ObservedScreen) -> Option<String>
             .iter()
             .filter(|v| v.contains(' '))
             .any(|phrase| body.contains(phrase))
+        || [" until ", " while ", " after ", " before ", " so that "]
+            .iter()
+            .any(|clause| body.contains(clause))
     {
         return None;
     }
@@ -966,9 +982,19 @@ fn goal_visibly_satisfied(goal: &str, screen: &ObservedScreen) -> Option<String>
         }
     }
 
+    let wants_browser = cleaned
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|tok| {
+            matches!(
+                tok,
+                "chrome" | "chromium" | "edge" | "firefox" | "brave" | "opera" | "vivaldi" | "browser"
+            )
+        });
+    let is_browser_tab = super::site_search::has_browser_tab(screen);
+
     // Ignore generic container words when verifying target controls in content area.
     let wants_settings = target_words.iter().any(|w| w == "settings" || w == "setting");
-    if wants_settings && !contains_word(&title_lower, "settings") {
+    if wants_settings && (!contains_word(&title_lower, "settings") || (is_browser_tab && !wants_browser)) {
         return None;
     }
     let specific_target: Vec<String> = target_words
@@ -977,12 +1003,27 @@ fn goal_visibly_satisfied(goal: &str, screen: &ObservedScreen) -> Option<String>
         .collect();
     if specific_target.is_empty() {
         // E.g. "open settings" — foreground title must actually contain "settings".
-        return title_lower
-            .contains("settings")
+        return (title_lower.contains("settings") && (!is_browser_tab || wants_browser))
             .then(|| format!("Opened {}.", screen.foreground_title.trim()));
     }
 
-    let title_hits_all = specific_target.iter().all(|kw| contains_word(&title_lower, kw));
+    let title_hits_all = if is_browser_tab && !wants_browser {
+        // For a browser tab like "Release Notes - GitHub - Google Chrome" or
+        // "How to fix Notepad - Google Chrome", only accept an exact page/site
+        // segment match (e.g. "Gmail" in "Gmail - Google Chrome").
+        title_lower
+            .replace(['\u{2014}', '\u{2013}'], " - ")
+            .split(" - ")
+            .map(str::trim)
+            .any(|seg| {
+                let seg_words = extract_keywords(seg);
+                !seg_words.is_empty()
+                    && seg_words.len() == specific_target.len()
+                    && specific_target.iter().all(|kw| seg_words.iter().any(|sw| sw == kw))
+            })
+    } else {
+        specific_target.iter().all(|kw| contains_word(&title_lower, kw))
+    };
     if title_hits_all {
         return Some(format!(
             "{} is already open and active.",
@@ -1012,10 +1053,18 @@ fn is_recoverable_execution_error(err: &str) -> bool {
     [
         "not found in current view",
         "Unsafe or unsupported app name",
+        "App name must not be empty",
         "Unsupported Settings page",
         "Use an HTTP(S) URL",
-        "Unknown virtual key",
+        "Use a web address",
+        "Invalid web address",
+        "URL must not be empty",
         "URL contains invalid",
+        "Unknown virtual key",
+        "Unsupported virtual key",
+        "Hotkey requires at least one key",
+        "Browser profile missing or ambiguous",
+        "Target is behind OpenFall",
     ]
     .iter()
     .any(|needle| err.contains(needle))
@@ -1808,6 +1857,42 @@ mod tests {
         assert!(goal_visibly_satisfied("open chrome and search weather", &chrome).is_none());
         assert!(goal_visibly_satisfied("open chrome and visit gemini", &chrome).is_none());
         assert!(goal_visibly_satisfied("open chrome then maximize", &chrome).is_none());
+        assert!(goal_visibly_satisfied("open downloads to verify files", &chrome).is_none());
+        assert!(goal_visibly_satisfied("open settings\nand click bluetooth", &chrome).is_none());
+
+        // Browser tabs discussing an app must not satisfy opening that desktop app or Windows Settings.
+        let mut browser_article = MockEnv::new().observe().unwrap();
+        browser_article.foreground_title = "How to fix Notepad - Google Chrome".into();
+        assert!(goal_visibly_satisfied("open notepad", &browser_article).is_none());
+        browser_article.foreground_title = "Release Notes - GitHub - Google Chrome".into();
+        assert!(goal_visibly_satisfied("open notes", &browser_article).is_none());
+        browser_article.foreground_title = "Chrome Settings - Google Chrome".into();
+        assert!(goal_visibly_satisfied("open settings", &browser_article).is_none());
+        // Exact web-app tab segment still satisfies opening that web app.
+        browser_article.foreground_title = "Gmail - Google Chrome".into();
+        assert!(goal_visibly_satisfied("open gmail", &browser_article).is_some());
+    }
+
+    #[test]
+    fn recoverable_execution_errors_match_input_validation_messages() {
+        for msg in [
+            "UI element [4] not found in current view",
+            "Unsupported virtual key: 'page_down'",
+            "Unsupported virtual key in hotkey: 'ctrl+alt'",
+            "Hotkey requires at least one key",
+            "Browser profile missing or ambiguous. Specify its unique name or directory.",
+            "Invalid web address",
+            "Target is behind OpenFall. Move the command bar and retry.",
+        ] {
+            assert!(is_recoverable_execution_error(msg), "should recover: {msg}");
+        }
+        for fatal in [
+            "Cursor moved away from the click target. Click cancelled.",
+            "Text entered, but focus changed or the task stopped. Enter was cancelled.",
+            "SendInput injected 0/2 events",
+        ] {
+            assert!(!is_recoverable_execution_error(fatal), "must not silently retry: {fatal}");
+        }
     }
 
     #[tokio::test]

@@ -158,6 +158,9 @@ pub fn annotate_frame(
     let max_x = w.saturating_sub(1) as f64;
     let max_y = h.saturating_sub(1) as f64;
 
+    // Two-pass rendering: outlines first, then high-contrast ID badges on top
+    // so crowded UI elements never overwrite neighboring badge numbers.
+    let mut badges: Vec<(i32, i32, u32, Rgb<u8>)> = Vec::with_capacity(elements.len());
     for el in elements {
         let [l, t, r, b] = el.bounds;
         if r <= l || b <= t {
@@ -167,6 +170,9 @@ pub fn annotate_frame(
         let y0 = ((t.min(1000) as f64 / 1000.0) * max_y).round() as i32;
         let x1 = ((r.min(1000) as f64 / 1000.0) * max_x).round() as i32;
         let y1 = ((b.min(1000) as f64 / 1000.0) * max_y).round() as i32;
+        if x1 <= x0 || y1 <= y0 {
+            continue;
+        }
 
         let (color, badge_y) = if t >= 930 {
             (TASKBAR_BOX_COLOR, y0 - 12)
@@ -174,7 +180,11 @@ pub fn annotate_frame(
             (FG_BOX_COLOR, y0)
         };
         draw_rect_outline(img, x0, y0, x1, y1, color);
-        draw_number_badge(img, x0, badge_y, el.id, color, WHITE);
+        badges.push((x0, badge_y, el.id, color));
+    }
+
+    for (x0, badge_y, id, color) in badges {
+        draw_number_badge(img, x0, badge_y, id, color, RULER_BG);
     }
 
     if let Some((cx, cy)) = cursor_norm {
@@ -239,5 +249,32 @@ mod tests {
         }];
         annotate_frame(&mut img, &bad, Some((5000, 5000)));
         assert_eq!(*img.get_pixel(39, 39), RED);
+    }
+
+    #[test]
+    fn annotate_frame_skips_collapsed_offscreen_badges_and_uses_dark_digits() {
+        let mut img = RgbImage::from_pixel(200, 120, Rgb([20, 20, 20]));
+        let collapsed = vec![UiElement {
+            id: 7,
+            role: "button".into(),
+            name: "Offscreen".into(),
+            value: None,
+            bounds: [1000, 200, 1200, 400],
+        }];
+        annotate_frame(&mut img, &collapsed, None);
+        assert!(img.pixels().all(|&p| p != FG_BOX_COLOR));
+
+        let visible = vec![UiElement {
+            id: 1,
+            role: "button".into(),
+            name: "OK".into(),
+            value: None,
+            bounds: [200, 200, 400, 400],
+        }];
+        annotate_frame(&mut img, &visible, None);
+        assert!(img.pixels().any(|&p| p == FG_BOX_COLOR));
+        assert!(img.pixels().any(|&p| p == RULER_BG));
+        // Badges use high-contrast dark ink on sky-blue rather than low-contrast white.
+        assert!(img.pixels().all(|&p| p != WHITE));
     }
 }

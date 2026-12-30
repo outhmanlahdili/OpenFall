@@ -47,7 +47,7 @@ impl UiElement {
     pub(crate) fn physical_center(&self, width: u32, height: u32) -> (i32, i32) {
         let [l, t, r, b] = self.bounds;
         let axis = |a: u32, b: u32, size: u32| {
-            ((u64::from(a + b) * u64::from(size)) / 2000)
+            (((u64::from(a.min(1000)) + u64::from(b.min(1000))) * u64::from(size)) / 2000)
                 .min(u64::from(size.saturating_sub(1))) as i32
         };
         (axis(l, r, width), axis(t, b, height))
@@ -158,9 +158,18 @@ pub fn is_compatible_target(
 /// Lower ranks win. Rank before capping so deep controls survive crowded pages.
 pub(crate) fn priority(el: &UiElement, goal: &str) -> u8 {
     let name = el.name.to_lowercase();
-    if goal.split(|c: char| !c.is_alphanumeric())
-        .any(|word| word.len() >= 3 && !matches!(word, "the" | "open" | "and" | "settings" | "windows" | "find" | "show" | "for" | "locate" | "without" | "changing" | "anything")
-            && name.contains(word))
+    let goal_lower = goal.to_lowercase();
+    if goal_lower
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|word| {
+            word.len() >= 3
+                && !matches!(
+                    word,
+                    "the" | "open" | "and" | "settings" | "windows" | "find" | "show" | "for"
+                        | "locate" | "without" | "changing" | "anything"
+                )
+                && name.contains(word)
+        })
     {
         return 0;
     }
@@ -204,7 +213,10 @@ pub fn filter_and_dedup_elements(raw: Vec<UiElement>, max_elements: usize) -> Ve
             let (kx, ky) = k.center();
             cx.abs_diff(kx) <= 10 && cy.abs_diff(ky) <= 10
         }) {
-            if existing.name.trim().is_empty() && has_name {
+            let existing_is_input = matches!(existing.role.as_str(), "edit" | "combo_box");
+            let replace_unnamed = existing.name.trim().is_empty() && has_name;
+            let prefer_input = is_input && !existing_is_input && (has_name || has_value);
+            if replace_unnamed || prefer_input {
                 *existing = el;
             }
             continue;
@@ -407,6 +419,17 @@ mod tests {
         // Edit box never matches a clickable button wrapper
         let input = make_el(9, "edit", "Advanced display", None, [220, 400, 760, 460]);
         assert!(!is_compatible_target(&expected, &input, 490, 430));
+    }
+
+    #[test]
+    fn prioritizes_mixed_case_goals_and_prefers_input_on_dedup() {
+        let btn = make_el(1, "text_button", "Bluetooth", None, [100, 100, 200, 140]);
+        let edit = make_el(2, "edit", "Bluetooth filter", Some("on"), [102, 102, 202, 142]);
+        assert_eq!(priority(&btn, "Open Bluetooth Settings"), 0);
+        let deduped = filter_and_dedup_elements(vec![btn, edit], 5);
+        assert_eq!(deduped.len(), 1);
+        assert_eq!(deduped[0].role, "edit");
+        assert_eq!(deduped[0].value.as_deref(), Some("on"));
     }
 
     #[test]

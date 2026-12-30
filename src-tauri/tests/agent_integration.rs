@@ -946,3 +946,80 @@ async fn workflow_chrome_profile_gemini_recovers_error_and_labels_clicks() {
         orch.history()
     );
 }
+
+#[tokio::test]
+async fn workflow_recovers_unsupported_virtual_key_and_avoids_premature_browser_done() {
+    let orch = AgentOrchestrator::new();
+    let provider = Arc::new(TrackingProvider::new(
+        vec![
+            AgentAction::PressKey { key: "page_down".into() },
+            AgentAction::PressKey { key: "pagedown".into() },
+            AgentAction::Done { summary: "Opened Notepad.".into() },
+        ],
+        0,
+    ));
+    let env = Arc::new(ScriptedExecEnv {
+        frames: Mutex::new(VecDeque::from(vec![
+            // Browser tab mentioning Notepad must NOT short-circuit "open notepad".
+            screen("How to fix Notepad - Google Chrome", vec![]),
+            screen("How to fix Notepad - Google Chrome", vec![]),
+            screen("Untitled - Notepad", vec![]),
+        ])),
+        fail_once: Mutex::new(Some("Unsupported virtual key: 'page_down'".into())),
+        executed: Mutex::new(Vec::new()),
+        watchdog: SafetyWatchdog::new(500, 40),
+    });
+
+    let st = orch
+        .run_task(
+            "open notepad".into(),
+            provider.clone(),
+            env.clone(),
+            "gemini-live".into(),
+            "gemini-live-1".into(),
+            false,
+            80,
+            10,
+        )
+        .await
+        .expect("unsupported virtual key error should be recoverable");
+
+    assert_eq!(st.phase, AgentPhase::Done);
+    assert_eq!(env.executed.lock().unwrap().len(), 1);
+    assert_eq!(*provider.calls.lock().unwrap(), 2);
+}
+
+#[tokio::test]
+async fn workflow_confirm_cancel_notifies_provider_aborted() {
+    let orch = Arc::new(AgentOrchestrator::new());
+    let provider = Arc::new(TrackingProvider::new(
+        vec![AgentAction::ClickElement { id: 2 }],
+        0,
+    ));
+    let env = Arc::new(TestEnv::new(
+        vec![("File Explorer", true)],
+        SafetyWatchdog::new(500, 40),
+    ));
+    let responder =
+        spawn_confirm_responder(orch.clone(), env.clone(), vec![ConfirmDecision::Cancel]).await;
+
+    let st = orch
+        .run_task(
+            "Delete folder".into(),
+            provider.clone(),
+            env.clone(),
+            "gemini-live".into(),
+            "gemini-live-1".into(),
+            true,
+            70,
+            5,
+        )
+        .await
+        .expect("cancel should finish cleanly");
+    responder.await.unwrap();
+
+    assert_eq!(st.phase, AgentPhase::Idle);
+    assert_eq!(st.last_action, "Cancelled by user");
+    assert_eq!(*provider.end_task_calls.lock().unwrap(), vec![true]);
+    assert!(env.executed.lock().unwrap().is_empty());
+}

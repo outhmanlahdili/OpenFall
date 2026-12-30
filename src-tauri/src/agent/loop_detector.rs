@@ -26,7 +26,7 @@ impl Page {
             .iter()
             .filter(|e| e.bounds[1] < 930 && (!e.name.is_empty() || matches!(e.role.as_str(), "edit" | "combo_box")))
             .map(|e| {
-                let value = if matches!(e.role.as_str(), "edit" | "combo_box") {
+                let value = if matches!(e.role.as_str(), "edit" | "combo_box" | "checkbox" | "radio_button" | "slider") {
                     e.value.clone().unwrap_or_default()
                 } else {
                     String::new()
@@ -59,7 +59,8 @@ impl Page {
 const XY_BUCKET_SIZE: u32 = 25;
 
 /// Quantizes `click_xy` / `double_click_xy` / `right_click_xy` to a 25-unit grid
-/// so jittery clicks around the same dead target are detected as repeats.
+/// so jittery clicks around the same dead target are detected as repeats, and
+/// buckets `wait` so varying durations cannot stall forever on unchanged screens.
 fn action_bucket_signature(action: &AgentAction) -> String {
     match action {
         AgentAction::ClickXy { x, y } => {
@@ -71,8 +72,32 @@ fn action_bucket_signature(action: &AgentAction) -> String {
         AgentAction::RightClickXy { x, y } => {
             format!("right_click_xy:{},{}", x / XY_BUCKET_SIZE, y / XY_BUCKET_SIZE)
         }
+        AgentAction::Wait { .. } => "wait".to_string(),
         _ => action.signature(),
     }
+}
+
+fn canonical_app_launch_key(name: &str) -> String {
+    match crate::input::resolve_app_target(name) {
+        Ok((program, args)) if args.is_empty() => format!("app:{}", program.to_ascii_lowercase()),
+        Ok((program, args)) => {
+            format!("app:{}:{}", program.to_ascii_lowercase(), args.join("|").to_ascii_lowercase())
+        }
+        Err(_) => format!("app:{}", name.trim().to_ascii_lowercase()),
+    }
+}
+
+fn contains_word_ci(haystack: &str, needle: &str) -> bool {
+    let needle = needle.trim();
+    if needle.is_empty() {
+        return false;
+    }
+    if needle.contains(|c: char| !c.is_alphanumeric()) {
+        return haystack.to_ascii_lowercase().contains(&needle.to_ascii_lowercase());
+    }
+    haystack
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|tok| tok.eq_ignore_ascii_case(needle))
 }
 
 /// Tracks a rolling history of `(action_signature, screen_changed)` pairs and
@@ -154,14 +179,15 @@ impl LoopDetector {
         let fg = foreground_title.trim().to_ascii_lowercase();
         match action {
             AgentAction::OpenApp { name } => {
-                let key = format!("app:{}", name.trim().to_ascii_lowercase());
+                let key = canonical_app_launch_key(name);
                 let count = self
                     .launched_targets
                     .iter()
                     .find(|(k, _)| k == &key)
                     .map_or(0, |(_, c)| *c);
                 let target = name.trim().to_ascii_lowercase();
-                count >= 2 || (count >= 1 && !target.is_empty() && fg.contains(&target))
+                let target_stem = target.strip_suffix(".exe").unwrap_or(&target);
+                count >= 2 || (count >= 1 && contains_word_ci(&fg, target_stem))
             }
             AgentAction::OpenUrl { url } => {
                 let key = format!("url:{}", url.trim().to_ascii_lowercase());
@@ -221,7 +247,7 @@ impl LoopDetector {
         // Record launches and exact text entries so duplicate submissions/launches are blocked.
         match action {
             AgentAction::OpenApp { name } => {
-                let key = format!("app:{}", name.trim().to_ascii_lowercase());
+                let key = canonical_app_launch_key(name);
                 if let Some((_, c)) = self.launched_targets.iter_mut().find(|(k, _)| k == &key) {
                     *c += 1;
                 } else {
@@ -269,14 +295,15 @@ impl LoopDetector {
         let title_matches_goal = {
             let title_lower = after.foreground_title.to_ascii_lowercase();
             let before_title_lower = before.foreground_title.to_ascii_lowercase();
+            let goal_lower = goal.to_ascii_lowercase();
             title_lower != before_title_lower
-                && goal.split(|c: char| !c.is_alphanumeric()).any(|word| {
+                && goal_lower.split(|c: char| !c.is_alphanumeric()).any(|word| {
                     word.len() >= 3
                         && !matches!(
                             word,
                             "the" | "open" | "and" | "settings" | "windows" | "find" | "show" | "for"
                         )
-                        && title_lower.contains(word)
+                        && contains_word_ci(&title_lower, word)
                 })
         };
         let typed_progress = matches!(action, AgentAction::TypeText { .. }) && (after.changed || !same_as_before);
@@ -395,7 +422,7 @@ impl LoopDetector {
                 if *changed {
                     break;
                 }
-                if !sig.starts_with("wait:") {
+                if !sig.starts_with("wait") {
                     unchanged_non_waits += 1;
                     if unchanged_non_waits >= STALL_NO_CHANGE_THRESHOLD {
                         return true;
@@ -827,5 +854,79 @@ mod tests {
         );
         assert_eq!(detector.stalled_clicks, 0);
         assert_eq!(detector.unrelated_navs, 0);
+    }
+
+    #[test]
+    fn canonicalizes_app_launch_aliases_and_uses_word_boundaries() {
+        let mut detector = LoopDetector::new();
+        let desktop = ObservedScreen {
+            width: 1920,
+            height: 1080,
+            jpeg_base64: String::new(),
+            changed: true,
+            foreground_title: "Desktop".into(),
+            elements: vec![],
+        };
+        let encoder = ObservedScreen {
+            foreground_title: "Encoder Utility".into(),
+            ..desktop.clone()
+        };
+        // Launching "code" should not match substring "Encoder".
+        detector.observe_transition(
+            &AgentAction::OpenApp { name: "code".into() },
+            "open code",
+            &desktop,
+            &encoder,
+        );
+        assert!(!detector.would_repeat_launch(&AgentAction::OpenApp { name: "code".into() }, "Encoder Utility"));
+
+        // Aliases for Chrome share the same launch counter.
+        let chrome = ObservedScreen {
+            foreground_title: "New Tab - Google Chrome".into(),
+            ..desktop.clone()
+        };
+        detector.observe_transition(
+            &AgentAction::OpenApp { name: "google chrome".into() },
+            "open chrome",
+            &desktop,
+            &chrome,
+        );
+        assert!(detector.would_repeat_launch(&AgentAction::OpenApp { name: "chrome.exe".into() }, "New Tab - Google Chrome"));
+    }
+
+    #[test]
+    fn detects_repeated_waits_with_varying_durations() {
+        let mut detector = LoopDetector::new();
+        assert!(detector.record_and_check(&AgentAction::Wait { ms: 200 }, false).is_none());
+        assert!(detector.record_and_check(&AgentAction::Wait { ms: 500 }, false).is_none());
+        let hint = detector
+            .record_and_check(&AgentAction::Wait { ms: 1000 }, false)
+            .expect("varying unchanged waits should trigger repeat hint");
+        assert!(hint.contains("wait"));
+        assert!(detector.would_repeat_without_progress(&AgentAction::Wait { ms: 1500 }));
+    }
+
+    #[test]
+    fn mixed_case_goal_title_change_credits_progress() {
+        let mut detector = LoopDetector::new();
+        let before = ObservedScreen {
+            width: 1920,
+            height: 1080,
+            jpeg_base64: String::new(),
+            changed: true,
+            foreground_title: "Desktop".into(),
+            elements: vec![],
+        };
+        let after = ObservedScreen {
+            foreground_title: "Untitled - Notepad".into(),
+            ..before.clone()
+        };
+        detector.observe_transition(
+            &AgentAction::ClickElement { id: 1 },
+            "Open Notepad",
+            &before,
+            &after,
+        );
+        assert_eq!(detector.stalled_clicks, 0);
     }
 }

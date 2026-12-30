@@ -1,6 +1,6 @@
 use super::{
-    build_raw_capture_prescaled, current_timestamp_ms, target_dimensions, CapturedFrame,
-    RawScreenCapture,
+    build_raw_capture_prescaled, current_timestamp_ms, target_dimensions, zero_sensitive_bytes,
+    CapturedFrame, RawScreenCapture,
 };
 use std::mem::size_of;
 use std::sync::Once;
@@ -261,7 +261,7 @@ pub(crate) fn capture_agent_screen(
 
     let foreground_title = foreground_window_title();
     let timestamp_ms = current_timestamp_ms();
-    build_raw_capture_prescaled(
+    let raw = build_raw_capture_prescaled(
         &bgra,
         width,
         height,
@@ -271,7 +271,9 @@ pub(crate) fn capture_agent_screen(
         diff_threshold,
         foreground_title,
         timestamp_ms,
-    )
+    );
+    zero_sensitive_bytes(&mut bgra);
+    raw
 }
 
 pub(crate) fn capture_screen(
