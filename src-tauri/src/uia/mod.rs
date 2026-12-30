@@ -93,7 +93,7 @@ pub fn is_compatible_target(
 ) -> bool {
     let exp_name = expected.name.trim();
     let cur_name = current.name.trim();
-    if !exp_name.eq_ignore_ascii_case(cur_name) {
+    if !exp_name.eq_ignore_ascii_case(cur_name) || (matches!(expected.role.as_str(), "edit" | "combo_box") && expected.value != current.value) {
         return false;
     }
 
@@ -372,6 +372,9 @@ mod tests {
 
     #[test]
     fn compatible_target_handles_wrappers_hover_drift_and_rejects_mismatch() {
+        let original = make_el(1, "edit", "", Some("first"), [100,100,200,150]);
+        let changed = make_el(1, "edit", "", Some("second"), original.bounds);
+        assert!(!is_compatible_target(&original, &changed, 150, 125));
         let expected = make_el(4, "button", "Advanced display", None, [220, 400, 760, 460]);
         // WinUI/browser wrapper role equivalence + minor scroll drift + hover value churn
         let wrapped = make_el(9, "hyperlink", "advanced display", Some("focused"), [224, 406, 764, 466]);
@@ -392,6 +395,13 @@ mod tests {
 
     #[test]
     fn normalizes_rects_across_dpi_and_negative_monitor_offsets() {
+        for scale in [100, 125, 150, 200] {
+            let (w, h) = (16 * scale, 12 * scale);
+            assert_eq!(
+                normalize_rect(w / 4, h / 4, w / 2, h / 2, w as u32, h as u32),
+                Some([250, 250, 500, 500])
+            );
+        }
         // 150% DPI 2560x1600 monitor
         assert_eq!(normalize_rect(1280, 800, 1920, 1200, 2560, 1600), Some([500, 500, 750, 750]));
         // 200% DPI 3840x2160 monitor

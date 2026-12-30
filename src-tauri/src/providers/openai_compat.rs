@@ -42,6 +42,18 @@ pub(crate) fn validate_base_url(base_url: &str) -> Result<reqwest::Url, String> 
     Ok(url)
 }
 
+pub(crate) fn validate_endpoint(base_url: &str, has_key: bool) -> Result<(), String> {
+    let url = validate_base_url(base_url)?;
+    let local = url.host_str().is_some_and(|host| {
+        host == "localhost" || host.trim_matches(['[', ']']).parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+    });
+    if url.scheme() != "https" && !(url.scheme() == "http" && (local || !has_key)) {
+        return Err("Use HTTPS for remote providers with API keys. HTTP with a key is limited to localhost.".into());
+    }
+    Ok(())
+}
+
 impl OpenAiCompatProvider {
     pub fn new(
         base_url: impl Into<String>,
@@ -60,14 +72,7 @@ impl OpenAiCompatProvider {
             .map(|k| k.trim().to_string())
             .filter(|k| !k.is_empty());
 
-        let url = validate_base_url(&base_url)?;
-        let local = url.host_str().is_some_and(|host| {
-            host == "localhost" || host.trim_matches(['[', ']']).parse::<std::net::IpAddr>()
-                .is_ok_and(|ip| ip.is_loopback())
-        });
-        if url.scheme() != "https" && !(url.scheme() == "http" && (local || api_key.is_none())) {
-            return Err("Use HTTPS for remote providers with API keys. HTTP with a key is limited to localhost.".into());
-        }
+        validate_endpoint(&base_url, api_key.is_some())?;
 
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())

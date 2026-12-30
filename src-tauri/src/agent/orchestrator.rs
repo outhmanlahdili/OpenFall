@@ -88,8 +88,8 @@ pub struct AgentOrchestrator {
     history: Mutex<Vec<StepRecord>>,
     running: AtomicBool,
     paused: AtomicBool,
-    needs_refresh: AtomicBool,
-    stop_requested: AtomicBool,
+    needs_refresh: Arc<AtomicBool>,
+    stop_requested: Arc<AtomicBool>,
     resume_notify: Notify,
     pending_confirm: Mutex<Option<(String, oneshot::Sender<ConfirmDecision>)>>,
     confirm_counter: AtomicU64,
@@ -108,8 +108,8 @@ impl AgentOrchestrator {
             history: Mutex::new(Vec::new()),
             running: AtomicBool::new(false),
             paused: AtomicBool::new(false),
-            needs_refresh: AtomicBool::new(false),
-            stop_requested: AtomicBool::new(false),
+            needs_refresh: Arc::new(AtomicBool::new(false)),
+            stop_requested: Arc::new(AtomicBool::new(false)),
             resume_notify: Notify::new(),
             pending_confirm: Mutex::new(None),
             confirm_counter: AtomicU64::new(1),
@@ -516,7 +516,14 @@ impl AgentOrchestrator {
                 st.last_action = action_display.clone();
             });
 
-            let execution = execute_blocking(&env, &action, &observed.elements, speed_percent).await;
+            let execution = execute_blocking(
+                self, &env, &action, &observed.elements, speed_percent,
+            ).await;
+            if execution.as_ref().is_err_and(|err| err == DISPATCH_CANCELLED)
+                && self.needs_refresh.load(Ordering::SeqCst)
+            {
+                continue;
+            }
             if execution.is_err() && self.should_abort(env.as_ref()) {
                 return Ok(self.finish_aborted(env.as_ref()));
             }
@@ -763,7 +770,10 @@ async fn observe_blocking(env: &Arc<dyn AgentEnvironment>) -> Result<ObservedScr
         .map_err(|e| format!("Observation worker failed: {e}"))?
 }
 
+const DISPATCH_CANCELLED: &str = "Action cancelled before dispatch.";
+
 async fn execute_blocking(
+    control: &AgentOrchestrator,
     env: &Arc<dyn AgentEnvironment>,
     action: &AgentAction,
     elements: &[UiElement],
@@ -771,8 +781,19 @@ async fn execute_blocking(
 ) -> Result<Option<(i32, i32)>, String> {
     let env = Arc::clone(env);
     let action = action.clone();
-    let elements = elements.to_vec();
-    tokio::task::spawn_blocking(move || env.execute(&action, &elements, speed_percent))
+    let elements = if matches!(action, AgentAction::ClickElement { .. }) {
+        elements.to_vec()
+    } else {
+        Vec::new()
+    };
+    let refresh = control.needs_refresh.clone();
+    let stopped = control.stop_requested.clone();
+    tokio::task::spawn_blocking(move || {
+        if stopped.load(Ordering::SeqCst) || env.is_aborted() || refresh.load(Ordering::SeqCst) {
+            return Err(DISPATCH_CANCELLED.into());
+        }
+        env.execute(&action, &elements, speed_percent)
+    })
         .await
         .map_err(|e| format!("Execution worker failed: {e}"))?
 }
@@ -851,7 +872,7 @@ fn goal_visibly_satisfied(goal: &str, screen: &ObservedScreen) -> Option<String>
     let extract_keywords = |s: &str| -> Vec<String> {
         s.split(|c: char| !c.is_alphanumeric())
             .filter(|w| {
-                w.len() >= 3
+                (w.len() >= 3 || w.chars().any(|c| c.is_ascii_digit()))
                     && !matches!(
                         *w,
                         "the" | "and" | "for" | "windows" | "page" | "section" | "panel"
@@ -872,40 +893,20 @@ fn goal_visibly_satisfied(goal: &str, screen: &ObservedScreen) -> Option<String>
         return None;
     }
 
-    let is_content_control = |el: &UiElement| {
-        el.bounds[1] < 930
-            && !el.name.trim().is_empty()
-            && matches!(
-                el.role.as_str(),
-                "heading"
-                    | "button"
-                    | "combo_box"
-                    | "slider"
-                    | "checkbox"
-                    | "radio_button"
-                    | "hyperlink"
-                    | "list_item"
-                    | "tree_item"
-                    | "edit"
-                    | "text_button"
-                    | "tab_item"
-            )
+    let contains_word = |text: &str, word: &str| {
+        text.split(|c: char| !c.is_alphanumeric()).any(|token| token.eq_ignore_ascii_case(word))
     };
-
     let control_matches_all = |words: &[String], max_top: u32| -> bool {
         if words.is_empty() {
             return true;
         }
-        let haystacks: Vec<String> = screen
-            .elements
-            .iter()
-            .filter(|el| is_content_control(el) && el.bounds[1] < max_top)
-            .map(|el| el.name.to_ascii_lowercase())
-            .collect();
-        words.iter().all(|kw| {
-            title_lower.contains(kw)
-                || haystacks.iter().any(|name| name.contains(kw))
-        })
+        // One source must establish the container. Background tabs and
+        // navigation buttons are destinations, not evidence of arrival.
+        words.iter().all(|kw| contains_word(&title_lower, kw))
+            || screen.elements.iter().any(|el| {
+                el.role == "heading" && el.bounds[1] < max_top
+                    && words.iter().all(|kw| contains_word(&el.name, kw))
+            })
     };
 
     if let Some(container) = container_clause {
@@ -917,6 +918,10 @@ fn goal_visibly_satisfied(goal: &str, screen: &ObservedScreen) -> Option<String>
     }
 
     // Ignore generic container words when verifying target controls in content area.
+    let wants_settings = target_words.iter().any(|w| w == "settings" || w == "setting");
+    if wants_settings && !contains_word(&title_lower, "settings") {
+        return None;
+    }
     let specific_target: Vec<String> = target_words
         .into_iter()
         .filter(|w| w != "settings" && w != "setting")
@@ -928,7 +933,7 @@ fn goal_visibly_satisfied(goal: &str, screen: &ObservedScreen) -> Option<String>
             .then(|| format!("Opened {}.", screen.foreground_title.trim()));
     }
 
-    let title_hits_all = specific_target.iter().all(|kw| title_lower.contains(kw));
+    let title_hits_all = specific_target.iter().all(|kw| contains_word(&title_lower, kw));
     if title_hits_all {
         return Some(format!(
             "{} is already open and active.",
@@ -943,32 +948,12 @@ fn goal_visibly_satisfied(goal: &str, screen: &ObservedScreen) -> Option<String>
         (title_lower == "settings" || container_clause.is_some())
             && (el.bounds[0] < 180 || el.role == "tree_item")
     };
-    let has_content_match = screen.elements.iter().any(|el| {
-        if !is_content_control(el) || is_sidebar_nav(el) {
-            return false;
-        }
-        let name = el.name.to_ascii_lowercase();
-        specific_target.iter().all(|kw| name.contains(kw))
-    });
-    if has_content_match {
-        // For container subpages, also require a non-navigation control (not just a link/row)
-        // when the goal names a container such as Settings or File Explorer.
-        let non_link_match = screen.elements.iter().any(|el| {
-            is_content_control(el)
-                && !is_sidebar_nav(el)
-                && el.role != "hyperlink"
-                && el.role != "list_item"
-                && specific_target
-                    .iter()
-                    .all(|kw| el.name.to_ascii_lowercase().contains(kw))
-        });
-        if non_link_match || container_clause.is_none() {
-            return Some(format!(
-                "Verified '{}' is visible in {}.",
-                target_clause,
-                screen.foreground_title.trim()
-            ));
-        }
+    if screen.elements.iter().any(|el| {
+        el.bounds[1] < 930 && !is_sidebar_nav(el)
+            && matches!(el.role.as_str(), "heading" | "combo_box" | "slider" | "checkbox" | "radio_button")
+            && specific_target.iter().all(|kw| contains_word(&el.name, kw))
+    }) {
+        return Some(format!("Verified '{}' is visible in {}.", target_clause, screen.foreground_title.trim()));
     }
 
     None
@@ -1247,10 +1232,39 @@ mod tests {
         )
         .is_some());
 
+        screen.foreground_title = "Home - File Explorer".into();
+        for role in ["list_item", "button", "hyperlink", "tab_item", "edit"] {
+            screen.elements[0].name = "Downloads".into();
+            screen.elements[0].role = role.into();
+            assert!(goal_visibly_satisfied("open downloads", &screen).is_none());
+        }
+        screen.foreground_title = "Notepad++ backup - Chrome".into();
+        assert!(goal_visibly_satisfied("open note", &screen).is_none());
+        screen.foreground_title = "Profile 1 - Chrome".into();
+        assert!(goal_visibly_satisfied("open profile 2", &screen).is_none());
+        assert!(goal_visibly_satisfied("open chrome settings", &screen).is_none());
+
         // Already-open app/folder matched by foreground title
         let mut explorer = MockEnv::new().observe().unwrap();
         explorer.foreground_title = "Downloads - File Explorer".into();
         assert!(goal_visibly_satisfied("open downloads", &explorer).is_some());
+    }
+
+    #[tokio::test]
+    async fn queued_input_respects_pause_resume_stop_and_takeover() {
+        let control = AgentOrchestrator::new();
+        let mock = Arc::new(MockEnv::new());
+        let env: Arc<dyn AgentEnvironment> = mock.clone();
+        let action = AgentAction::PressKey { key: "enter".into() };
+        control.pause();
+        control.resume();
+        assert!(execute_blocking(&control, &env, &action, &[], 70).await.is_err());
+        control.needs_refresh.store(false, Ordering::SeqCst);
+        control.stop();
+        assert!(execute_blocking(&control, &env, &action, &[], 70).await.is_err());
+        mock.set_aborted("mouse_takeover");
+        assert!(execute_blocking(&AgentOrchestrator::new(), &env, &action, &[], 70).await.is_err());
+        assert!(mock.executed.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

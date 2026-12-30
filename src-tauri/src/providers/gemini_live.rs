@@ -49,9 +49,7 @@ Anti-hallucination & completion rules:
 struct LiveSession {
     ws: WsStream,
     pending_tool_call: Option<(String, String)>,
-    active_goal: Option<String>,
     turns_used: u32,
-    force_reset_after_turn: bool,
 }
 
 const MAX_REUSED_TURNS: u32 = 25;
@@ -62,22 +60,8 @@ fn should_reset_session_for_turn(
     is_new_task: bool,
     has_pending_tool: bool,
     turns_used: u32,
-    active_goal: Option<&str>,
-    goal: &str,
-    force_reset_after_turn: bool,
 ) -> bool {
-    if force_reset_after_turn || turns_used >= MAX_REUSED_TURNS {
-        return true;
-    }
-    if is_new_task {
-        if has_pending_tool {
-            return true;
-        }
-        if active_goal.is_some_and(|prev| !prev.eq_ignore_ascii_case(goal.trim())) {
-            return true;
-        }
-    }
-    false
+    turns_used >= MAX_REUSED_TURNS || (is_new_task && (has_pending_tool || turns_used > 0))
 }
 
 /// Configuration for the Gemini Live API bidirectional WebSocket endpoint.
@@ -722,6 +706,23 @@ fn tool_calls(msg: &Value) -> impl Iterator<Item = &Value> {
     calls.chain(parts)
 }
 
+fn stale_server_error(error: &Value) -> &'static str {
+    if is_quota_error(&error.to_string()) {
+        "Gemini Live rate limit reached"
+    } else {
+        "Discarding Gemini Live session after server error"
+    }
+}
+
+fn single_tool_call(msg: &Value) -> Result<Option<&Value>, String> {
+    let mut calls = tool_calls(msg);
+    let first = calls.next();
+    if calls.next().is_some() {
+        return Err("Failed to parse valid AgentAction JSON: multiple Live tool calls".into());
+    }
+    Ok(first)
+}
+
 fn message_has_audio(msg: &Value) -> bool {
     msg.get("serverContent")
         .and_then(|sc| sc.get("modelTurn"))
@@ -867,16 +868,15 @@ impl GeminiLiveProvider {
             })?;
 
         let setup_payload = self.config.build_live_agent_setup_payload().to_string();
-        ws.send(Message::Text(setup_payload.into()))
-            .await
-            .map_err(|e| {
-                format!(
-                    "Failed to send Gemini Live setup frame: {}",
-                    redact_secret(&e.to_string(), &self.api_key)
-                )
-            })?;
-
         timeout(SETUP_TIMEOUT, async {
+            ws.send(Message::Text(setup_payload.into()))
+                .await
+                .map_err(|e| {
+                    format!(
+                        "Failed to send Gemini Live setup frame: {}",
+                        redact_secret(&e.to_string(), &self.api_key)
+                    )
+                })?;
             while let Some(item) = ws.next().await {
                 let msg = item.map_err(|e| {
                     format!(
@@ -889,9 +889,7 @@ impl GeminiLiveProvider {
                         return Ok(LiveSession {
                             ws,
                             pending_tool_call: None,
-                            active_goal: None,
                             turns_used: 0,
-                            force_reset_after_turn: false,
                         });
                     }
                     if let Some(err) = json.get("error") {
@@ -914,31 +912,30 @@ impl GeminiLiveProvider {
         text_frame: &Value,
         api_key: &str,
     ) -> Result<TurnResult, String> {
-        if let Some(frame) = media_frame {
+        timeout(TURN_TIMEOUT, async {
+            if let Some(frame) = media_frame {
+                session
+                    .ws
+                    .send(Message::Text(frame.to_string().into()))
+                    .await
+                    .map_err(|e| {
+                        format!(
+                            "Failed to send Gemini Live screen frame: {}",
+                            redact_secret(&e.to_string(), api_key)
+                        )
+                    })?;
+            }
+
             session
                 .ws
-                .send(Message::Text(frame.to_string().into()))
+                .send(Message::Text(text_frame.to_string().into()))
                 .await
                 .map_err(|e| {
                     format!(
-                        "Failed to send Gemini Live screen frame: {}",
+                        "Failed to send Gemini Live turn: {}",
                         redact_secret(&e.to_string(), api_key)
                     )
                 })?;
-        }
-
-        session
-            .ws
-            .send(Message::Text(text_frame.to_string().into()))
-            .await
-            .map_err(|e| {
-                format!(
-                    "Failed to send Gemini Live turn: {}",
-                    redact_secret(&e.to_string(), api_key)
-                )
-            })?;
-
-        timeout(TURN_TIMEOUT, async {
             let mut output = String::new();
             let mut saw_audio = false;
             let mut frame_keys = BTreeSet::new();
@@ -960,15 +957,9 @@ impl GeminiLiveProvider {
                             redact_secret(&err.to_string(), api_key)
                         ));
                     }
-                    let mut calls = tool_calls(&json);
-                    if let Some(call) = calls.next() {
-                        let extra_calls = calls.next().is_some();
+                    if let Some(call) = single_tool_call(&json)? {
                         let (id, name, args) = parse_function_call_obj(call)
                             .ok_or("Failed to parse valid AgentAction JSON: invalid Live tool call")?;
-                        if extra_calls {
-                            warn!("Gemini Live returned multiple tool calls in one message; executing the first and resetting session after turn.");
-                            session.force_reset_after_turn = true;
-                        }
                         session.pending_tool_call = Some((id, name.clone()));
                         return Ok(TurnResult::ToolCall { name, args });
                     }
@@ -1012,8 +1003,8 @@ impl GeminiLiveProvider {
                         if tool_calls(&json).next().is_some() {
                             return Err("Discarding Gemini Live session with stale toolCall".into());
                         }
-                        if json.get("error").is_some() {
-                            return Err("Discarding Gemini Live session after server error".into());
+                        if let Some(error) = json.get("error") {
+                            return Err(stale_server_error(error).into());
                         }
                     }
                 }
@@ -1029,16 +1020,12 @@ impl GeminiLiveProvider {
     ) -> Result<TurnResult, String> {
         let mut guard = self.session.lock().await;
         let is_new_task = req.history.is_empty();
-        let goal = req.goal.trim();
         let mut session = match guard.take() {
             Some(mut existing) => {
                 let reset = should_reset_session_for_turn(
                     is_new_task,
                     existing.pending_tool_call.is_some(),
                     existing.turns_used,
-                    existing.active_goal.as_deref(),
-                    goal,
-                    existing.force_reset_after_turn,
                 );
                 if reset {
                     tracing::info!(
@@ -1048,16 +1035,16 @@ impl GeminiLiveProvider {
                         "Resetting Gemini Live session for clean grounding"
                     );
                     self.connect_and_setup().await?
-                } else if Self::drain_stale_frames(&mut existing, &self.api_key).await.is_err() {
-                    tracing::info!("Drained stale frame/toolCall; reconnecting Gemini Live");
-                    self.connect_and_setup().await?
                 } else {
-                    existing
+                    match Self::drain_stale_frames(&mut existing, &self.api_key).await {
+                        Ok(()) => existing,
+                        Err(err) if is_quota_error(&err) => return Err(err),
+                        Err(_) => self.connect_and_setup().await?,
+                    }
                 }
             }
             None => self.connect_and_setup().await?,
         };
-        session.active_goal = Some(goal.to_string());
         tracing::info!(
             turns_used = session.turns_used,
             reused = session.turns_used > 0,
@@ -1094,7 +1081,6 @@ impl GeminiLiveProvider {
             Err(_) => {
                 tracing::info!("Reconnecting Gemini Live");
                 session = self.connect_and_setup().await?;
-                session.active_goal = Some(goal.to_string());
                 let media = (!req.screenshot_base64.is_empty())
                     .then(|| self.config.build_realtime_image_frame(req.screenshot_base64));
                 let text = self.config.build_client_text_frame(prompt, true);
@@ -1150,17 +1136,13 @@ impl VisionProvider for GeminiLiveProvider {
         Box::pin(async move {
             let mut guard = self.session.lock().await;
             let should_drop = guard.as_ref().is_some_and(|s| {
-                aborted
-                    || s.force_reset_after_turn
-                    || s.pending_tool_call.is_some()
-                    || s.turns_used >= MAX_REUSED_TURNS
+                // A used socket retains conversation and screenshots on the server,
+                // even when the last response was text with no pending tool.
+                aborted || should_reset_session_for_turn(true, s.pending_tool_call.is_some(), s.turns_used)
             });
             if should_drop {
                 tracing::info!(aborted, "Closing Gemini Live session on task end");
                 let _ = guard.take();
-            } else if let Some(s) = guard.as_mut() {
-                // Keep a healthy idle session (e.g. from Test Connection), clearing its goal.
-                s.active_goal = None;
             }
         })
     }
@@ -1416,9 +1398,19 @@ mod tests {
     }
 
     #[test]
+    fn draining_preserves_quota_without_echoing_server_data() {
+        let err = stale_server_error(&json!({"code": 429, "message": "secret"}));
+        assert!(is_quota_error(err));
+        assert!(!err.contains("secret"));
+        assert!(!is_quota_error(stale_server_error(&json!({"code": 500}))));
+    }
+
+    #[test]
     fn extracts_tool_calls_from_all_three_wire_locations() {
         let multiple = json!({"toolCall": {"functionCalls": [{"name":"done"}, {"name":"click_xy"}]}});
-        assert_eq!(tool_calls(&multiple).count(), 2);
+        assert!(single_tool_call(&multiple).is_err());
+        assert!(single_tool_call(&json!({"toolCall":{"functionCalls":[{}]},
+            "serverContent":{"modelTurn":{"parts":[{"functionCall":{}}]}}})).is_err());
         let top_level = json!({
             "toolCall": {
                 "functionCalls": [
@@ -1466,19 +1458,12 @@ mod tests {
     }
 
     #[test]
-    fn resets_live_session_on_stale_pending_tool_goal_change_or_turn_cap() {
-        // New task with leftover pending tool call must reset
-        assert!(should_reset_session_for_turn(true, true, 1, Some("old"), "new", false));
-        // New task with different goal must reset
-        assert!(should_reset_session_for_turn(true, false, 1, Some("open chrome"), "open notepad", false));
-        // Same goal mid-task with healthy count reuses session
-        assert!(!should_reset_session_for_turn(false, true, 2, Some("open notepad"), "open notepad", false));
-        // Fresh idle session (no goal yet, e.g. from test_connection) reuses session
-        assert!(!should_reset_session_for_turn(true, false, 0, None, "open notepad", false));
-        // Exceeding max reused turns always resets
-        assert!(should_reset_session_for_turn(false, false, MAX_REUSED_TURNS, Some("a"), "a", false));
-        // Multi-call recovery flag forces reset even mid-task on same goal
-        assert!(should_reset_session_for_turn(false, true, 1, Some("a"), "a", true));
+    fn live_session_is_reused_only_within_a_task_or_after_an_idle_probe() {
+        assert!(should_reset_session_for_turn(true, true, 0));
+        assert!(should_reset_session_for_turn(true, false, 1));
+        assert!(!should_reset_session_for_turn(false, true, 2));
+        assert!(!should_reset_session_for_turn(true, false, 0));
+        assert!(should_reset_session_for_turn(false, false, MAX_REUSED_TURNS));
     }
 
     #[test]

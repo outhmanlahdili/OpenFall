@@ -92,12 +92,9 @@ export const useAgentStore = create<AgentStoreState>((set, get) => ({
     }),
 
   clearSteps: async () => {
-    set({ steps: [] });
-    try {
-      await resetAgentHistory();
-    } catch {
-      // Keep UI trace cleared even if backend reset fails
-    }
+    const previous = get().steps;
+    await resetAgentHistory();
+    set(({ steps }) => ({ steps: steps.filter((step) => !previous.includes(step)) }));
   },
 
   setPendingConfirm: (pendingConfirm) => set({ pendingConfirm }),
@@ -111,19 +108,20 @@ export const useAgentStore = create<AgentStoreState>((set, get) => ({
     set((state) => ({ dismissedError: state.status.error_message ?? null })),
 
   hydrate: async () => {
+    const before = get();
     const [statusResult, settingsResult, presetsResult] = await Promise.allSettled([
       getAgentStatus(),
       getSettings(),
       listProviderPresets(),
     ]);
 
-    if (statusResult.status === "fulfilled") {
+    if (get().status === before.status && statusResult.status === "fulfilled") {
       get().setStatus(statusResult.value);
     }
-    if (settingsResult.status === "fulfilled") {
+    if (get().settings === before.settings && settingsResult.status === "fulfilled") {
       set({ settings: settingsResult.value });
     }
-    if (presetsResult.status === "fulfilled" && presetsResult.value.length > 0) {
+    if (get().presets === before.presets && presetsResult.status === "fulfilled" && presetsResult.value.length > 0) {
       set({ presets: presetsResult.value });
     }
   },

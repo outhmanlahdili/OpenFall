@@ -52,6 +52,7 @@ struct VoiceStatePayload {
 pub struct AppState {
     settings_store: SettingsStore,
     orchestrator: Arc<AgentOrchestrator>,
+    task_slot: Arc<tokio::sync::Mutex<()>>,
     watchdog: SafetyWatchdog,
     voice: VoiceController,
     prev_sample: Arc<Mutex<Option<Vec<u8>>>>,
@@ -410,7 +411,7 @@ impl AgentEnvironment for WindowsAgentEnv {
                 input::open_app(name)?;
                 uia::invalidate_taskbar_cache();
                 self.settle(view.0, 900, 140);
-                if capture::foreground_id() != view.0 && input::maximize_foreground_if_resizable() {
+                if !self.is_aborted() && capture::foreground_id() != view.0 && input::maximize_foreground_if_resizable() {
                     std::thread::sleep(Duration::from_millis(90));
                 }
                 Ok(None)
@@ -649,7 +650,6 @@ async fn finish_voice_recording_internal(app: &AppHandle) -> Result<String, Stri
         }
         VoiceIntent::Pause => state.orchestrator.pause(),
         VoiceIntent::Resume => {
-            state.watchdog.reset_abort();
             state.orchestrator.resume();
         }
         VoiceIntent::NewTask(_) | VoiceIntent::Steer(_) => {}
@@ -787,6 +787,10 @@ async fn test_provider_connection(
     provider.test_connection().await
 }
 
+fn reserve_task(slot: &Arc<tokio::sync::Mutex<()>>) -> Result<tokio::sync::OwnedMutexGuard<()>, String> {
+    slot.clone().try_lock_owned().map_err(|_| "A task is already running. Stop it first.".into())
+}
+
 #[tauri::command]
 async fn start_task(
     prompt: String,
@@ -797,9 +801,9 @@ async fn start_task(
     if trimmed.is_empty() {
         return Err("Prompt cannot be empty.".into());
     }
-    if state.orchestrator.is_running() {
-        return Err("A task is already running. Stop it first.".into());
-    }
+    // Reserve before resolving credentials or resetting the shared watchdog.
+    let task_slot = reserve_task(&state.task_slot)?;
+    state.watchdog.reset_abort();
 
     let settings = state.settings_store.load();
     let preset = find_preset(&settings.active_provider_id)?;
@@ -822,7 +826,6 @@ async fn start_task(
         settings.active_model.clone()
     };
 
-    state.watchdog.reset_abort();
     if let Ok(mut guard) = state.prev_sample.lock() {
         *guard = None;
     }
@@ -842,6 +845,7 @@ async fn start_task(
     let max_steps = settings.max_steps;
 
     tokio::spawn(async move {
+        let _task_slot = task_slot;
         if let Err(err) = orchestrator
             .run_task(
                 trimmed,
@@ -870,7 +874,6 @@ fn pause_task(state: State<'_, AppState>) -> Result<(), String> {
 
 #[tauri::command]
 fn resume_task(state: State<'_, AppState>) -> Result<(), String> {
-    state.watchdog.reset_abort();
     state.orchestrator.resume();
     Ok(())
 }
@@ -932,9 +935,7 @@ fn open_settings_window(app: AppHandle) -> Result<(), String> {
 
 #[tauri::command]
 fn reset_agent_history(state: State<'_, AppState>) -> Result<(), String> {
-    if state.orchestrator.is_running() {
-        return Err("Stop the current task before clearing its history.".into());
-    }
+    let _slot = reserve_task(&state.task_slot)?;
     state.orchestrator.reset_history();
     Ok(())
 }
@@ -964,7 +965,6 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
                 if let Some(state) = app.try_state::<AppState>() {
                     if state.orchestrator.is_running() {
                         if state.orchestrator.status().phase == AgentPhase::Paused {
-                            state.watchdog.reset_abort();
                             state.orchestrator.resume();
                         } else {
                             state.orchestrator.pause();
@@ -1026,6 +1026,7 @@ pub fn run() {
     let state = AppState {
         settings_store,
         orchestrator: Arc::new(AgentOrchestrator::new()),
+        task_slot: Arc::default(),
         watchdog: watchdog.clone(),
         voice: VoiceController::new(),
         prev_sample: Arc::new(Mutex::new(None)),
@@ -1135,6 +1136,15 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::compute_non_overlapping_pill_pos;
+
+    #[test]
+    fn task_slot_excludes_duplicate_launches_before_worker_start() {
+        let slot = Default::default();
+        let first = super::reserve_task(&slot).unwrap();
+        assert!(super::reserve_task(&slot).is_err());
+        drop(first);
+        assert!(super::reserve_task(&slot).is_ok());
+    }
 
     #[test]
     fn pill_repositioning_stays_clear_across_quadrants_and_dpi() {

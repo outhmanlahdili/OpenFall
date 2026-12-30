@@ -424,26 +424,16 @@ pub fn resolve_chromium_profile_dir(local_state_json: &str, requested: &str) -> 
         })
         .collect();
 
-    // 1. Exact case-insensitive match
-    if let Some((dir_key, _)) = candidates
-        .iter()
-        .find(|(_, fields)| fields.iter().any(|f| f == &query))
-    {
-        return Some((*dir_key).to_string());
-    }
-    // 2. Substring match
-    if let Some((dir_key, _)) = candidates
-        .iter()
-        .find(|(_, fields)| fields.iter().any(|f| f.contains(&query) || (f.len() >= 4 && query.contains(f.as_str()))))
-    {
-        return Some((*dir_key).to_string());
-    }
-    // 3. Fuzzy token match (handles minor typos like "outhjman lahdili" -> "Outhman Lahdili")
-    if let Some((dir_key, _)) = candidates
-        .iter()
-        .find(|(_, fields)| fields.iter().any(|f| fuzzy_profile_matches(&query, f)))
-    {
-        return Some((*dir_key).to_string());
+    // A tie at the best matching tier must never choose an arbitrary account.
+    for tier in 0..3 {
+        let mut matches = candidates.iter().filter(|(_, fields)| fields.iter().any(|f| match tier {
+            0 => f == &query,
+            1 => f.contains(&query) || (f.len() >= 4 && query.contains(f.as_str())),
+            _ => fuzzy_profile_matches(&query, f),
+        }));
+        if let Some((key, _)) = matches.next() {
+            return matches.next().is_none().then(|| (*key).to_string());
+        }
     }
     None
 }
@@ -701,6 +691,13 @@ mod tests {
         assert!(resolve_app_target("app'x").is_err());
         assert!(resolve_app_target("app<in>out").is_err());
         assert!(resolve_app_target("app^x!").is_err());
+    }
+
+    #[test]
+    fn refuses_ambiguous_browser_accounts() {
+        let data = r#"{"profile":{"info_cache":{"Default":{"name":"Work A"},"Profile 1":{"name":"Work B"}}}}"#;
+        assert_eq!(resolve_chromium_profile_dir(data, "Work"), None);
+        assert_eq!(resolve_chromium_profile_dir(data, "Work B").as_deref(), Some("Profile 1"));
     }
 
     #[test]

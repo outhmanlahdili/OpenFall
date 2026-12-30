@@ -162,58 +162,23 @@ pub fn parse_action_json(raw: &str) -> Result<AgentAction, String> {
         return Err("Failed to parse valid AgentAction JSON: empty response".into());
     }
 
-    let mut actions = extract_json_objects(trimmed)
-        .into_iter()
-        .filter_map(|obj| serde_json::from_str::<AgentAction>(obj).ok());
-    match (actions.next(), actions.next()) {
-        (Some(action), None) => return validate_action(action),
-        (Some(_), Some(_)) => {
-            return Err(
-                "Failed to parse valid AgentAction JSON: multiple actions returned; expected exactly one action"
-                    .into(),
-            );
-        }
-        (None, _) => {}
+    // Count wrapped and direct objects together, including objects inside arrays.
+    #[derive(serde::Deserialize)]
+    struct Wrapped {
+        action: AgentAction,
     }
-
-    // Try unwrapping a single-element array `[{"type":...}]` or `{"action":{"type":...}}`.
-    let candidate_json = trimmed
-        .strip_prefix("```json")
-        .or_else(|| trimmed.strip_prefix("```"))
-        .and_then(|s| s.strip_suffix("```"))
-        .map(str::trim)
-        .unwrap_or(trimmed);
-
-    if let Ok(mut list) = serde_json::from_str::<Vec<AgentAction>>(candidate_json) {
-        if list.len() == 1 {
-            return validate_action(list.pop().expect("len checked == 1"));
-        }
-        if list.len() > 1 {
-            return Err(
-                "Failed to parse valid AgentAction JSON: multiple actions returned; expected exactly one action"
-                    .into(),
-            );
-        }
-    }
-
-    let mut wrapped_actions = Vec::new();
+    let mut found = None;
     for obj in extract_json_objects(trimmed) {
-        if let Ok(value) = serde_json::from_str::<serde_json::Value>(obj) {
-            if let Some(inner) = value.get("action") {
-                if let Ok(action) = serde_json::from_value::<AgentAction>(inner.clone()) {
-                    wrapped_actions.push(action);
-                }
+        let direct = serde_json::from_str::<AgentAction>(obj).ok();
+        let wrapped = serde_json::from_str::<Wrapped>(obj).ok().map(|w| w.action);
+        for action in direct.into_iter().chain(wrapped) {
+            if found.replace(action).is_some() {
+                return Err("Failed to parse valid AgentAction JSON: multiple actions returned; expected exactly one action".into());
             }
         }
     }
-    if wrapped_actions.len() == 1 {
-        return validate_action(wrapped_actions.remove(0));
-    }
-    if wrapped_actions.len() > 1 {
-        return Err(
-            "Failed to parse valid AgentAction JSON: multiple actions returned; expected exactly one action"
-                .into(),
-        );
+    if let Some(action) = found {
+        return validate_action(action);
     }
 
     Err("Failed to parse valid AgentAction JSON: no valid action JSON found".into())
@@ -296,6 +261,12 @@ mod tests {
 
     #[test]
     fn rejects_ambiguous_or_offscreen_actions() {
+        for raw in [
+            r#"[{"type":"press_key","key":"a"},{"action":{"type":"done","summary":"ok"}}]"#,
+            r#"{"type":"press_key","key":"a","action":{"type":"done","summary":"ok"}}"#,
+        ] {
+            assert!(parse_action_json(raw).unwrap_err().contains("multiple actions"));
+        }
         assert!(parse_action_json(r#"{"type":"done","summary":"  "}"#).is_err());
         assert!(parse_action_json(r#"{"type":"hotkey","keys":[]}"#).is_err());
         assert!(parse_action_json(r#"{"type":"click_xy","x":1200,"y":1}"#).is_err());

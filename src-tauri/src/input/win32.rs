@@ -408,16 +408,8 @@ fn resolve_profile_launch_args(program: &str, args: Vec<String>) -> (Vec<String>
         .map(|base| base.join(rel_state_path))
         .and_then(|path| fs::read_to_string(path).ok())
         .and_then(|json| super::resolve_chromium_profile_dir(&json, query));
-    match resolved_dir {
-        Some(dir_key) => {
-            tracing::info!(program, profile_dir = %dir_key, "Resolved Chromium profile directory");
-            (vec![format!("--profile-directory={dir_key}")], true)
-        }
-        None => {
-            tracing::warn!(program, query, "Chromium profile not found; opening browser normally");
-            (Vec::new(), true)
-        }
-    }
+    let args = resolved_dir.into_iter().map(|dir| format!("--profile-directory={dir}")).collect();
+    (args, true)
 }
 
 pub(crate) fn open_app(name: &str) -> Result<(), String> {
@@ -428,6 +420,10 @@ pub(crate) fn open_app(name: &str) -> Result<(), String> {
     }
 
     let (args, is_profile_launch) = resolve_profile_launch_args(&program, raw_args);
+
+    if is_profile_launch && args.is_empty() {
+        return Err("Browser profile missing or ambiguous. Specify its unique name or directory.".into());
+    }
 
     // 1. Prefer an explicit installed binary path spawned with no shell.
     if let Some(exe_path) = find_installed_app_exe(&program) {

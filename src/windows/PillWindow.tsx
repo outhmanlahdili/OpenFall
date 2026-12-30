@@ -478,7 +478,16 @@ export function PillWindow() {
       {/* Collapsible action trace drawer */}
       {traceOpen && !pendingConfirm && (
         <div className="w-full max-w-[464px]">
-          <TraceDrawer running={running} steps={steps} onClear={() => void clearSteps()} />
+          <TraceDrawer
+            running={running}
+            steps={steps}
+            onClear={() => {
+              setLocalError(null);
+              void clearSteps().catch((err) =>
+                setLocalError(err instanceof Error ? err.message : String(err))
+              );
+            }}
+          />
         </div>
       )}
     </div>

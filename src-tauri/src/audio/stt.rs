@@ -101,15 +101,16 @@ struct GeminiPart {
 /// Async HTTP client for speech-to-text transcription across Whisper-compatible and Gemini endpoints.
 #[derive(Clone)]
 pub struct SttClient {
-    client: reqwest::Client,
+    client: Result<reqwest::Client, String>,
 }
 
 impl SttClient {
     pub fn new() -> Self {
         let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(REQUEST_TIMEOUT)
             .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+            .map_err(|_| "Could not initialize the voice HTTP client".to_string());
         Self { client }
     }
 
@@ -191,6 +192,7 @@ impl SttClient {
         model: &str,
         wav_bytes: Vec<u8>,
     ) -> Result<String, String> {
+        crate::providers::openai_compat::validate_endpoint(base_url, !api_key.is_empty())?;
         let url = format!("{}/audio/transcriptions", base_url.trim_end_matches('/'));
         debug!(
             provider = provider_label,
@@ -208,7 +210,7 @@ impl SttClient {
             .text("model", model.to_string())
             .part("file", file_part);
 
-        let mut request = self.client.post(&url).multipart(form);
+        let mut request = self.client.as_ref().map_err(Clone::clone)?.post(&url).multipart(form);
         if !api_key.is_empty() {
             request = request.bearer_auth(api_key);
         }
@@ -246,6 +248,7 @@ impl SttClient {
         model: &str,
         wav_bytes: Vec<u8>,
     ) -> Result<String, String> {
+        crate::providers::openai_compat::validate_endpoint(base_url, true)?;
         let url = format!("{base_url}/v1beta/models/{model}:generateContent");
         debug!(
             provider = "Gemini Flash Audio",
@@ -270,7 +273,7 @@ impl SttClient {
         });
 
         let response = self
-            .client
+            .client.as_ref().map_err(Clone::clone)?
             .post(&url)
             .header("x-goog-api-key", api_key)
             .json(&payload)
@@ -369,6 +372,21 @@ fn sanitize_error_body(body: &str, api_key: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn voice_rejects_insecure_keyed_endpoints_before_upload() {
+        for provider in [
+            SttProvider::OpenAiCompatWhisper {
+                base_url: "http://example.org/v1".into(), api_key: "secret".into(), model: "test".into(),
+            },
+            SttProvider::GeminiFlashAudio {
+                base_url: "http://example.org".into(), api_key: "secret".into(), model: "test".into(),
+            },
+        ] {
+            let err = SttClient::new().transcribe(&provider, vec![1]).await.unwrap_err();
+            assert!(err.contains("HTTPS") && !err.contains("secret"));
+        }
+    }
 
     #[test]
     fn debug_redacts_api_keys() {
