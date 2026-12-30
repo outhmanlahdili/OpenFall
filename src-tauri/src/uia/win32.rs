@@ -1,0 +1,287 @@
+use super::{filter_and_dedup_elements, normalize_rect, truncate_chars, UiElement};
+use std::collections::VecDeque;
+use tracing::warn;
+use windows::core::{w, Interface};
+use windows::Win32::Foundation::{HWND, RPC_E_CHANGED_MODE, S_FALSE, S_OK};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
+};
+use windows::Win32::UI::Accessibility::{
+    CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationTreeWalker,
+    IUIAutomationValuePattern, UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId,
+    UIA_ComboBoxControlTypeId, UIA_CONTROLTYPE_ID, UIA_EditControlTypeId,
+    UIA_HyperlinkControlTypeId, UIA_ListItemControlTypeId, UIA_MenuItemControlTypeId,
+    UIA_RadioButtonControlTypeId, UIA_TabItemControlTypeId, UIA_ValuePatternId,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    FindWindowW, GetForegroundWindow, GetWindowTextLengthW, GetWindowTextW,
+};
+
+const MAX_DEPTH: usize = 12;
+const MAX_VISITED_NODES: usize = 600;
+const MAX_NAME_CHARS: usize = 120;
+const MAX_VALUE_CHARS: usize = 200;
+
+struct ComGuard {
+    should_uninit: bool,
+}
+
+impl ComGuard {
+    fn init_sta() -> Result<Self, String> {
+        let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        if hr == S_OK || hr == S_FALSE {
+            Ok(Self {
+                should_uninit: true,
+            })
+        } else if hr == RPC_E_CHANGED_MODE {
+            // Thread already initialized with another apartment model; proceed without uninit.
+            Ok(Self {
+                should_uninit: false,
+            })
+        } else {
+            Err(format!("CoInitializeEx failed with HRESULT 0x{:08X}", hr.0 as u32))
+        }
+    }
+}
+
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.should_uninit {
+            unsafe {
+                CoUninitialize();
+            }
+        }
+    }
+}
+
+#[allow(non_upper_case_globals)]
+fn interactive_role(control_type: UIA_CONTROLTYPE_ID) -> Option<&'static str> {
+    match control_type {
+        UIA_ButtonControlTypeId => Some("button"),
+        UIA_EditControlTypeId => Some("edit"),
+        UIA_HyperlinkControlTypeId => Some("hyperlink"),
+        UIA_MenuItemControlTypeId => Some("menu_item"),
+        UIA_TabItemControlTypeId => Some("tab_item"),
+        UIA_CheckBoxControlTypeId => Some("checkbox"),
+        UIA_RadioButtonControlTypeId => Some("radio_button"),
+        UIA_ComboBoxControlTypeId => Some("combo_box"),
+        UIA_ListItemControlTypeId => Some("list_item"),
+        _ => None,
+    }
+}
+
+fn try_read_value(element: &IUIAutomationElement) -> Option<String> {
+    if unsafe { element.CurrentIsPassword() }.map_or(true, |v| v.as_bool()) {
+        return None;
+    }
+    let unknown = unsafe { element.GetCurrentPattern(UIA_ValuePatternId) }.ok()?;
+    let pattern: IUIAutomationValuePattern = unknown.cast().ok()?;
+    let raw_bstr = unsafe { pattern.CurrentValue() }.ok()?;
+    let raw = String::from_utf16_lossy(&raw_bstr);
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(truncate_chars(trimmed, MAX_VALUE_CHARS))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_elements_from_hwnd(
+    automation: &IUIAutomation,
+    walker: &IUIAutomationTreeWalker,
+    hwnd: HWND,
+    screen_w: u32,
+    screen_h: u32,
+    budget: usize,
+    max_nodes: usize,
+    elements: &mut Vec<UiElement>,
+    next_id: &mut u32,
+) {
+    if hwnd.is_invalid() || budget == 0 {
+        return;
+    }
+
+    let root = match unsafe { automation.ElementFromHandle(hwnd) } {
+        Ok(el) => el,
+        Err(err) => {
+            warn!("UIA ElementFromHandle failed, skipping window: {err}");
+            return;
+        }
+    };
+
+    let start_len = elements.len();
+    let mut queue: VecDeque<(IUIAutomationElement, usize)> = VecDeque::new();
+    queue.push_back((root, 0));
+    let mut visited = 0usize;
+
+    while let Some((node, depth)) = queue.pop_front() {
+        if visited >= max_nodes || elements.len() - start_len >= budget {
+            break;
+        }
+        visited += 1;
+
+        if let Ok(control_type) = unsafe { node.CurrentControlType() } {
+            if let Some(role) = interactive_role(control_type) {
+                let is_offscreen = unsafe { node.CurrentIsOffscreen() }
+                    .map(|b| b.as_bool())
+                    .unwrap_or(false);
+
+                if !is_offscreen && unsafe { node.CurrentIsEnabled() }.is_ok_and(|v| v.as_bool()) {
+                    if let Ok(rect) = unsafe { node.CurrentBoundingRectangle() } {
+                        if let Some(bounds) = normalize_rect(
+                            rect.left,
+                            rect.top,
+                            rect.right,
+                            rect.bottom,
+                            screen_w,
+                            screen_h,
+                        ) {
+                            let name_raw = unsafe { node.CurrentName() }
+                                .map(|b| String::from_utf16_lossy(&b))
+                                .unwrap_or_default();
+                            let name = truncate_chars(name_raw.trim(), MAX_NAME_CHARS);
+
+                            let value = if matches!(role, "edit" | "combo_box") {
+                                try_read_value(&node)
+                            } else {
+                                None
+                            };
+
+                            elements.push(UiElement {
+                                id: *next_id,
+                                role: role.to_string(),
+                                name,
+                                value,
+                                bounds,
+                            });
+                            *next_id += 1;
+
+                            if elements.len() - start_len >= budget {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if depth < MAX_DEPTH {
+            if let Ok(mut child) = unsafe { walker.GetFirstChildElement(&node) } {
+                loop {
+                    let next = unsafe { walker.GetNextSiblingElement(&child) }.ok();
+                    queue.push_back((child, depth + 1));
+                    if queue.len() + visited >= max_nodes {
+                        break;
+                    }
+                    match next {
+                        Some(sibling) => child = sibling,
+                        None => break,
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn capture_foreground_elements(
+    screen_w: u32,
+    screen_h: u32,
+    max_elements: usize,
+) -> Result<Vec<UiElement>, String> {
+    if max_elements == 0 {
+        return Ok(Vec::new());
+    }
+
+    let _com = match ComGuard::init_sta() {
+        Ok(guard) => guard,
+        Err(err) => {
+            warn!("UIA COM initialization failed, falling back to vision-only: {err}");
+            return Ok(Vec::new());
+        }
+    };
+
+    let automation: IUIAutomation =
+        match unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) } {
+            Ok(instance) => instance,
+            Err(err) => {
+                warn!("UIA CoCreateInstance failed, falling back to vision-only: {err}");
+                return Ok(Vec::new());
+            }
+        };
+
+    let walker = match unsafe { automation.ControlViewWalker() } {
+        Ok(w) => w,
+        Err(err) => {
+            warn!("UIA ControlViewWalker failed, falling back to vision-only: {err}");
+            return Ok(Vec::new());
+        }
+    };
+
+    let fg_hwnd = unsafe { GetForegroundWindow() };
+    let taskbar_hwnd = unsafe { FindWindowW(w!("Shell_TrayWnd"), None) }.unwrap_or_default();
+
+    // Gather with a generous raw budget so noise filtering still yields up to `max_elements`.
+    let has_taskbar = !taskbar_hwnd.is_invalid() && taskbar_hwnd != fg_hwnd;
+    let fg_raw_budget = max_elements.saturating_mul(3).max(max_elements);
+    let mut fg_elements = Vec::with_capacity(max_elements.min(75));
+    let mut next_id = 1u32;
+
+    if !fg_hwnd.is_invalid() {
+        let title = unsafe {
+            let len = GetWindowTextLengthW(fg_hwnd);
+            if len > 0 {
+                let mut buf = vec![0u16; (len as usize).saturating_add(1)];
+                let copied = GetWindowTextW(fg_hwnd, &mut buf);
+                if copied > 0 {
+                    String::from_utf16_lossy(&buf[..copied as usize])
+                } else {
+                    String::new()
+                }
+            } else {
+                String::new()
+            }
+        };
+        // Never walk OpenFall's own WebView2 windows.
+        let is_self = matches!(
+            title.trim(),
+            "OpenFall" | "OpenFall Overlay" | "OpenFall Settings"
+        );
+        if !is_self {
+            collect_elements_from_hwnd(
+                &automation,
+                &walker,
+                fg_hwnd,
+                screen_w,
+                screen_h,
+                fg_raw_budget,
+                MAX_VISITED_NODES,
+                &mut fg_elements,
+                &mut next_id,
+            );
+        }
+    }
+
+    // Always append Windows Taskbar controls so pinned apps are clickable by ID.
+    let mut taskbar_elements = Vec::new();
+    if has_taskbar {
+        collect_elements_from_hwnd(
+            &automation,
+            &walker,
+            taskbar_hwnd,
+            screen_w,
+            screen_h,
+            60,
+            200,
+            &mut taskbar_elements,
+            &mut next_id,
+        );
+    }
+
+    let taskbar_clean = filter_and_dedup_elements(taskbar_elements, 25.min(max_elements));
+    let fg_cap = max_elements.saturating_sub(taskbar_clean.len());
+    let mut elements = filter_and_dedup_elements(fg_elements, fg_cap);
+    elements.extend(taskbar_clean);
+
+    Ok(filter_and_dedup_elements(elements, max_elements))
+}

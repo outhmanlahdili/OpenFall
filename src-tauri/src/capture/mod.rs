@@ -1,0 +1,387 @@
+use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
+use image::{codecs::jpeg::JpegEncoder, imageops::FilterType, ExtendedColorType, RgbImage};
+use serde::{Deserialize, Serialize};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub mod annotate;
+#[cfg(windows)]
+mod win32;
+
+pub(crate) fn foreground_id() -> usize {
+    #[cfg(windows)]
+    unsafe {
+        windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow().0 as usize
+    }
+    #[cfg(not(windows))]
+    {
+        0
+    }
+}
+
+use crate::uia::UiElement;
+
+const JPEG_QUALITY: u8 = 68;
+const SAMPLE_HASH_LEN: usize = 4096;
+const DEFAULT_BYTE_TOLERANCE: u8 = 8;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScreenFrameMeta {
+    pub width: u32,
+    pub height: u32,
+    pub scale_factor: f64,
+    pub timestamp_ms: u64,
+    pub changed: bool,
+}
+
+/// Captured desktop frame ready for vision-language model inference.
+///
+/// `width` and `height` reflect the physical primary-screen dimensions so
+/// normalized `[0..1000]` coordinates map back accurately via [`normalized_to_physical`].
+/// `jpeg_bytes` / `jpeg_base64` are proportionally resized to at most `max_width`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CapturedFrame {
+    pub width: u32,
+    pub height: u32,
+    pub jpeg_bytes: Vec<u8>,
+    pub jpeg_base64: String,
+    pub sample_hash_bytes: Vec<u8>,
+    pub timestamp_ms: u64,
+    pub changed: bool,
+    pub foreground_title: String,
+}
+
+/// Maps normalized [0..1000] vision model coordinates back to physical screen pixels.
+pub fn normalized_to_physical(norm_x: u32, norm_y: u32, width: u32, height: u32) -> (i32, i32) {
+    let cx = norm_x.min(1000) as f64 / 1000.0;
+    let cy = norm_y.min(1000) as f64 / 1000.0;
+    let px = (cx * width.saturating_sub(1) as f64).round() as i32;
+    let py = (cy * height.saturating_sub(1) as f64).round() as i32;
+    (px, py)
+}
+
+/// Computes normalized fraction of bytes that differ between two equal-sized frame samples.
+pub fn frame_diff_ratio(prev: &[u8], curr: &[u8], byte_tolerance: u8) -> f32 {
+    if prev.is_empty() || prev.len() != curr.len() {
+        return 1.0;
+    }
+    let changed = prev
+        .iter()
+        .zip(curr.iter())
+        .filter(|(a, b)| a.abs_diff(**b) > byte_tolerance)
+        .count();
+    changed as f32 / prev.len() as f32
+}
+
+/// Enables Per-Monitor V2 DPI awareness for physical-pixel capture and coordinates.
+pub fn ensure_dpi_aware() {
+    #[cfg(windows)]
+    win32::ensure_dpi_aware();
+}
+
+/// Returns the primary monitor dimensions in physical pixels `(width, height)`.
+pub fn get_screen_dimensions() -> (u32, u32) {
+    #[cfg(windows)]
+    {
+        win32::get_screen_dimensions()
+    }
+    #[cfg(not(windows))]
+    {
+        (0, 0)
+    }
+}
+
+/// Intermediate captured screen frame before annotation and JPEG encoding.
+/// Allows OpenFall to check the sensitive-window privacy blocklist and collect
+/// UIAutomation elements before spending time encoding or sending pixels.
+pub struct RawScreenCapture {
+    pub width: u32,
+    pub height: u32,
+    pub resized: RgbImage,
+    pub sample_hash_bytes: Vec<u8>,
+    pub timestamp_ms: u64,
+    pub changed: bool,
+    pub foreground_title: String,
+}
+
+impl RawScreenCapture {
+    /// Zeroes raw pixel and hash buffers immediately (used for blocked sensitive windows).
+    pub fn clear_sensitive(&mut self) {
+        self.resized.as_mut().fill(0);
+        self.sample_hash_bytes.fill(0);
+        self.sample_hash_bytes.clear();
+    }
+
+    /// Annotates the resized frame with Set-of-Mark element boxes, edge ruler ticks,
+    /// and the optional cursor crosshair, then encodes to JPEG + Base64.
+    pub fn finalize_jpeg(
+        mut self,
+        elements: &[UiElement],
+        cursor_norm: Option<(u32, u32)>,
+    ) -> Result<CapturedFrame, String> {
+        if !elements.is_empty() || cursor_norm.is_some() {
+            annotate::annotate_frame(&mut self.resized, elements, cursor_norm);
+        }
+
+        let mut jpeg_bytes = Vec::new();
+        let mut encoder = JpegEncoder::new_with_quality(&mut jpeg_bytes, JPEG_QUALITY);
+        encoder
+            .encode(
+                self.resized.as_raw(),
+                self.resized.width(),
+                self.resized.height(),
+                ExtendedColorType::Rgb8,
+            )
+            .map_err(|e| format!("JPEG encoding failed: {e}"))?;
+
+        let jpeg_base64 = BASE64_STANDARD.encode(&jpeg_bytes);
+
+        Ok(CapturedFrame {
+            width: self.width,
+            height: self.height,
+            jpeg_bytes,
+            jpeg_base64,
+            sample_hash_bytes: self.sample_hash_bytes,
+            timestamp_ms: self.timestamp_ms,
+            changed: self.changed,
+            foreground_title: self.foreground_title,
+        })
+    }
+}
+
+/// Maps physical screen pixel coordinates `(x, y)` to normalized `[0..1000]` coordinates.
+pub fn physical_to_normalized(x: i32, y: i32, width: u32, height: u32) -> (u32, u32) {
+    let max_x = width.saturating_sub(1);
+    let max_y = height.saturating_sub(1);
+    if max_x == 0 || max_y == 0 {
+        return (0, 0);
+    }
+    let nx = ((x.clamp(0, max_x as i32) as f64 / max_x as f64) * 1000.0).round() as u32;
+    let ny = ((y.clamp(0, max_y as i32) as f64 / max_y as f64) * 1000.0).round() as u32;
+    (nx.min(1000), ny.min(1000))
+}
+
+/// Captures the primary screen into a resized RGB buffer before annotation/encoding.
+pub fn capture_raw_screen(
+    prev_sample: Option<&[u8]>,
+    max_width: u32,
+    diff_threshold: f32,
+) -> Result<RawScreenCapture, String> {
+    #[cfg(windows)]
+    {
+        win32::capture_raw_screen(prev_sample, max_width, diff_threshold)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (prev_sample, max_width, diff_threshold);
+        Err("Screen capture is only supported on Windows".into())
+    }
+}
+
+/// Captures the primary screen, downscales proportionally to `max_width`,
+/// JPEG-encodes, and computes change detection against `prev_sample`.
+pub fn capture_screen(
+    prev_sample: Option<&[u8]>,
+    max_width: u32,
+    diff_threshold: f32,
+) -> Result<CapturedFrame, String> {
+    #[cfg(windows)]
+    {
+        win32::capture_screen(prev_sample, max_width, diff_threshold)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (prev_sample, max_width, diff_threshold);
+        Err("Screen capture is only supported on Windows".into())
+    }
+}
+
+pub(crate) fn current_timestamp_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+pub(crate) fn bgra_to_rgb(bgra: &[u8]) -> Vec<u8> {
+    let pixel_count = bgra.len() / 4;
+    let mut rgb = Vec::with_capacity(pixel_count * 3);
+    for chunk in bgra.as_chunks::<4>().0 {
+        rgb.push(chunk[2]);
+        rgb.push(chunk[1]);
+        rgb.push(chunk[0]);
+    }
+    rgb
+}
+
+pub(crate) fn compute_sample_hash(rgb_bytes: &[u8], target_len: usize) -> Vec<u8> {
+    if rgb_bytes.is_empty() || target_len == 0 {
+        return Vec::new();
+    }
+    if rgb_bytes.len() <= target_len {
+        return rgb_bytes.to_vec();
+    }
+    let step = rgb_bytes.len() as f64 / target_len as f64;
+    (0..target_len)
+        .map(|i| {
+            let idx = ((i as f64 * step) as usize).min(rgb_bytes.len() - 1);
+            rgb_bytes[idx]
+        })
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_raw_capture(
+    bgra: &[u8],
+    width: u32,
+    height: u32,
+    prev_sample: Option<&[u8]>,
+    max_width: u32,
+    diff_threshold: f32,
+    foreground_title: String,
+    timestamp_ms: u64,
+) -> Result<RawScreenCapture, String> {
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or_else(|| "Frame dimensions overflow".to_string())?;
+    if bgra.len() < expected {
+        return Err(format!(
+            "Incomplete frame buffer: got {} bytes, expected {}",
+            bgra.len(),
+            expected
+        ));
+    }
+
+    let rgb_full = bgra_to_rgb(&bgra[..expected]);
+    let full_img = RgbImage::from_raw(width, height, rgb_full)
+        .ok_or_else(|| "Failed to construct RGB image from captured pixels".to_string())?;
+
+    let resized = if max_width > 0 && width > max_width {
+        let ratio = max_width as f64 / width as f64;
+        let new_h = ((height as f64 * ratio).round() as u32).max(1);
+        image::imageops::resize(&full_img, max_width, new_h, FilterType::Triangle)
+    } else {
+        full_img
+    };
+
+    let sample_hash_bytes = compute_sample_hash(resized.as_raw(), SAMPLE_HASH_LEN);
+    let changed = match prev_sample {
+        Some(prev) => {
+            frame_diff_ratio(prev, &sample_hash_bytes, DEFAULT_BYTE_TOLERANCE) > diff_threshold
+        }
+        None => true,
+    };
+
+    Ok(RawScreenCapture {
+        width,
+        height,
+        resized,
+        sample_hash_bytes,
+        timestamp_ms,
+        changed,
+        foreground_title,
+    })
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_captured_frame(
+    bgra: &[u8],
+    width: u32,
+    height: u32,
+    prev_sample: Option<&[u8]>,
+    max_width: u32,
+    diff_threshold: f32,
+    foreground_title: String,
+    timestamp_ms: u64,
+) -> Result<CapturedFrame, String> {
+    let raw = build_raw_capture(
+        bgra,
+        width,
+        height,
+        prev_sample,
+        max_width,
+        diff_threshold,
+        foreground_title,
+        timestamp_ms,
+    )?;
+    raw.finalize_jpeg(&[], None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maps_normalized_coords_accurately() {
+        assert_eq!(normalized_to_physical(0, 0, 1920, 1080), (0, 0));
+        assert_eq!(normalized_to_physical(1000, 1000, 1920, 1080), (1919, 1079));
+        assert_eq!(normalized_to_physical(500, 500, 1920, 1080), (960, 540));
+    }
+
+    #[test]
+    fn detects_frame_diff_ratio() {
+        let a = vec![10, 20, 30, 40];
+        let b = vec![10, 21, 30, 40];
+        assert_eq!(frame_diff_ratio(&a, &b, 2), 0.0);
+        let c = vec![10, 200, 30, 40];
+        assert!((frame_diff_ratio(&a, &c, 2) - 0.25).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn converts_bgra_to_rgb() {
+        let bgra = vec![10, 20, 30, 255, 40, 50, 60, 128];
+        assert_eq!(bgra_to_rgb(&bgra), vec![30, 20, 10, 60, 50, 40]);
+    }
+
+    #[test]
+    fn sample_hash_bounds_length() {
+        let data: Vec<u8> = (0..10_000).map(|i| (i % 256) as u8).collect();
+        let sample = compute_sample_hash(&data, SAMPLE_HASH_LEN);
+        assert_eq!(sample.len(), SAMPLE_HASH_LEN);
+
+        let small = vec![1u8, 2, 3];
+        assert_eq!(compute_sample_hash(&small, SAMPLE_HASH_LEN), small);
+    }
+
+    #[test]
+    fn builds_jpeg_frame_and_detects_change() {
+        let bgra = vec![0x22u8; 4 * 4 * 4];
+        let frame1 = build_captured_frame(&bgra, 4, 4, None, 1280, 0.02, "Test".into(), 1234)
+            .expect("frame1 should encode");
+        assert_eq!(frame1.width, 4);
+        assert_eq!(frame1.height, 4);
+        assert!(frame1.changed);
+        assert!(!frame1.jpeg_bytes.is_empty());
+        assert!(!frame1.jpeg_base64.is_empty());
+        assert_eq!(frame1.foreground_title, "Test");
+        assert_eq!(frame1.timestamp_ms, 1234);
+
+        let frame2 = build_captured_frame(
+            &bgra,
+            4,
+            4,
+            Some(&frame1.sample_hash_bytes),
+            1280,
+            0.02,
+            "Test".into(),
+            1235,
+        )
+        .expect("frame2 should encode");
+        assert!(!frame2.changed);
+
+        let bgra_alt = vec![0xEEu8; 4 * 4 * 4];
+        let frame3 = build_captured_frame(
+            &bgra_alt,
+            4,
+            4,
+            Some(&frame1.sample_hash_bytes),
+            1280,
+            0.02,
+            "Test".into(),
+            1236,
+        )
+        .expect("frame3 should encode");
+        assert!(frame3.changed);
+    }
+}

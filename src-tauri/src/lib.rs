@@ -1,0 +1,927 @@
+pub mod agent;
+pub mod audio;
+pub mod capture;
+pub mod input;
+pub mod providers;
+pub mod safety;
+pub mod storage;
+pub mod uia;
+
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use agent::{
+    AgentAction, AgentEnvironment, AgentOrchestrator, AgentPhase, AgentStatus, ConfirmDecision,
+    ConfirmRequest, ObservedScreen, StepRecord,
+};
+use audio::{
+    classify_voice_intent, SttProvider, VoiceController, VoiceIntent, VoiceState,
+    DEFAULT_GEMINI_BASE_URL, DEFAULT_GROQ_MODEL,
+};
+use capture::{capture_raw_screen, normalized_to_physical, physical_to_normalized};
+use input::MouseButton;
+use providers::{build_provider, default_presets, GeminiLiveProvider, ProviderPreset, VisionProvider};
+use safety::{is_high_risk_action, SafetyWatchdog};
+use serde::Serialize;
+use storage::{AppSettings, KeyVault, SettingsStore};
+use tauri::menu::{Menu, MenuItem};
+use tauri::tray::{MouseButton as TrayMouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{AppHandle, Emitter, Manager, State};
+use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
+use uia::{capture_foreground_elements, UiElement};
+
+#[derive(Debug, Clone, Serialize)]
+struct OverlayActivePayload {
+    active: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct OverlayRipplePayload {
+    x: i32,
+    y: i32,
+    label: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct VoiceStatePayload {
+    state: VoiceState,
+    level: f32,
+    transcript: Option<String>,
+}
+
+pub struct AppState {
+    settings_store: SettingsStore,
+    orchestrator: Arc<AgentOrchestrator>,
+    watchdog: SafetyWatchdog,
+    voice: VoiceController,
+    prev_sample: Arc<Mutex<Option<Vec<u8>>>>,
+    /// Shared persistent Gemini Live session reused across tasks and Test Connection
+    /// to avoid burning the strict free-tier daily session handshake quota.
+    live_provider: Mutex<Option<(String, String, Arc<GeminiLiveProvider>)>>,
+}
+
+struct WindowsAgentEnv {
+    observed_view: Mutex<(usize, u32, u32)>,
+    app: AppHandle,
+    settings_store: SettingsStore,
+    watchdog: SafetyWatchdog,
+    prev_sample: Arc<Mutex<Option<Vec<u8>>>>,
+}
+
+impl WindowsAgentEnv {
+    fn resolve_target(&self, action: &AgentAction, elements: &[UiElement], w: u32, h: u32) -> Result<Option<(i32, i32)>, String> {
+        match action {
+            AgentAction::ClickElement { id } => {
+                let elem = elements
+                    .iter()
+                    .find(|e| e.id == *id)
+                    .ok_or_else(|| format!("UI element [{id}] not found in current view"))?;
+                // IDs are local to a single screenshot. Never follow a recycled ID.
+                let fresh = capture_foreground_elements(w, h, 75)?;
+                if !fresh.contains(elem) || self.is_aborted()
+                    || capture::foreground_id() != self.observed_view.lock().unwrap_or_else(|e| e.into_inner()).0
+                {
+                    return Err(format!("UI element [{id}] not found in current view"));
+                }
+                let (cx, cy) = elem.center();
+                Ok(Some(normalized_to_physical(cx, cy, w, h)))
+            }
+            AgentAction::ClickXy { x, y }
+            | AgentAction::DoubleClickXy { x, y }
+            | AgentAction::RightClickXy { x, y } => Ok(Some(normalized_to_physical(*x, *y, w, h))),
+            _ => Ok(None),
+        }
+    }
+}
+
+impl AgentEnvironment for WindowsAgentEnv {
+    fn observe(&self) -> Result<ObservedScreen, String> {
+        let prev = self
+            .prev_sample
+            .lock()
+            .ok()
+            .and_then(|g| g.clone());
+
+        let foreground = capture::foreground_id();
+        let mut raw = capture_raw_screen(prev.as_deref(), 1024, 0.02)?;
+        let settings = self.settings_store.load();
+        if let Some(kw) =
+            safety::check_sensitive_window(&raw.foreground_title, &settings.blocked_window_keywords)
+        {
+            let title = raw.foreground_title.clone();
+            raw.clear_sensitive();
+            drop(raw);
+            return Err(format!(
+                "Paused for privacy: blocked sensitive window matching '{kw}' (\"{title}\")"
+            ));
+        }
+
+        let elements = capture_foreground_elements(raw.width, raw.height, 75)
+            .unwrap_or_default();
+
+        if foreground != capture::foreground_id() {
+            raw.clear_sensitive();
+            return Err("Active window changed during capture. Focus the target and retry.".into());
+        }
+        *self.observed_view.lock().unwrap_or_else(|e| e.into_inner()) =
+            (foreground, raw.width, raw.height);
+
+        let cursor_norm = input::get_cursor_pos()
+            .ok()
+            .filter(|&(x, y)| (x as u32) < raw.width && (y as u32) < raw.height)
+            .map(|(cx, cy)| physical_to_normalized(cx, cy, raw.width, raw.height));
+
+        let frame = raw.finalize_jpeg(&elements, cursor_norm)?;
+
+        if let Ok(mut guard) = self.prev_sample.lock() {
+            *guard = Some(frame.sample_hash_bytes.clone());
+        }
+
+        Ok(ObservedScreen {
+            width: frame.width,
+            height: frame.height,
+            jpeg_base64: frame.jpeg_base64,
+            changed: frame.changed,
+            foreground_title: frame.foreground_title,
+            elements,
+        })
+    }
+
+    fn execute(
+        &self,
+        action: &AgentAction,
+        elements: &[UiElement],
+        speed_percent: u8,
+    ) -> Result<Option<(i32, i32)>, String> {
+        let (w, h) = capture::get_screen_dimensions();
+        let view = *self.observed_view.lock().unwrap_or_else(|e| e.into_inner());
+        if view != (capture::foreground_id(), w, h) {
+            return Err("Observed window or display not found in current view".into());
+        }
+        match action {
+            AgentAction::ClickElement { .. } | AgentAction::ClickXy { .. } => {
+                let (x, y) = self
+                    .resolve_target(action, elements, w, h)?
+                    .ok_or_else(|| "Missing click coordinates".to_string())?;
+                input::click(x, y, MouseButton::Left, false, speed_percent)?;
+                std::thread::sleep(Duration::from_millis(350));
+                Ok(Some((x, y)))
+            }
+            AgentAction::DoubleClickXy { .. } => {
+                let (x, y) = self
+                    .resolve_target(action, elements, w, h)?
+                    .ok_or_else(|| "Missing double-click coordinates".to_string())?;
+                input::click(x, y, MouseButton::Left, true, speed_percent)?;
+                std::thread::sleep(Duration::from_millis(350));
+                Ok(Some((x, y)))
+            }
+            AgentAction::RightClickXy { .. } => {
+                let (x, y) = self
+                    .resolve_target(action, elements, w, h)?
+                    .ok_or_else(|| "Missing right-click coordinates".to_string())?;
+                input::click(x, y, MouseButton::Right, false, speed_percent)?;
+                std::thread::sleep(Duration::from_millis(350));
+                Ok(Some((x, y)))
+            }
+            AgentAction::TypeText { text, press_enter } => {
+                input::type_text(text)?;
+                if *press_enter {
+                    std::thread::sleep(Duration::from_millis(60));
+                    input::press_key("enter")?;
+                    std::thread::sleep(Duration::from_millis(300));
+                } else {
+                    std::thread::sleep(Duration::from_millis(180));
+                }
+                Ok(None)
+            }
+            AgentAction::PressKey { key } => {
+                input::press_key(key)?;
+                std::thread::sleep(Duration::from_millis(300));
+                Ok(None)
+            }
+            AgentAction::Hotkey { keys } => {
+                input::hotkey(keys)?;
+                std::thread::sleep(Duration::from_millis(300));
+                Ok(None)
+            }
+            AgentAction::Scroll { delta_y } => {
+                input::scroll(*delta_y)?;
+                std::thread::sleep(Duration::from_millis(180));
+                Ok(None)
+            }
+            AgentAction::Drag {
+                from_x,
+                from_y,
+                to_x,
+                to_y,
+            } => {
+                let (fx, fy) = normalized_to_physical(*from_x, *from_y, w, h);
+                let (tx, ty) = normalized_to_physical(*to_x, *to_y, w, h);
+                input::drag(fx, fy, tx, ty, speed_percent)?;
+                std::thread::sleep(Duration::from_millis(180));
+                Ok(Some((tx, ty)))
+            }
+            AgentAction::OpenApp { name } => {
+                input::open_app(name)?;
+                std::thread::sleep(Duration::from_millis(1200));
+                Ok(None)
+            }
+            AgentAction::OpenUrl { url } => {
+                input::open_url(url)?;
+                std::thread::sleep(Duration::from_millis(1200));
+                Ok(None)
+            }
+            AgentAction::Wait { ms } => {
+                std::thread::sleep(Duration::from_millis((*ms).min(10_000)));
+                Ok(None)
+            }
+            AgentAction::AskUser { .. } | AgentAction::Done { .. } | AgentAction::Fail { .. } => {
+                Ok(None)
+            }
+        }
+    }
+
+    fn check_risk(&self, action: &AgentAction, target_label: Option<&str>) -> Option<String> {
+        if is_high_risk_action(action, target_label) {
+            Some("This action matched a high-risk safety rule (delete, payment, send, or destructive command).".into())
+        } else {
+            None
+        }
+    }
+
+    fn is_aborted(&self) -> bool {
+        self.watchdog.is_aborted()
+    }
+
+    fn abort_reason(&self) -> Option<String> {
+        self.watchdog.abort_reason()
+    }
+
+    fn set_active(&self, active: bool) {
+        self.watchdog.set_agent_active(active);
+        let _ = self.app.emit("overlay:active", OverlayActivePayload { active });
+        if let Some(overlay) = self.app.get_webview_window("overlay") {
+            if active {
+                let _ = overlay.set_ignore_cursor_events(true);
+                let _ = overlay.show();
+            } else {
+                let _ = overlay.hide();
+            }
+        }
+    }
+
+    fn on_status(&self, status: &AgentStatus) {
+        let _ = self.app.emit("agent:status", status);
+    }
+
+    fn on_step(&self, step: &StepRecord) {
+        let _ = self.app.emit("agent:step", step);
+    }
+
+    fn on_confirm_request(&self, req: &ConfirmRequest) {
+        let _ = self.app.emit("agent:confirm", req);
+    }
+
+    fn on_ripple(&self, x: i32, y: i32, label: Option<&str>) {
+        let _ = self.app.emit(
+            "overlay:ripple",
+            OverlayRipplePayload {
+                x,
+                y,
+                label: label.map(str::to_string),
+            },
+        );
+    }
+}
+
+fn find_preset(provider_id: &str) -> Result<ProviderPreset, String> {
+    default_presets()
+        .into_iter()
+        .find(|p| p.id == provider_id)
+        .ok_or_else(|| format!("Unknown provider preset: {provider_id}"))
+}
+
+fn resolve_provider_api_key(provider_id: &str) -> Result<Option<String>, String> {
+    if let Some(key) = KeyVault::get_key(provider_id)? {
+        if !key.trim().is_empty() {
+            return Ok(Some(key));
+        }
+    }
+    // Share Google AI Studio keys seamlessly between Gemini Live and Gemini Flash presets.
+    let fallback_id = match provider_id {
+        "gemini-live" => Some("gemini-flash"),
+        "gemini-flash" => Some("gemini-live"),
+        _ => None,
+    };
+    if let Some(alt) = fallback_id {
+        if let Some(key) = KeyVault::get_key(alt)? {
+            if !key.trim().is_empty() {
+                return Ok(Some(key));
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn resolve_stt_provider(settings: &AppSettings) -> Result<SttProvider, String> {
+    match settings.stt_provider_id.as_str() {
+        "gemini-flash" => {
+            let api_key = resolve_provider_api_key("gemini-flash")?
+                .ok_or_else(|| "No API key saved for Gemini Flash STT.".to_string())?;
+            Ok(SttProvider::GeminiFlashAudio {
+                base_url: DEFAULT_GEMINI_BASE_URL.to_string(),
+                api_key,
+                model: "gemini-2.5-flash".to_string(),
+            })
+        }
+        "openai-compatible" => {
+            let base_url = settings
+                .custom_base_url
+                .clone()
+                .filter(|u| !u.trim().is_empty())
+                .ok_or_else(|| "Configure a Custom Base URL for OpenAI-compatible STT.".to_string())?;
+            let api_key = KeyVault::get_key("custom-openai")?.unwrap_or_default();
+            Ok(SttProvider::OpenAiCompatWhisper {
+                base_url,
+                api_key,
+                model: "whisper-1".to_string(),
+            })
+        }
+        _ => {
+            if let Some(api_key) = KeyVault::get_key("groq-whisper")? {
+                if !api_key.trim().is_empty() {
+                    return Ok(SttProvider::GroqWhisper {
+                        api_key,
+                        model: DEFAULT_GROQ_MODEL.to_string(),
+                    });
+                }
+            }
+            // Fall back to Gemini Flash Audio if the user only configured a Gemini key.
+            if let Some(api_key) = resolve_provider_api_key("gemini-flash")? {
+                return Ok(SttProvider::GeminiFlashAudio {
+                    base_url: DEFAULT_GEMINI_BASE_URL.to_string(),
+                    api_key,
+                    model: "gemini-2.5-flash".to_string(),
+                });
+            }
+            Err("No STT API key saved. Add a Groq Whisper key or a Gemini API key in Settings.".to_string())
+        }
+    }
+}
+
+fn spawn_voice_level_callback(app: AppHandle) -> Arc<dyn Fn(f32) + Send + Sync> {
+    let last_emit = Arc::new(Mutex::new(Instant::now() - Duration::from_secs(1)));
+    Arc::new(move |level| {
+        let should_emit = match last_emit.try_lock() {
+            Ok(mut guard) => {
+                if guard.elapsed() >= Duration::from_millis(60) {
+                    *guard = Instant::now();
+                    true
+                } else {
+                    false
+                }
+            }
+            Err(_) => false,
+        };
+        if should_emit {
+            let _ = app.emit(
+                "voice:state",
+                VoiceStatePayload {
+                    state: VoiceState::Recording,
+                    level,
+                    transcript: None,
+                },
+            );
+        }
+    })
+}
+
+async fn finish_voice_recording_internal(app: &AppHandle) -> Result<String, String> {
+    let Some(state) = app.try_state::<AppState>() else {
+        return Err("Application state unavailable.".into());
+    };
+    let settings = state.settings_store.load();
+    let provider = match resolve_stt_provider(&settings) {
+        Ok(p) => p,
+        Err(err) => {
+            state.voice.cancel_recording();
+            let _ = app.emit(
+                "voice:state",
+                VoiceStatePayload {
+                    state: VoiceState::Idle,
+                    level: 0.0,
+                    transcript: None,
+                },
+            );
+            return Err(err);
+        }
+    };
+
+    let _ = app.emit(
+        "voice:state",
+        VoiceStatePayload {
+            state: VoiceState::Transcribing,
+            level: 0.0,
+            transcript: None,
+        },
+    );
+
+    let transcript = match state.voice.stop_and_transcribe(&provider).await {
+        Ok(t) => t,
+        Err(err) => {
+            let _ = app.emit(
+                "voice:state",
+                VoiceStatePayload {
+                    state: VoiceState::Idle,
+                    level: 0.0,
+                    transcript: None,
+                },
+            );
+            return Err(err);
+        }
+    };
+
+    let phase = state.orchestrator.status().phase;
+    let agent_busy = matches!(
+        phase,
+        AgentPhase::Observing | AgentPhase::Thinking | AgentPhase::Acting | AgentPhase::Confirming
+    );
+
+    match classify_voice_intent(&transcript, agent_busy) {
+        VoiceIntent::Stop => {
+            state.watchdog.trigger_abort("voice_stop");
+            state.orchestrator.stop();
+        }
+        VoiceIntent::Pause => state.orchestrator.pause(),
+        VoiceIntent::Resume => {
+            state.watchdog.reset_abort();
+            state.orchestrator.resume();
+        }
+        VoiceIntent::NewTask(_) | VoiceIntent::Steer(_) => {}
+    }
+
+    let _ = app.emit(
+        "voice:state",
+        VoiceStatePayload {
+            state: VoiceState::Idle,
+            level: 0.0,
+            transcript: (!transcript.trim().is_empty()).then(|| transcript.clone()),
+        },
+    );
+
+    Ok(transcript)
+}
+
+#[tauri::command]
+fn list_provider_presets() -> Vec<ProviderPreset> {
+    default_presets()
+}
+
+#[tauri::command]
+fn get_agent_status(state: State<'_, AppState>) -> AgentStatus {
+    state.orchestrator.status()
+}
+
+#[tauri::command]
+fn get_settings(state: State<'_, AppState>) -> AppSettings {
+    state.settings_store.load()
+}
+
+#[tauri::command]
+fn save_settings(
+    settings: AppSettings,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    state.settings_store.save(&settings)?;
+    let _ = app.emit("settings:updated", &settings);
+    Ok(())
+}
+
+#[tauri::command]
+fn save_api_key(
+    provider_id: String,
+    api_key: String,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    KeyVault::set_key(&provider_id, &api_key)?;
+    if matches!(provider_id.as_str(), "gemini-live" | "gemini-flash") {
+        *state.live_provider.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn has_api_key(provider_id: String) -> Result<bool, String> {
+    Ok(resolve_provider_api_key(&provider_id)?.is_some())
+}
+
+#[tauri::command]
+fn delete_api_key(provider_id: String, state: State<'_, AppState>) -> Result<(), String> {
+    KeyVault::delete_key(&provider_id)?;
+    if matches!(provider_id.as_str(), "gemini-live" | "gemini-flash") {
+        *state.live_provider.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn resize_pill(height: u32, app: AppHandle) -> Result<(), String> {
+    let clamped = height.clamp(76, 480);
+    if let Some(pill) = app.get_webview_window("pill") {
+        pill.set_size(tauri::LogicalSize::new(540.0, clamped as f64))
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+fn get_or_build_provider(
+    state: &AppState,
+    preset: &ProviderPreset,
+    api_key: Option<String>,
+    model_override: Option<String>,
+    base_url_override: Option<String>,
+) -> Result<Arc<dyn VisionProvider>, String> {
+    let resolved_model = model_override
+        .clone()
+        .map(|m| m.trim().to_string())
+        .filter(|m| !m.is_empty())
+        .unwrap_or_else(|| preset.default_model.clone());
+    let resolved_base = base_url_override
+        .clone()
+        .map(|u| u.trim().to_string())
+        .filter(|u| !u.is_empty())
+        .unwrap_or_else(|| preset.base_url.clone());
+
+    if preset.kind == providers::ProviderKind::GeminiNative
+        && (preset.id == "gemini-live" || resolved_model.to_ascii_lowercase().contains("live"))
+    {
+        let key = api_key
+            .filter(|k| !k.trim().is_empty())
+            .ok_or_else(|| format!("API key required for provider '{}'", preset.id))?;
+        let mut guard = state.live_provider.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((ref cached_base, ref cached_model, ref cached)) = *guard {
+            if cached_base == &resolved_base && cached_model == &resolved_model && cached.uses_key(&key) {
+                return Ok(cached.clone());
+            }
+        }
+        let fresh = Arc::new(GeminiLiveProvider::new(&resolved_base, key, resolved_model.clone())?);
+        *guard = Some((resolved_base, resolved_model, fresh.clone()));
+        return Ok(fresh);
+    }
+
+    build_provider(preset, api_key, model_override, base_url_override)
+}
+
+#[tauri::command]
+async fn test_provider_connection(
+    provider_id: String,
+    model: String,
+    base_url: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<String, String> {
+    let preset = find_preset(&provider_id)?;
+    let api_key = resolve_provider_api_key(&provider_id)?;
+    let model_override = (!model.trim().is_empty()).then_some(model);
+    let base_url_override = base_url.filter(|u| preset.id == "custom-openai" && !u.trim().is_empty());
+    let provider =
+        get_or_build_provider(&state, &preset, api_key, model_override, base_url_override)?;
+    provider.test_connection().await
+}
+
+#[tauri::command]
+async fn start_task(
+    prompt: String,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let trimmed = prompt.trim().to_string();
+    if trimmed.is_empty() {
+        return Err("Prompt cannot be empty.".into());
+    }
+    if state.orchestrator.is_running() {
+        return Err("A task is already running. Stop it first.".into());
+    }
+
+    let settings = state.settings_store.load();
+    let preset = find_preset(&settings.active_provider_id)?;
+    let api_key = resolve_provider_api_key(&settings.active_provider_id)?;
+    let model_override = (!settings.active_model.trim().is_empty()).then(|| settings.active_model.clone());
+    let base_url_override = if settings.active_provider_id == "custom-openai" {
+        settings.custom_base_url.clone()
+    } else {
+        None
+    };
+
+    let provider =
+        get_or_build_provider(&state, &preset, api_key, model_override, base_url_override)?;
+    let active_model = if settings.active_model.trim().is_empty() {
+        preset.default_model.clone()
+    } else {
+        settings.active_model.clone()
+    };
+
+    state.watchdog.reset_abort();
+    if let Ok(mut guard) = state.prev_sample.lock() {
+        *guard = None;
+    }
+
+    let env = Arc::new(WindowsAgentEnv {
+        observed_view: Mutex::default(),
+        app: app.clone(),
+        settings_store: state.settings_store.clone(),
+        watchdog: state.watchdog.clone(),
+        prev_sample: state.prev_sample.clone(),
+    });
+    let orchestrator = state.orchestrator.clone();
+    let provider_id = settings.active_provider_id.clone();
+    let confirm_high_risk = settings.confirm_high_risk;
+    let speed_percent = settings.mouse_speed_percent;
+    let max_steps = settings.max_steps;
+
+    tokio::spawn(async move {
+        if let Err(err) = orchestrator
+            .run_task(
+                trimmed,
+                provider,
+                env,
+                provider_id,
+                active_model,
+                confirm_high_risk,
+                speed_percent,
+                max_steps,
+            )
+            .await
+        {
+            tracing::error!("Agent task failed: {err}");
+        }
+    });
+
+    Ok(())
+}
+
+#[tauri::command]
+fn pause_task(state: State<'_, AppState>) -> Result<(), String> {
+    state.orchestrator.pause();
+    Ok(())
+}
+
+#[tauri::command]
+fn resume_task(state: State<'_, AppState>) -> Result<(), String> {
+    state.watchdog.reset_abort();
+    state.orchestrator.resume();
+    Ok(())
+}
+
+#[tauri::command]
+fn stop_task(state: State<'_, AppState>) -> Result<(), String> {
+    state.watchdog.trigger_abort("user_stopped");
+    state.orchestrator.stop();
+    Ok(())
+}
+
+#[tauri::command]
+fn respond_confirmation(
+    request_id: String,
+    decision: String,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let parsed = match decision.as_str() {
+        "allow_once" => ConfirmDecision::AllowOnce,
+        "allow_task" => ConfirmDecision::AllowTask,
+        "cancel" => ConfirmDecision::Cancel,
+        other => return Err(format!("Invalid confirmation decision: {other}")),
+    };
+    state.orchestrator.respond_confirmation(&request_id, parsed)
+}
+
+#[tauri::command]
+fn start_voice_recording(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    state
+        .voice
+        .start_recording(spawn_voice_level_callback(app.clone()))?;
+
+    let _ = app.emit(
+        "voice:state",
+        VoiceStatePayload {
+            state: VoiceState::Recording,
+            level: 0.0,
+            transcript: None,
+        },
+    );
+    Ok(())
+}
+
+#[tauri::command]
+async fn stop_voice_recording(app: AppHandle) -> Result<String, String> {
+    finish_voice_recording_internal(&app).await
+}
+
+#[tauri::command]
+fn open_settings_window(app: AppHandle) -> Result<(), String> {
+    if let Some(win) = app.get_webview_window("settings") {
+        win.show().map_err(|e| e.to_string())?;
+        win.set_focus().map_err(|e| e.to_string())?;
+        Ok(())
+    } else {
+        Err("Settings window not found.".into())
+    }
+}
+
+#[tauri::command]
+fn reset_agent_history(state: State<'_, AppState>) -> Result<(), String> {
+    state.orchestrator.reset_history();
+    Ok(())
+}
+
+fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
+    let toggle_pill = MenuItem::with_id(app, "toggle_pill", "Toggle OpenFall", true, None::<&str>)?;
+    let pause_resume = MenuItem::with_id(app, "pause_resume", "Pause / Resume", true, None::<&str>)?;
+    let settings = MenuItem::with_id(app, "settings", "Settings...", true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
+    let menu = Menu::with_items(app, &[&toggle_pill, &pause_resume, &settings, &quit])?;
+
+    let mut builder = TrayIconBuilder::new()
+        .menu(&menu)
+        .tooltip("OpenFall — Computer Use Agent")
+        .on_menu_event(|app, event| match event.id().as_ref() {
+            "toggle_pill" => {
+                if let Some(pill) = app.get_webview_window("pill") {
+                    if pill.is_visible().unwrap_or(false) {
+                        let _ = pill.hide();
+                    } else {
+                        let _ = pill.show();
+                        let _ = pill.set_focus();
+                    }
+                }
+            }
+            "pause_resume" => {
+                if let Some(state) = app.try_state::<AppState>() {
+                    if state.orchestrator.status().phase == AgentPhase::Paused {
+                        state.watchdog.reset_abort();
+                        state.orchestrator.resume();
+                    } else {
+                        state.orchestrator.pause();
+                    }
+                }
+            }
+            "settings" => {
+                let _ = open_settings_window(app.clone());
+            }
+            "quit" => {
+                if let Some(state) = app.try_state::<AppState>() {
+                    state.watchdog.stop();
+                }
+                app.exit(0);
+            }
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click {
+                button: TrayMouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                let app = tray.app_handle();
+                if let Some(pill) = app.get_webview_window("pill") {
+                    let _ = pill.show();
+                    let _ = pill.set_focus();
+                }
+            }
+        });
+
+    if let Some(icon) = app.default_window_icon() {
+        builder = builder.icon(icon.clone());
+    }
+
+    let _ = builder.build(app)?;
+    Ok(())
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    capture::ensure_dpi_aware();
+
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .try_init();
+
+    let settings_store = SettingsStore::new().unwrap_or_else(|_| {
+        SettingsStore::with_path(std::env::temp_dir().join("openfall-settings.json"))
+    });
+    let initial_settings = settings_store.load();
+    let watchdog = SafetyWatchdog::new(initial_settings.double_esc_window_ms, 40);
+    let _ = watchdog.start();
+
+    let state = AppState {
+        settings_store,
+        orchestrator: Arc::new(AgentOrchestrator::new()),
+        watchdog: watchdog.clone(),
+        voice: VoiceController::new(),
+        prev_sample: Arc::new(Mutex::new(None)),
+        live_provider: Mutex::new(None),
+    };
+
+    let ptt_shortcut = Shortcut::new(Some(Modifiers::CONTROL), Code::Space);
+
+    tauri::Builder::default()
+        .plugin(
+            tauri_plugin_global_shortcut::Builder::new()
+                .with_handler(move |app, shortcut, event| {
+                    if shortcut == &ptt_shortcut && event.state() == ShortcutState::Pressed {
+                        if let Some(pill) = app.get_webview_window("pill") {
+                            let _ = pill.show();
+                            let _ = pill.set_focus();
+                        }
+                        if let Some(app_state) = app.try_state::<AppState>() {
+                            match app_state.voice.state() {
+                                VoiceState::Idle => {
+                                    if app_state
+                                        .voice
+                                        .start_recording(spawn_voice_level_callback(app.clone()))
+                                        .is_ok()
+                                    {
+                                        let _ = app.emit(
+                                            "voice:state",
+                                            VoiceStatePayload {
+                                                state: VoiceState::Recording,
+                                                level: 0.0,
+                                                transcript: None,
+                                            },
+                                        );
+                                    }
+                                }
+                                VoiceState::Recording => {
+                                    let app_clone = app.clone();
+                                    tauri::async_runtime::spawn(async move {
+                                        if let Err(err) =
+                                            finish_voice_recording_internal(&app_clone).await
+                                        {
+                                            tracing::warn!("Voice transcription failed: {err}");
+                                        }
+                                    });
+                                }
+                                VoiceState::Transcribing => {}
+                            }
+                        }
+                    }
+                })
+                .build(),
+        )
+        .manage(state)
+        .setup(move |app| {
+            // Exclude OpenFall pill and overlay from screen capture (WDA_EXCLUDEFROMCAPTURE)
+            if let Some(pill) = app.get_webview_window("pill") {
+                let _ = pill.set_content_protected(true);
+            }
+            if let Some(overlay) = app.get_webview_window("overlay") {
+                let _ = overlay.set_content_protected(true);
+                let _ = overlay.set_ignore_cursor_events(true);
+            }
+            // Hide Settings instead of destroying it when the user clicks X.
+            if let Some(settings_win) = app.get_webview_window("settings") {
+                let win_clone = settings_win.clone();
+                settings_win.on_window_event(move |event| {
+                    if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                        api.prevent_close();
+                        let _ = win_clone.hide();
+                    }
+                });
+            }
+            if let Err(err) = app.global_shortcut().register(ptt_shortcut) {
+                tracing::warn!("Could not register Ctrl+Space global shortcut: {err}");
+            }
+            if let Err(err) = setup_tray(app.handle()) {
+                tracing::warn!("Could not initialize system tray: {err}");
+            }
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            list_provider_presets,
+            get_agent_status,
+            get_settings,
+            save_settings,
+            save_api_key,
+            has_api_key,
+            delete_api_key,
+            test_provider_connection,
+            start_task,
+            pause_task,
+            resume_task,
+            stop_task,
+            respond_confirmation,
+            start_voice_recording,
+            stop_voice_recording,
+            open_settings_window,
+            reset_agent_history,
+            resize_pill,
+        ])
+        .build(tauri::generate_context!())
+        .expect("error while building OpenFall")
+        .run(move |_app, event| {
+            if matches!(event, tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit) {
+                watchdog.stop();
+            }
+        });
+}

@@ -1,0 +1,130 @@
+use crate::agent::AgentAction;
+use std::collections::VecDeque;
+
+const DEFAULT_HISTORY_CAP: usize = 12;
+const REPEAT_THRESHOLD: usize = 3;
+
+/// Tracks a rolling history of `(action_signature, screen_changed)` pairs and
+/// emits corrective hints when the agent appears stuck in a loop.
+#[derive(Debug, Clone)]
+pub struct LoopDetector {
+    history: VecDeque<(String, bool)>,
+    cap: usize,
+}
+
+impl Default for LoopDetector {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LoopDetector {
+    pub fn new() -> Self {
+        Self::with_capacity(DEFAULT_HISTORY_CAP)
+    }
+
+    pub fn with_capacity(cap: usize) -> Self {
+        Self {
+            history: VecDeque::with_capacity(cap.max(REPEAT_THRESHOLD)),
+            cap: cap.max(REPEAT_THRESHOLD),
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.history.clear();
+    }
+
+    pub fn len(&self) -> usize {
+        self.history.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.history.is_empty()
+    }
+
+    pub fn record_and_check(&mut self, action: &AgentAction, screen_changed: bool) -> Option<String> {
+        let sig = action.signature();
+        if self.history.len() >= self.cap {
+            self.history.pop_front();
+        }
+        self.history.push_back((sig, screen_changed));
+
+        if self.history.len() < REPEAT_THRESHOLD {
+            return None;
+        }
+
+        let recent: Vec<&(String, bool)> = self.history.iter().rev().take(REPEAT_THRESHOLD).collect();
+        let repeated_action = recent.iter().all(|(s, _)| s == &recent[0].0);
+        let no_screen_change = recent.iter().all(|(_, changed)| !*changed);
+
+        match (repeated_action, no_screen_change) {
+            (true, true) => Some(format!(
+                "You repeated '{}' {} times in a row and the screen did not change. Stop repeating this action; try a different element, coordinate, keyboard shortcut, scrolling, or emit ask_user/fail.",
+                recent[0].0, REPEAT_THRESHOLD
+            )),
+            (true, false) => Some(format!(
+                "You repeated the exact same action '{}' {} times consecutively. Choose a different strategy or check whether the goal is already complete.",
+                recent[0].0, REPEAT_THRESHOLD
+            )),
+            (false, true) => Some(format!(
+                "The screen did not visibly change after the last {} actions. Verify window focus, try clicking a different UI element or using a keyboard shortcut, wait if content is loading, or emit ask_user/fail.",
+                REPEAT_THRESHOLD
+            )),
+            (false, false) => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_three_identical_actions() {
+        let mut detector = LoopDetector::new();
+        let action = AgentAction::ClickElement { id: 5 };
+
+        assert!(detector.record_and_check(&action, true).is_none());
+        assert!(detector.record_and_check(&action, true).is_none());
+        let hint = detector
+            .record_and_check(&action, true)
+            .expect("third identical action should trigger hint");
+        assert!(hint.contains("click_element:5"));
+    }
+
+    #[test]
+    fn detects_three_unchanged_frames_with_different_actions() {
+        let mut detector = LoopDetector::new();
+
+        assert!(detector
+            .record_and_check(&AgentAction::ClickXy { x: 100, y: 100 }, false)
+            .is_none());
+        assert!(detector
+            .record_and_check(&AgentAction::ClickXy { x: 200, y: 200 }, false)
+            .is_none());
+        let hint = detector
+            .record_and_check(&AgentAction::PressKey { key: "enter".into() }, false)
+            .expect("three unchanged frames should trigger hint");
+        assert!(hint.contains("did not visibly change"));
+    }
+
+    #[test]
+    fn caps_history_at_twelve() {
+        let mut detector = LoopDetector::new();
+        for i in 0..20 {
+            let _ = detector.record_and_check(&AgentAction::ClickElement { id: i }, true);
+        }
+        assert_eq!(detector.len(), 12);
+    }
+
+    #[test]
+    fn resets_cleanly() {
+        let mut detector = LoopDetector::new();
+        let action = AgentAction::Wait { ms: 250 };
+        let _ = detector.record_and_check(&action, false);
+        let _ = detector.record_and_check(&action, false);
+        detector.reset();
+        assert!(detector.is_empty());
+        assert!(detector.record_and_check(&action, false).is_none());
+    }
+}

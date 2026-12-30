@@ -1,0 +1,242 @@
+use serde::{Deserialize, Serialize};
+
+#[cfg(windows)]
+mod win32;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UiElement {
+    pub id: u32,
+    pub role: String,
+    pub name: String,
+    pub value: Option<String>,
+    /// Bounding box in normalized [0..1000] coordinates: [left, top, right, bottom].
+    pub bounds: [u32; 4],
+}
+
+impl UiElement {
+    pub fn center(&self) -> (u32, u32) {
+        let [l, t, r, b] = self.bounds;
+        ((l + r) / 2, (t + b) / 2)
+    }
+}
+
+/// Captures interactive UI Automation elements from the foreground window.
+///
+/// Bounding rectangles are normalized into `[0..1000]` relative to `(screen_w, screen_h)`.
+/// Gracefully returns `Ok(vec![])` if COM/UIA is unavailable or fails so callers can
+/// fall back to pure vision seamlessly.
+pub fn capture_foreground_elements(
+    screen_w: u32,
+    screen_h: u32,
+    max_elements: usize,
+) -> Result<Vec<UiElement>, String> {
+    if screen_w == 0 || screen_h == 0 || max_elements == 0 {
+        return Ok(Vec::new());
+    }
+    #[cfg(windows)]
+    {
+        win32::capture_foreground_elements(screen_w, screen_h, max_elements)
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(Vec::new())
+    }
+}
+
+/// Filters noisy, empty, giant, or tiny UIA elements, deduplicates elements whose
+/// centers fall within 10 normalized units on both axes, caps at `max_elements`,
+/// and re-numbers IDs cleanly `1..=N`.
+pub fn filter_and_dedup_elements(raw: Vec<UiElement>, max_elements: usize) -> Vec<UiElement> {
+    if max_elements == 0 {
+        return Vec::new();
+    }
+
+    let mut kept: Vec<UiElement> = Vec::with_capacity(raw.len().min(max_elements));
+    for el in raw {
+        let has_name = !el.name.trim().is_empty();
+        let has_value = !el.value.as_deref().unwrap_or("").trim().is_empty();
+        let is_input = matches!(el.role.as_str(), "edit" | "combo_box");
+        if !has_name && !has_value && !is_input {
+            continue;
+        }
+
+        let [l, t, r, b] = el.bounds;
+        let w = r.saturating_sub(l);
+        let h = b.saturating_sub(t);
+        if w < 8 || h < 8 {
+            continue;
+        }
+        if (w as u64) * (h as u64) > 650_000 {
+            continue;
+        }
+
+        let (cx, cy) = el.center();
+        if let Some(existing) = kept.iter_mut().find(|k| {
+            let (kx, ky) = k.center();
+            cx.abs_diff(kx) <= 10 && cy.abs_diff(ky) <= 10
+        }) {
+            if existing.name.trim().is_empty() && has_name {
+                *existing = el;
+            }
+            continue;
+        }
+
+        kept.push(el);
+    }
+
+    kept.truncate(max_elements);
+    for (idx, el) in kept.iter_mut().enumerate() {
+        el.id = (idx + 1) as u32;
+    }
+    kept
+}
+
+/// Normalizes a physical pixel rectangle `[left, top, right, bottom]` into `[0..1000]`.
+/// Returns `None` if the rectangle is degenerate (zero/negative area) or fully off-screen.
+pub(crate) fn normalize_rect(
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+    screen_w: u32,
+    screen_h: u32,
+) -> Option<[u32; 4]> {
+    if screen_w == 0 || screen_h == 0 || right <= left || bottom <= top {
+        return None;
+    }
+    let sw = screen_w as i32;
+    let sh = screen_h as i32;
+    if right <= 0 || bottom <= 0 || left >= sw || top >= sh {
+        return None;
+    }
+
+    let cl = left.clamp(0, sw) as f64 / screen_w as f64;
+    let ct = top.clamp(0, sh) as f64 / screen_h as f64;
+    let cr = right.clamp(0, sw) as f64 / screen_w as f64;
+    let cb = bottom.clamp(0, sh) as f64 / screen_h as f64;
+
+    let nl = (cl * 1000.0).round().clamp(0.0, 1000.0) as u32;
+    let nt = (ct * 1000.0).round().clamp(0.0, 1000.0) as u32;
+    let nr = (cr * 1000.0).round().clamp(0.0, 1000.0) as u32;
+    let nb = (cb * 1000.0).round().clamp(0.0, 1000.0) as u32;
+
+    if nr <= nl || nb <= nt {
+        return None;
+    }
+    Some([nl, nt, nr, nb])
+}
+
+pub(crate) fn truncate_chars(text: &str, max_chars: usize) -> String {
+    let mut chars = text.chars();
+    let collected: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{collected}...")
+    } else {
+        collected
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn computes_element_center() {
+        let el = UiElement {
+            id: 1,
+            role: "button".into(),
+            name: "OK".into(),
+            value: None,
+            bounds: [100, 200, 300, 400],
+        };
+        assert_eq!(el.center(), (200, 300));
+    }
+
+    #[test]
+    fn normalizes_and_clips_rects() {
+        assert_eq!(
+            normalize_rect(0, 0, 1920, 1080, 1920, 1080),
+            Some([0, 0, 1000, 1000])
+        );
+        assert_eq!(
+            normalize_rect(960, 540, 1440, 810, 1920, 1080),
+            Some([500, 500, 750, 750])
+        );
+        // Partially off-screen gets clipped cleanly
+        assert_eq!(
+            normalize_rect(-50, 100, 192, 200, 1920, 1080),
+            Some([0, 93, 100, 185])
+        );
+    }
+
+    #[test]
+    fn rejects_zero_or_offscreen_rects() {
+        assert_eq!(normalize_rect(10, 10, 10, 50, 1920, 1080), None);
+        assert_eq!(normalize_rect(10, 50, 50, 50, 1920, 1080), None);
+        assert_eq!(normalize_rect(-100, -100, -10, -10, 1920, 1080), None);
+        assert_eq!(normalize_rect(2000, 0, 2100, 100, 1920, 1080), None);
+        assert_eq!(normalize_rect(0, 0, 100, 100, 0, 1080), None);
+    }
+
+    #[test]
+    fn truncates_utf8_safely() {
+        assert_eq!(truncate_chars("hello", 10), "hello");
+        assert_eq!(truncate_chars("héllo world", 5), "héllo...");
+    }
+
+    fn make_el(id: u32, role: &str, name: &str, value: Option<&str>, bounds: [u32; 4]) -> UiElement {
+        UiElement {
+            id,
+            role: role.into(),
+            name: name.into(),
+            value: value.map(str::to_string),
+            bounds,
+        }
+    }
+
+    #[test]
+    fn filter_drops_empty_non_inputs_and_keeps_empty_edits() {
+        let raw = vec![
+            make_el(1, "button", "   ", None, [10, 10, 50, 50]),
+            make_el(2, "list_item", "", Some("  "), [60, 10, 100, 50]),
+            make_el(3, "edit", "", None, [110, 10, 200, 50]),
+            make_el(4, "combo_box", "", None, [210, 10, 300, 50]),
+            make_el(5, "button", "", Some("Submit"), [310, 10, 400, 50]),
+        ];
+        let out = filter_and_dedup_elements(raw, 10);
+        let roles: Vec<&str> = out.iter().map(|e| e.role.as_str()).collect();
+        assert_eq!(roles, vec!["edit", "combo_box", "button"]);
+        assert_eq!(out.iter().map(|e| e.id).collect::<Vec<_>>(), vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn filter_drops_giant_and_tiny_rects() {
+        let raw = vec![
+            make_el(1, "button", "Giant", None, [0, 0, 900, 800]), // area = 720_000
+            make_el(2, "button", "Thin", None, [10, 10, 17, 60]),  // w = 7
+            make_el(3, "button", "Flat", None, [10, 10, 60, 17]),  // h = 7
+            make_el(4, "button", "JustRight", None, [100, 100, 108, 108]), // 8x8
+        ];
+        let out = filter_and_dedup_elements(raw, 10);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].name, "JustRight");
+        assert_eq!(out[0].id, 1);
+    }
+
+    #[test]
+    fn filter_dedups_near_centers_prefers_named_caps_and_renumbers() {
+        let raw = vec![
+            make_el(10, "edit", "", Some("url"), [100, 100, 200, 140]), // center (150, 120)
+            make_el(11, "button", "Address Bar", None, [104, 102, 204, 142]), // center (154, 122)
+            make_el(12, "button", "First", None, [300, 100, 360, 140]), // center (330, 120)
+            make_el(13, "button", "Duplicate", None, [308, 108, 368, 148]), // center (338, 128)
+            make_el(14, "button", "Third", None, [500, 100, 560, 140]),
+        ];
+        let out = filter_and_dedup_elements(raw, 2);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].name, "Address Bar");
+        assert_eq!(out[0].id, 1);
+        assert_eq!(out[1].name, "First");
+        assert_eq!(out[1].id, 2);
+    }
+}

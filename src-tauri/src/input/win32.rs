@@ -1,0 +1,395 @@
+use super::{
+    has_shell_metachar, is_extended_vk, lerp_cursor_path, parse_virtual_key,
+    physical_to_absolute_mouse, resolve_app_target, speed_to_motion_params, validate_open_url,
+    MouseButton,
+};
+use std::env;
+use std::fs;
+use std::mem::size_of;
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::thread;
+use std::time::Duration;
+use windows::Win32::Foundation::POINT;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYBD_EVENT_FLAGS,
+    KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MOUSEEVENTF_ABSOLUTE,
+    MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP,
+    MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL, MOUSEINPUT,
+    MOUSE_EVENT_FLAGS, VIRTUAL_KEY,
+};
+use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
+
+const UNICODE_BATCH_EVENTS: usize = 64;
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+fn send_inputs(inputs: &[INPUT]) -> Result<(), String> {
+    if inputs.is_empty() {
+        return Ok(());
+    }
+    let sent = unsafe { SendInput(inputs, size_of::<INPUT>() as i32) };
+    if sent as usize != inputs.len() {
+        return Err(format!(
+            "SendInput injected {sent}/{} events",
+            inputs.len()
+        ));
+    }
+    Ok(())
+}
+
+fn mouse_input(flags: MOUSE_EVENT_FLAGS, mouse_data: u32) -> INPUT {
+    INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT {
+                dx: 0,
+                dy: 0,
+                mouseData: mouse_data,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    }
+}
+
+fn key_input(vk: u16, scan: u16, flags: KEYBD_EVENT_FLAGS) -> INPUT {
+    INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: VIRTUAL_KEY(vk),
+                wScan: scan,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    }
+}
+
+fn button_flags(button: MouseButton) -> (MOUSE_EVENT_FLAGS, MOUSE_EVENT_FLAGS) {
+    match button {
+        MouseButton::Left => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
+        MouseButton::Right => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
+        MouseButton::Middle => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
+    }
+}
+
+fn key_flags_for_vk(vk: u16, key_up: bool) -> KEYBD_EVENT_FLAGS {
+    let mut flags = KEYBD_EVENT_FLAGS(0);
+    if is_extended_vk(vk) {
+        flags |= KEYEVENTF_EXTENDEDKEY;
+    }
+    if key_up {
+        flags |= KEYEVENTF_KEYUP;
+    }
+    flags
+}
+
+pub(crate) fn get_cursor_pos() -> Result<(i32, i32), String> {
+    let mut pt = POINT::default();
+    unsafe { GetCursorPos(&mut pt) }.map_err(|e| format!("GetCursorPos failed: {e}"))?;
+    Ok((pt.x, pt.y))
+}
+
+fn mouse_move_absolute(x: i32, y: i32, screen_w: u32, screen_h: u32) -> INPUT {
+    let (dx, dy) = physical_to_absolute_mouse(x, y, screen_w, screen_h);
+    INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT {
+                dx,
+                dy,
+                mouseData: 0,
+                dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE,
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    }
+}
+
+pub(crate) fn move_mouse_smooth(x: i32, y: i32, speed_percent: u8) -> Result<(), String> {
+    let start = get_cursor_pos()?;
+    if start == (x, y) {
+        return Ok(());
+    }
+    let (screen_w, screen_h) = unsafe {
+        (
+            GetSystemMetrics(SM_CXSCREEN).max(0) as u32,
+            GetSystemMetrics(SM_CYSCREEN).max(0) as u32,
+        )
+    };
+    let (steps, delay_ms) = speed_to_motion_params(speed_percent);
+    let path = lerp_cursor_path(start, (x, y), steps);
+    let step_delay = Duration::from_millis(delay_ms);
+
+    // Use SendInput so Windows marks the motion with LLMHF_INJECTED, allowing
+    // WH_MOUSE_LL to distinguish OpenFall moves from human mouse takeover.
+    for (px, py) in path {
+        send_inputs(&[mouse_move_absolute(px, py, screen_w, screen_h)])?;
+        thread::sleep(step_delay);
+    }
+    Ok(())
+}
+
+pub(crate) fn click(
+    x: i32,
+    y: i32,
+    button: MouseButton,
+    double: bool,
+    speed_percent: u8,
+) -> Result<(), String> {
+    move_mouse_smooth(x, y, speed_percent)?;
+    if get_cursor_pos()? != (x, y) {
+        return Err("Cursor moved away from the click target. Click cancelled.".into());
+    }
+    let (down, up) = button_flags(button);
+    let click_count = if double { 2 } else { 1 };
+
+    for i in 0..click_count {
+        send_inputs(&[mouse_input(down, 0), mouse_input(up, 0)])?;
+        if i + 1 < click_count {
+            thread::sleep(Duration::from_millis(45));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn drag(
+    from_x: i32,
+    from_y: i32,
+    to_x: i32,
+    to_y: i32,
+    speed_percent: u8,
+) -> Result<(), String> {
+    move_mouse_smooth(from_x, from_y, speed_percent)?;
+    send_inputs(&[mouse_input(MOUSEEVENTF_LEFTDOWN, 0)])?;
+    thread::sleep(Duration::from_millis(30));
+
+    let move_result = move_mouse_smooth(to_x, to_y, speed_percent);
+    thread::sleep(Duration::from_millis(20));
+    let up_result = send_inputs(&[mouse_input(MOUSEEVENTF_LEFTUP, 0)]);
+
+    move_result.and(up_result)
+}
+
+pub(crate) fn scroll(delta_y: i32) -> Result<(), String> {
+    send_inputs(&[mouse_input(MOUSEEVENTF_WHEEL, delta_y as u32)])
+}
+
+pub(crate) fn type_text(text: &str) -> Result<(), String> {
+    if text.is_empty() {
+        return Ok(());
+    }
+    let mut batch = Vec::with_capacity(UNICODE_BATCH_EVENTS);
+    for unit in text.encode_utf16() {
+        batch.push(key_input(0, unit, KEYEVENTF_UNICODE));
+        batch.push(key_input(0, unit, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP));
+        if batch.len() >= UNICODE_BATCH_EVENTS {
+            send_inputs(&batch)?;
+            batch.clear();
+        }
+    }
+    if !batch.is_empty() {
+        send_inputs(&batch)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn press_key(key_name: &str) -> Result<(), String> {
+    let vk = parse_virtual_key(key_name)
+        .ok_or_else(|| format!("Unsupported virtual key: '{key_name}'"))?;
+    send_inputs(&[
+        key_input(vk, 0, key_flags_for_vk(vk, false)),
+        key_input(vk, 0, key_flags_for_vk(vk, true)),
+    ])
+}
+
+pub(crate) fn hotkey(keys: &[String]) -> Result<(), String> {
+    if keys.is_empty() {
+        return Err("Hotkey requires at least one key".into());
+    }
+    let mut vks = Vec::with_capacity(keys.len());
+    for key in keys {
+        let vk = parse_virtual_key(key)
+            .ok_or_else(|| format!("Unsupported virtual key in hotkey: '{key}'"))?;
+        vks.push(vk);
+    }
+
+    let (last, modifiers) = vks
+        .split_last()
+        .ok_or_else(|| "Hotkey requires at least one key".to_string())?;
+
+    if !modifiers.is_empty() {
+        let downs: Vec<INPUT> = modifiers
+            .iter()
+            .map(|&vk| key_input(vk, 0, key_flags_for_vk(vk, false)))
+            .collect();
+        send_inputs(&downs)?;
+        thread::sleep(Duration::from_millis(12));
+    }
+
+    let tap_res = send_inputs(&[
+        key_input(*last, 0, key_flags_for_vk(*last, false)),
+        key_input(*last, 0, key_flags_for_vk(*last, true)),
+    ]);
+
+    if !modifiers.is_empty() {
+        thread::sleep(Duration::from_millis(12));
+        let ups: Vec<INPUT> = modifiers
+            .iter()
+            .rev()
+            .map(|&vk| key_input(vk, 0, key_flags_for_vk(vk, true)))
+            .collect();
+        let up_res = send_inputs(&ups);
+        return tap_res.and(up_res);
+    }
+
+    tap_res
+}
+
+fn parse_version_dir(name: &str) -> Option<Vec<u32>> {
+    let rest = name.strip_prefix("app-")?;
+    let parts = rest
+        .split('.')
+        .map(|p| p.parse::<u32>().ok())
+        .collect::<Option<Vec<u32>>>()?;
+    (!parts.is_empty()).then_some(parts)
+}
+
+fn find_latest_discord_exe(local_app_data: &Path) -> Option<PathBuf> {
+    let discord_root = local_app_data.join("Discord");
+    let entries = fs::read_dir(&discord_root).ok()?;
+    let mut best: Option<(Vec<u32>, PathBuf)> = None;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let Some(name) = entry.file_name().into_string().ok() else {
+            continue;
+        };
+        let Some(ver) = parse_version_dir(&name) else {
+            continue;
+        };
+        let exe = path.join("Discord.exe");
+        if exe.is_file() && best.as_ref().is_none_or(|(b, _)| ver > *b) {
+            best = Some((ver, exe));
+        }
+    }
+    best.map(|(_, exe)| exe)
+}
+
+pub(crate) fn find_installed_app_exe(app_key: &str) -> Option<PathBuf> {
+    let pf = env::var_os("ProgramFiles").map(PathBuf::from);
+    let pf86 = env::var_os("ProgramFiles(x86)").map(PathBuf::from);
+    let local = env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    let roaming = env::var_os("APPDATA").map(PathBuf::from);
+
+    let key = app_key.trim().to_ascii_lowercase();
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    match key.as_str() {
+        "chrome" | "google chrome" | "chrome.exe" => {
+            for base in [pf.as_deref(), pf86.as_deref(), local.as_deref()].into_iter().flatten() {
+                candidates.push(base.join(r"Google\Chrome\Application\chrome.exe"));
+            }
+        }
+        "edge" | "microsoft edge" | "msedge.exe" => {
+            for base in [pf86.as_deref(), pf.as_deref()].into_iter().flatten() {
+                candidates.push(base.join(r"Microsoft\Edge\Application\msedge.exe"));
+            }
+        }
+        "firefox" | "firefox.exe" => {
+            for base in [pf.as_deref(), pf86.as_deref()].into_iter().flatten() {
+                candidates.push(base.join(r"Mozilla Firefox\firefox.exe"));
+            }
+        }
+        "vscode" | "vs code" | "visual studio code" | "code" | "code.exe" => {
+            if let Some(base) = local.as_deref() {
+                candidates.push(base.join(r"Programs\Microsoft VS Code\Code.exe"));
+                candidates.push(base.join(r"Microsoft\WindowsApps\code.exe"));
+            }
+            for base in [pf.as_deref(), pf86.as_deref()].into_iter().flatten() {
+                candidates.push(base.join(r"Microsoft VS Code\Code.exe"));
+            }
+        }
+        "discord" | "discord:" => {
+            if let Some(base) = local.as_deref() {
+                if let Some(exe) = find_latest_discord_exe(base) {
+                    return Some(exe);
+                }
+            }
+        }
+        "spotify" | "spotify:" => {
+            if let Some(base) = roaming.as_deref() {
+                candidates.push(base.join(r"Spotify\Spotify.exe"));
+            }
+            if let Some(base) = local.as_deref() {
+                candidates.push(base.join(r"Microsoft\WindowsApps\Spotify.exe"));
+            }
+        }
+        "word" | "microsoft word" | "winword.exe" => {
+            for base in [pf.as_deref(), pf86.as_deref()].into_iter().flatten() {
+                candidates.push(base.join(r"Microsoft Office\root\Office16\WINWORD.EXE"));
+            }
+        }
+        "excel" | "microsoft excel" | "excel.exe" => {
+            for base in [pf.as_deref(), pf86.as_deref()].into_iter().flatten() {
+                candidates.push(base.join(r"Microsoft Office\root\Office16\EXCEL.EXE"));
+            }
+        }
+        "terminal" | "windows terminal" | "wt" | "wt.exe" => {
+            if let Some(base) = local.as_deref() {
+                candidates.push(base.join(r"Microsoft\WindowsApps\wt.exe"));
+            }
+        }
+        _ => {}
+    }
+
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+pub(crate) fn open_app(name: &str) -> Result<(), String> {
+    let (program, args) = resolve_app_target(name)?;
+
+    // 1. Prefer an explicit installed binary path spawned with no shell.
+    if let Some(exe_path) = find_installed_app_exe(&program) {
+        return Command::new(exe_path)
+            .args(&args)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("Failed to open app '{name}': {e}"));
+    }
+
+    // 2. Try direct spawn for non-URI targets available on PATH / System32.
+    if !program.contains(':')
+        && Command::new(&program).args(&args).spawn().is_ok()
+    {
+        return Ok(());
+    }
+
+    // 3. Fallback to `cmd.exe /C start "" <target>` so Windows resolves App Paths
+    //    registry entries and URI schemes (never `explorer.exe chrome.exe`).
+    if has_shell_metachar(&program) || args.iter().any(|a| has_shell_metachar(a)) {
+        return Err(format!("Unsafe characters in app target: '{program}'"));
+    }
+    Command::new("cmd.exe")
+        .creation_flags(CREATE_NO_WINDOW)
+        .args(["/C", "start", "", &program])
+        .args(&args)
+        .spawn()
+        .map_err(|e| format!("Failed to open app '{name}': {e}"))?;
+    Ok(())
+}
+
+pub(crate) fn open_url(url: &str) -> Result<(), String> {
+    let safe_url = validate_open_url(url)?;
+    Command::new("explorer.exe")
+        .arg(&safe_url)
+        .spawn()
+        .map_err(|e| format!("Failed to open URL '{safe_url}': {e}"))?;
+    Ok(())
+}

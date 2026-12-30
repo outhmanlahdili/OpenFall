@@ -1,0 +1,439 @@
+#[cfg(windows)]
+mod win32;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MouseButton {
+    Left,
+    Right,
+    Middle,
+}
+
+/// Generates smooth interpolated points between two screen positions for natural mouse movement.
+pub fn lerp_cursor_path(from: (i32, i32), to: (i32, i32), steps: u32) -> Vec<(i32, i32)> {
+    let steps = steps.max(1);
+    (1..=steps)
+        .map(|i| {
+            let t = i as f64 / steps as f64;
+            // Smoothstep easing for natural deceleration
+            let eased = t * t * (3.0 - 2.0 * t);
+            let x = from.0 as f64 + (to.0 - from.0) as f64 * eased;
+            let y = from.1 as f64 + (to.1 - from.1) as f64 * eased;
+            (x.round() as i32, y.round() as i32)
+        })
+        .collect()
+}
+
+/// Maps a human-readable key name (case-insensitive) to its Windows Virtual-Key code.
+pub fn parse_virtual_key(key_name: &str) -> Option<u16> {
+    if key_name == " " {
+        return Some(0x20); // VK_SPACE
+    }
+    let trimmed = key_name.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    match lower.as_str() {
+        "enter" | "return" => Some(0x0D),
+        "tab" => Some(0x09),
+        "escape" | "esc" => Some(0x1B),
+        "space" | "spacebar" => Some(0x20),
+        "backspace" | "back" => Some(0x08),
+        "delete" | "del" => Some(0x2E),
+        "ctrl" | "control" => Some(0x11),
+        "alt" | "menu" => Some(0x12),
+        "shift" => Some(0x10),
+        "win" | "super" | "meta" | "windows" => Some(0x5B),
+        "up" | "arrowup" => Some(0x26),
+        "down" | "arrowdown" => Some(0x28),
+        "left" | "arrowleft" => Some(0x25),
+        "right" | "arrowright" => Some(0x27),
+        "home" => Some(0x24),
+        "end" => Some(0x23),
+        "pageup" | "pgup" => Some(0x21),
+        "pagedown" | "pgdn" => Some(0x22),
+        "insert" | "ins" => Some(0x2D),
+        "f1" => Some(0x70),
+        "f2" => Some(0x71),
+        "f3" => Some(0x72),
+        "f4" => Some(0x73),
+        "f5" => Some(0x74),
+        "f6" => Some(0x75),
+        "f7" => Some(0x76),
+        "f8" => Some(0x77),
+        "f9" => Some(0x78),
+        "f10" => Some(0x79),
+        "f11" => Some(0x7A),
+        "f12" => Some(0x7B),
+        s if s.len() == 1 => {
+            let b = s.as_bytes()[0];
+            if b.is_ascii_lowercase() {
+                Some(b.to_ascii_uppercase() as u16)
+            } else if b.is_ascii_digit() {
+                Some(b as u16)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn is_extended_vk(vk: u16) -> bool {
+    matches!(
+        vk,
+        0x21..=0x28 // Prior, Next, End, Home, Left, Up, Right, Down
+            | 0x2D  // Insert
+            | 0x2E  // Delete
+            | 0x5B  // LWin
+            | 0x5C  // RWin
+    )
+}
+
+/// Maps physical screen pixel coordinates `(x, y)` to Win32 `0..=65535`
+/// absolute mouse coordinates for `SendInput(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE)`.
+pub fn physical_to_absolute_mouse(x: i32, y: i32, screen_w: u32, screen_h: u32) -> (i32, i32) {
+    // SendInput maps each bucket of the 16-bit range to one physical pixel.
+    fn axis(pixel: i32, size: u32) -> i32 {
+        if size <= 1 || pixel <= 0 {
+            0
+        } else if pixel as u32 >= size - 1 {
+            65535
+        } else {
+            ((i64::from(pixel) * 65536 + 32768) / i64::from(size)) as i32
+        }
+    }
+    (axis(x, screen_w), axis(y, screen_h))
+}
+
+pub(crate) fn speed_to_motion_params(speed_percent: u8) -> (u32, u64) {
+    let clamped = speed_percent.clamp(10, 100);
+    // 100% -> 4 steps @ 2ms; 10% -> 24 steps @ 12ms
+    let t = (100 - clamped) as f64 / 90.0;
+    let steps = (4.0 + t * 20.0).round() as u32;
+    let delay_ms = (2.0 + t * 10.0).round() as u64;
+    (steps, delay_ms)
+}
+
+pub fn get_cursor_pos() -> Result<(i32, i32), String> {
+    #[cfg(windows)]
+    {
+        win32::get_cursor_pos()
+    }
+    #[cfg(not(windows))]
+    {
+        Err("Input automation is only supported on Windows".into())
+    }
+}
+
+pub fn move_mouse_smooth(x: i32, y: i32, speed_percent: u8) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        win32::move_mouse_smooth(x, y, speed_percent)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (x, y, speed_percent);
+        Err("Input automation is only supported on Windows".into())
+    }
+}
+
+pub fn click(
+    x: i32,
+    y: i32,
+    button: MouseButton,
+    double: bool,
+    speed_percent: u8,
+) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        win32::click(x, y, button, double, speed_percent)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (x, y, button, double, speed_percent);
+        Err("Input automation is only supported on Windows".into())
+    }
+}
+
+pub fn drag(
+    from_x: i32,
+    from_y: i32,
+    to_x: i32,
+    to_y: i32,
+    speed_percent: u8,
+) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        win32::drag(from_x, from_y, to_x, to_y, speed_percent)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (from_x, from_y, to_x, to_y, speed_percent);
+        Err("Input automation is only supported on Windows".into())
+    }
+}
+
+pub fn scroll(delta_y: i32) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        win32::scroll(delta_y)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = delta_y;
+        Err("Input automation is only supported on Windows".into())
+    }
+}
+
+pub fn type_text(text: &str) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        win32::type_text(text)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = text;
+        Err("Input automation is only supported on Windows".into())
+    }
+}
+
+pub fn press_key(key_name: &str) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        win32::press_key(key_name)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = key_name;
+        Err("Input automation is only supported on Windows".into())
+    }
+}
+
+pub fn hotkey(keys: &[String]) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        win32::hotkey(keys)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = keys;
+        Err("Input automation is only supported on Windows".into())
+    }
+}
+
+/// Validates that a URL uses an allowed web scheme (`http://` or `https://`).
+pub fn validate_open_url(url: &str) -> Result<String, String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return Err("URL must not be empty".into());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if !(lower.starts_with("https://") || lower.starts_with("http://")) {
+        return Err("Only http:// and https:// URLs are allowed".into());
+    }
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("URL contains invalid whitespace or control characters".into());
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Returns `true` if a string contains shell metacharacters unsafe for `cmd.exe /C start`.
+#[cfg(windows)]
+pub(crate) fn has_shell_metachar(s: &str) -> bool {
+    s.chars().any(|c| {
+        matches!(
+            c,
+            '&' | '|' | ';' | '<' | '>' | '^' | '%' | '!' | '(' | ')' | '"' | '\'' | '`' | '$' | '\r' | '\n'
+        )
+    })
+}
+
+/// Resolves a friendly desktop app name (or safe executable name) to a Windows launch target.
+pub fn resolve_app_target(name: &str) -> Result<(String, Vec<String>), String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err("App name must not be empty".into());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let mapped = match lower.as_str() {
+        "chrome" | "google chrome" => ("chrome.exe", vec![]),
+        "edge" | "microsoft edge" => ("msedge.exe", vec![]),
+        "firefox" => ("firefox.exe", vec![]),
+        "notepad" => ("notepad.exe", vec![]),
+        "calculator" | "calc" => ("calc.exe", vec![]),
+        "explorer" | "file explorer" | "files" => ("explorer.exe", vec![]),
+        "settings" | "windows settings" => ("ms-settings:", vec![]),
+        "task manager" | "taskmgr" => ("taskmgr.exe", vec![]),
+        "paint" | "mspaint" => ("mspaint.exe", vec![]),
+        "terminal" | "windows terminal" | "wt" => ("wt.exe", vec![]),
+        "powershell" => ("powershell.exe", vec![]),
+        "cmd" | "command prompt" => ("cmd.exe", vec![]),
+        "vscode" | "vs code" | "visual studio code" | "code" => ("code.exe", vec![]),
+        "spotify" => ("spotify:", vec![]),
+        "discord" => ("discord:", vec![]),
+        "word" | "microsoft word" => ("winword.exe", vec![]),
+        "excel" | "microsoft excel" => ("excel.exe", vec![]),
+        _ => {
+            // Allow safe alphanumeric executable / protocol names with no shell metacharacters.
+            let is_safe = trimmed.len() <= 64
+                && trimmed
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '-' | '_' | '.'));
+            if !is_safe {
+                return Err(format!("Unsafe or unsupported app name: '{trimmed}'"));
+            }
+            return Ok((trimmed.to_string(), Vec::new()));
+        }
+    };
+    Ok((
+        mapped.0.to_string(),
+        mapped.1.into_iter().map(str::to_string).collect(),
+    ))
+}
+
+pub fn open_app(name: &str) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        win32::open_app(name)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = name;
+        Err("Opening apps is only supported on Windows".into())
+    }
+}
+
+pub fn open_url(url: &str) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        win32::open_url(url)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = url;
+        Err("Opening URLs is only supported on Windows".into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn smooth_path_ends_at_target() {
+        let path = lerp_cursor_path((0, 0), (100, 200), 5);
+        assert_eq!(path.len(), 5);
+        assert_eq!(*path.last().unwrap(), (100, 200));
+    }
+
+    #[test]
+    fn parses_named_virtual_keys_case_insensitively() {
+        assert_eq!(parse_virtual_key("enter"), Some(0x0D));
+        assert_eq!(parse_virtual_key("RETURN"), Some(0x0D));
+        assert_eq!(parse_virtual_key("Tab"), Some(0x09));
+        assert_eq!(parse_virtual_key("esc"), Some(0x1B));
+        assert_eq!(parse_virtual_key("Escape"), Some(0x1B));
+        assert_eq!(parse_virtual_key("space"), Some(0x20));
+        assert_eq!(parse_virtual_key(" "), Some(0x20));
+        assert_eq!(parse_virtual_key("backspace"), Some(0x08));
+        assert_eq!(parse_virtual_key("del"), Some(0x2E));
+        assert_eq!(parse_virtual_key("DELETE"), Some(0x2E));
+        assert_eq!(parse_virtual_key("ctrl"), Some(0x11));
+        assert_eq!(parse_virtual_key("Control"), Some(0x11));
+        assert_eq!(parse_virtual_key("alt"), Some(0x12));
+        assert_eq!(parse_virtual_key("shift"), Some(0x10));
+        assert_eq!(parse_virtual_key("win"), Some(0x5B));
+        assert_eq!(parse_virtual_key("super"), Some(0x5B));
+        assert_eq!(parse_virtual_key("meta"), Some(0x5B));
+    }
+
+    #[test]
+    fn parses_navigation_function_and_alphanumeric_keys() {
+        assert_eq!(parse_virtual_key("up"), Some(0x26));
+        assert_eq!(parse_virtual_key("down"), Some(0x28));
+        assert_eq!(parse_virtual_key("left"), Some(0x25));
+        assert_eq!(parse_virtual_key("right"), Some(0x27));
+        assert_eq!(parse_virtual_key("home"), Some(0x24));
+        assert_eq!(parse_virtual_key("end"), Some(0x23));
+        assert_eq!(parse_virtual_key("pageup"), Some(0x21));
+        assert_eq!(parse_virtual_key("pagedown"), Some(0x22));
+        assert_eq!(parse_virtual_key("insert"), Some(0x2D));
+        assert_eq!(parse_virtual_key("f1"), Some(0x70));
+        assert_eq!(parse_virtual_key("F12"), Some(0x7B));
+        assert_eq!(parse_virtual_key("a"), Some(b'A' as u16));
+        assert_eq!(parse_virtual_key("Z"), Some(b'Z' as u16));
+        assert_eq!(parse_virtual_key("0"), Some(b'0' as u16));
+        assert_eq!(parse_virtual_key("9"), Some(b'9' as u16));
+        assert_eq!(parse_virtual_key("  c  "), Some(b'C' as u16));
+    }
+
+    #[test]
+    fn rejects_unknown_virtual_keys() {
+        assert_eq!(parse_virtual_key(""), None);
+        assert_eq!(parse_virtual_key("f13"), None);
+        assert_eq!(parse_virtual_key("nonexistent"), None);
+        assert_eq!(parse_virtual_key("©"), None);
+    }
+
+    #[test]
+    fn motion_params_clamp_speed_percent() {
+        let (slow_steps, slow_delay) = speed_to_motion_params(0);
+        let (ten_steps, ten_delay) = speed_to_motion_params(10);
+        assert_eq!((slow_steps, slow_delay), (ten_steps, ten_delay));
+
+        let (fast_steps, fast_delay) = speed_to_motion_params(100);
+        assert!(fast_steps < slow_steps);
+        assert!(fast_delay < slow_delay);
+    }
+
+    #[test]
+    fn maps_physical_to_absolute_mouse_coords() {
+        for width in [1366, 1920, 2560, 3840] {
+            for x in 0..width {
+                let (dx, _) = physical_to_absolute_mouse(x, 0, width as u32, 1080);
+                assert_eq!(dx * width / 65536, x);
+            }
+        }
+        assert_eq!(physical_to_absolute_mouse(0, 0, 1920, 1080), (0, 0));
+        assert_eq!(
+            physical_to_absolute_mouse(1919, 1079, 1920, 1080),
+            (65535, 65535)
+        );
+        assert_eq!(physical_to_absolute_mouse(-50, 5000, 1920, 1080), (0, 65535));
+        assert_eq!(physical_to_absolute_mouse(100, 100, 1, 1), (0, 0));
+    }
+
+    #[test]
+    fn validates_urls_and_resolves_apps_safely() {
+        assert_eq!(
+            validate_open_url("https://google.com").unwrap(),
+            "https://google.com"
+        );
+        assert!(validate_open_url("javascript:alert(1)").is_err());
+        assert!(validate_open_url("file:///C:/Windows/System32").is_err());
+        assert!(validate_open_url("https://bad url.com").is_err());
+
+        assert_eq!(resolve_app_target("Chrome").unwrap(), ("chrome.exe".into(), vec![]));
+        assert_eq!(resolve_app_target("edge").unwrap(), ("msedge.exe".into(), vec![]));
+        assert_eq!(resolve_app_target("firefox").unwrap(), ("firefox.exe".into(), vec![]));
+        assert_eq!(resolve_app_target("vscode").unwrap(), ("code.exe".into(), vec![]));
+        assert_eq!(resolve_app_target("settings").unwrap(), ("ms-settings:".into(), vec![]));
+        assert_eq!(resolve_app_target("discord").unwrap(), ("discord:".into(), vec![]));
+        assert_eq!(resolve_app_target("spotify").unwrap(), ("spotify:".into(), vec![]));
+        assert_eq!(resolve_app_target("word").unwrap(), ("winword.exe".into(), vec![]));
+        assert_eq!(resolve_app_target("excel").unwrap(), ("excel.exe".into(), vec![]));
+        assert_eq!(resolve_app_target("explorer").unwrap(), ("explorer.exe".into(), vec![]));
+        assert_eq!(resolve_app_target("notepad").unwrap(), ("notepad.exe".into(), vec![]));
+        assert!(resolve_app_target("notepad & calc").is_err());
+        assert!(resolve_app_target("chrome|whoami").is_err());
+        assert!(resolve_app_target("app;rm").is_err());
+        assert!(resolve_app_target("app$(id)").is_err());
+        assert!(resolve_app_target("app%PATH%").is_err());
+        assert!(resolve_app_target("app`id`").is_err());
+        assert!(resolve_app_target("app\"x").is_err());
+        assert!(resolve_app_target("app'x").is_err());
+        assert!(resolve_app_target("app<in>out").is_err());
+        assert!(resolve_app_target("app^x!").is_err());
+    }
+}

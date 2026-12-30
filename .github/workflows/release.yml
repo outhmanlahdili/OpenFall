@@ -1,0 +1,82 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  release-windows:
+    name: Build & Publish Windows Installers (NSIS / MSI)
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Setup Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust dependencies and build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build Tauri installers and create draft GitHub Release
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # ------------------------------------------------------------------
+          # Optional: Tauri Updater Artifact Signing
+          # Generate a keypair with: `pnpm tauri signer generate -w ~/.tauri/openfall.key`
+          # Store the private key and password as repository secrets and
+          # uncomment both lines below when tauri-plugin-updater is enabled.
+          # ------------------------------------------------------------------
+          # TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          # TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          #
+          # ------------------------------------------------------------------
+          # Optional: Windows Authenticode Code Signing
+          # Required to avoid Windows SmartScreen "Unknown Publisher" warnings.
+          # Provide a base64-encoded PFX certificate and password (or configure
+          # Azure Trusted Signing / SignTool in bundle.windows.signCommand),
+          # then add them to repository secrets and uncomment below:
+          # ------------------------------------------------------------------
+          # WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE }}
+          # WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+        with:
+          tagName: ${{ github.ref_name }}
+          releaseName: 'OpenFall ${{ github.ref_name }}'
+          releaseBody: |
+            ## OpenFall ${{ github.ref_name }}
+
+            See [CHANGELOG.md](https://github.com/${{ github.repository }}/blob/${{ github.ref_name }}/CHANGELOG.md) for full release notes.
+
+            ### Downloads (Windows 10 2004+ / Windows 11, x64)
+            - **NSIS Installer (`.exe`)** — recommended for most users.
+            - **Windows Installer (`.msi`)** — suitable for enterprise / managed deployments.
+
+            > **Note:** Unsigned builds may trigger a Windows SmartScreen prompt. Always verify downloads come from this repository's official Releases page.
+          releaseDraft: true
+          prerelease: false
+          args: --bundles nsis,msi

@@ -1,0 +1,1113 @@
+use crate::agent::{AgentAction, AgentPhase, AgentStatus, LoopDetector};
+use crate::providers::{ModelRequest, VisionProvider};
+use crate::uia::UiElement;
+use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::sync::{oneshot, Notify};
+use tracing::{info, warn};
+
+const CONTROL_POLL_INTERVAL_MS: u64 = 50;
+const DEFAULT_MAX_STEPS: u32 = 25;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConfirmDecision {
+    AllowOnce,
+    AllowTask,
+    Cancel,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StepRecord {
+    pub step: u32,
+    pub action_label: String,
+    pub detail: String,
+    pub timestamp_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConfirmRequest {
+    pub request_id: String,
+    pub action_label: String,
+    pub detail: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct ObservedScreen {
+    pub width: u32,
+    pub height: u32,
+    pub jpeg_base64: String,
+    pub changed: bool,
+    pub foreground_title: String,
+    pub elements: Vec<UiElement>,
+}
+
+pub trait AgentEnvironment: Send + Sync {
+    fn observe(&self) -> Result<ObservedScreen, String>;
+    fn execute(
+        &self,
+        action: &AgentAction,
+        elements: &[UiElement],
+        speed_percent: u8,
+    ) -> Result<Option<(i32, i32)>, String>;
+    fn check_risk(&self, action: &AgentAction, target_label: Option<&str>) -> Option<String>;
+    fn is_aborted(&self) -> bool;
+    fn abort_reason(&self) -> Option<String>;
+    fn set_active(&self, active: bool);
+    fn on_status(&self, status: &AgentStatus);
+    fn on_step(&self, step: &StepRecord);
+    fn on_confirm_request(&self, req: &ConfirmRequest);
+    fn on_ripple(&self, x: i32, y: i32, label: Option<&str>);
+}
+
+struct ActiveGuard<'a> {
+    env: &'a dyn AgentEnvironment,
+}
+
+impl Drop for ActiveGuard<'_> {
+    fn drop(&mut self) {
+        self.env.set_active(false);
+    }
+}
+
+struct RunningGuard<'a> {
+    flag: &'a AtomicBool,
+}
+
+impl Drop for RunningGuard<'_> {
+    fn drop(&mut self) {
+        self.flag.store(false, Ordering::SeqCst);
+    }
+}
+
+pub struct AgentOrchestrator {
+    status: Mutex<AgentStatus>,
+    history: Mutex<Vec<StepRecord>>,
+    running: AtomicBool,
+    paused: AtomicBool,
+    stop_requested: AtomicBool,
+    resume_notify: Notify,
+    pending_confirm: Mutex<Option<(String, oneshot::Sender<ConfirmDecision>)>>,
+    confirm_counter: AtomicU64,
+}
+
+impl Default for AgentOrchestrator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AgentOrchestrator {
+    pub fn new() -> Self {
+        Self {
+            status: Mutex::new(AgentStatus::default()),
+            history: Mutex::new(Vec::new()),
+            running: AtomicBool::new(false),
+            paused: AtomicBool::new(false),
+            stop_requested: AtomicBool::new(false),
+            resume_notify: Notify::new(),
+            pending_confirm: Mutex::new(None),
+            confirm_counter: AtomicU64::new(1),
+        }
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.running.load(Ordering::SeqCst)
+    }
+
+    pub fn status(&self) -> AgentStatus {
+        self.status
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn history(&self) -> Vec<StepRecord> {
+        self.history
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn reset_history(&self) {
+        self.history
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+
+    pub fn pause(&self) {
+        self.paused.store(true, Ordering::SeqCst);
+        let mut st = self.status.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(
+            st.phase,
+            AgentPhase::Observing | AgentPhase::Thinking | AgentPhase::Acting | AgentPhase::Confirming
+        ) {
+            st.phase = AgentPhase::Paused;
+        }
+    }
+
+    pub fn resume(&self) {
+        self.paused.store(false, Ordering::SeqCst);
+        self.resume_notify.notify_waiters();
+    }
+
+    pub fn stop(&self) {
+        self.stop_requested.store(true, Ordering::SeqCst);
+        self.paused.store(false, Ordering::SeqCst);
+        self.resume_notify.notify_waiters();
+
+        let pending = self
+            .pending_confirm
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some((_, tx)) = pending {
+            let _ = tx.send(ConfirmDecision::Cancel);
+        }
+    }
+
+    pub fn respond_confirmation(
+        &self,
+        request_id: &str,
+        decision: ConfirmDecision,
+    ) -> Result<(), String> {
+        let mut guard = self
+            .pending_confirm
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        let Some((pending_id, _)) = guard.as_ref() else {
+            return Err("No pending confirmation request".to_string());
+        };
+        if pending_id != request_id {
+            return Err(format!(
+                "Confirmation request_id mismatch (expected '{pending_id}', got '{request_id}')"
+            ));
+        }
+
+        let (_, tx) = guard.take().expect("checked Some above");
+        tx.send(decision)
+            .map_err(|_| "Confirmation waiter is no longer listening".to_string())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_task(
+        &self,
+        prompt: String,
+        provider: Arc<dyn VisionProvider>,
+        env: Arc<dyn AgentEnvironment>,
+        provider_id: String,
+        model: String,
+        confirm_high_risk: bool,
+        speed_percent: u8,
+        max_steps: u32,
+    ) -> Result<AgentStatus, String> {
+        if self
+            .running
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return Err(
+                "A task is already running. Stop or wait for it to finish first.".to_string(),
+            );
+        }
+        let _running_guard = RunningGuard { flag: &self.running };
+
+        let max_steps = if max_steps == 0 {
+            DEFAULT_MAX_STEPS
+        } else {
+            max_steps
+        };
+
+        self.stop_requested.store(false, Ordering::SeqCst);
+        self.paused.store(false, Ordering::SeqCst);
+        self.pending_confirm
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        self.reset_history();
+
+        self.update_status(env.as_ref(), |st| {
+            *st = AgentStatus {
+                phase: AgentPhase::Observing,
+                active_provider: provider_id,
+                active_model: model,
+                last_action: String::new(),
+                steps_completed: 0,
+                error_message: None,
+            };
+        });
+
+        env.set_active(true);
+        let _active_guard = ActiveGuard { env: env.as_ref() };
+
+        if self.should_abort(env.as_ref()) {
+            return Ok(self.finish_aborted(env.as_ref()));
+        }
+
+        let mut observed = match env.observe() {
+            Ok(screen) => screen,
+            Err(err) => return Err(self.finish_error(env.as_ref(), err)),
+        };
+
+        let mut loop_detector = LoopDetector::new();
+        let mut stuck_hint: Option<String> = None;
+        let mut allow_task_risk = false;
+        let mut executed_actions: u32 = 0;
+        let mut consecutive_recoverable_errors: u32 = 0;
+
+        // Only executed actions consume the budget. Allow a final completion check.
+        loop {
+            let step = executed_actions.saturating_add(1);
+            if !self.wait_if_paused(env.as_ref()).await {
+                return Ok(self.finish_aborted(env.as_ref()));
+            }
+
+            self.update_status(env.as_ref(), |st| {
+                st.phase = AgentPhase::Thinking;
+                st.error_message = None;
+            });
+
+            let history_snapshot = self.history();
+            let req = ModelRequest {
+                goal: &prompt,
+                screenshot_base64: &observed.jpeg_base64,
+                screen_width: observed.width,
+                screen_height: observed.height,
+                foreground_title: &observed.foreground_title,
+                elements: &observed.elements,
+                history: &history_snapshot,
+                stuck_hint: stuck_hint.as_deref(),
+            };
+
+            let action = match provider.next_action(&req).await {
+                Ok(act) => act,
+                Err(err)
+                    if err.contains("Failed to parse valid AgentAction JSON")
+                        && consecutive_recoverable_errors < 2 =>
+                {
+                    consecutive_recoverable_errors += 1;
+                    warn!("Recoverable parse error on step {step}");
+                    observed = env.observe().map_err(|e| self.finish_error(env.as_ref(), e))?;
+                    stuck_hint = Some(
+                        "Your previous response was not valid JSON matching an AgentAction schema. Respond with ONE valid action or tool call."
+                            .to_string(),
+                    );
+                    continue;
+                }
+                Err(err) => return Err(self.finish_error(env.as_ref(), err)),
+            };
+
+            if self.should_abort(env.as_ref()) {
+                return Ok(self.finish_aborted(env.as_ref()));
+            }
+
+            match &action {
+                AgentAction::Done { summary } => {
+                    self.record_step(env.as_ref(), step, &action);
+                    let final_status = self.update_status(env.as_ref(), |st| {
+                        st.phase = AgentPhase::Done;
+                        st.last_action = summary.clone();
+                        st.steps_completed = executed_actions;
+                        st.error_message = None;
+                    });
+                    info!("Agent task finished in {executed_actions} action(s)");
+                    return Ok(final_status);
+                }
+                AgentAction::Fail { reason } => {
+                    self.record_step(env.as_ref(), step, &action);
+                    let final_status = self.update_status(env.as_ref(), |st| {
+                        st.phase = AgentPhase::Error;
+                        st.last_action = reason.clone();
+                        st.steps_completed = executed_actions;
+                        st.error_message = Some(reason.clone());
+                    });
+                    warn!("Agent task reported failure: {reason}");
+                    return Ok(final_status);
+                }
+                AgentAction::AskUser { question } => {
+                    self.record_step(env.as_ref(), step, &action);
+                    let final_status = self.update_status(env.as_ref(), |st| {
+                        st.phase = AgentPhase::Paused;
+                        st.last_action = question.clone();
+                        st.steps_completed = executed_actions;
+                        st.error_message = None;
+                    });
+                    info!("Agent requested user input");
+                    return Ok(final_status);
+                }
+                _ => {}
+            }
+
+            if executed_actions >= max_steps {
+                break;
+            }
+
+            let target_label = resolve_target_label(&action, &observed.elements);
+
+            if confirm_high_risk && !allow_task_risk {
+                if let Some(reason) = env.check_risk(&action, target_label.as_deref()) {
+                    let decision = self
+                        .await_confirmation(env.as_ref(), &action, reason)
+                        .await;
+                    match decision {
+                        Some(ConfirmDecision::AllowOnce) => {}
+                        Some(ConfirmDecision::AllowTask) => {
+                            allow_task_risk = true;
+                        }
+                        Some(ConfirmDecision::Cancel) => {
+                            let final_status = self.update_status(env.as_ref(), |st| {
+                                st.phase = AgentPhase::Idle;
+                                st.last_action = "Cancelled by user".to_string();
+                                st.steps_completed = executed_actions;
+                                st.error_message = None;
+                            });
+                            return Ok(final_status);
+                        }
+                        None => {
+                            return Ok(self.finish_aborted(env.as_ref()));
+                        }
+                    }
+                }
+            }
+
+            if !self.wait_if_paused(env.as_ref()).await {
+                return Ok(self.finish_aborted(env.as_ref()));
+            }
+
+            self.update_status(env.as_ref(), |st| {
+                st.phase = AgentPhase::Acting;
+                st.last_action = action.detail();
+            });
+
+            let ripple_coords = match env.execute(&action, &observed.elements, speed_percent) {
+                Ok(coords) => coords,
+                Err(err)
+                    if err.contains("not found in current view")
+                        && consecutive_recoverable_errors < 2 =>
+                {
+                    consecutive_recoverable_errors += 1;
+                    warn!("Recoverable action error on step {step}: {err}");
+                    self.update_status(env.as_ref(), |st| {
+                        st.phase = AgentPhase::Observing;
+                        st.last_action = format!("Retrying: {err}");
+                    });
+                    observed = env.observe().map_err(|e| self.finish_error(env.as_ref(), e))?;
+                    stuck_hint = Some(format!(
+                        "Your previous action failed: {err}. Element IDs are re-numbered on every step — pick an ID from the CURRENT UI Elements list, or use open_app/open_url/click_xy."
+                    ));
+                    continue;
+                }
+                Err(err) => return Err(self.finish_error(env.as_ref(), err)),
+            };
+
+            consecutive_recoverable_errors = 0;
+
+            if let Some((x, y)) = ripple_coords {
+                env.on_ripple(x, y, target_label.as_deref());
+            }
+
+            executed_actions += 1;
+            self.record_step(env.as_ref(), step, &action);
+            self.update_status(env.as_ref(), |st| {
+                st.steps_completed = executed_actions;
+                st.last_action = action.detail();
+            });
+
+            if self.should_abort(env.as_ref()) {
+                return Ok(self.finish_aborted(env.as_ref()));
+            }
+
+            self.update_status(env.as_ref(), |st| {
+                st.phase = AgentPhase::Observing;
+            });
+
+            let next_observed = match env.observe() {
+                Ok(screen) => screen,
+                Err(err) => return Err(self.finish_error(env.as_ref(), err)),
+            };
+
+            stuck_hint = loop_detector.record_and_check(&action, next_observed.changed);
+            if executed_actions == max_steps {
+                stuck_hint = Some("Action limit reached. Verify the full goal now. Return done if satisfied, otherwise fail with what remains.".into());
+            }
+            observed = next_observed;
+        }
+
+        let msg = format!("Reached max steps limit ({max_steps}) without completing the task.");
+        let final_status = self.update_status(env.as_ref(), |st| {
+            st.phase = AgentPhase::Error;
+            st.last_action = msg.clone();
+            st.steps_completed = executed_actions;
+            st.error_message = Some(msg);
+        });
+        Ok(final_status)
+    }
+
+    async fn await_confirmation(
+        &self,
+        env: &dyn AgentEnvironment,
+        action: &AgentAction,
+        reason: String,
+    ) -> Option<ConfirmDecision> {
+        let seq = self.confirm_counter.fetch_add(1, Ordering::Relaxed);
+        let request_id = format!("confirm-{seq}");
+        let req = ConfirmRequest {
+            request_id: request_id.clone(),
+            action_label: action.label().to_string(),
+            detail: action.detail(),
+            reason,
+        };
+
+        let (tx, mut rx) = oneshot::channel();
+        {
+            let mut guard = self
+                .pending_confirm
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            *guard = Some((request_id.clone(), tx));
+        }
+
+        self.update_status(env, |st| {
+            st.phase = AgentPhase::Confirming;
+            st.last_action = format!("Awaiting confirmation: {}", action.detail());
+        });
+        env.on_confirm_request(&req);
+
+        loop {
+            if self.should_abort(env) {
+                self.pending_confirm
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take();
+                return None;
+            }
+
+            tokio::select! {
+                res = &mut rx => {
+                    return res.ok();
+                }
+                _ = tokio::time::sleep(Duration::from_millis(CONTROL_POLL_INTERVAL_MS)) => {}
+            }
+        }
+    }
+
+    async fn wait_if_paused(&self, env: &dyn AgentEnvironment) -> bool {
+        let mut emitted_paused = false;
+        while self.paused.load(Ordering::SeqCst) {
+            if self.should_abort(env) {
+                return false;
+            }
+            if !emitted_paused {
+                self.update_status(env, |st| {
+                    st.phase = AgentPhase::Paused;
+                });
+                emitted_paused = true;
+            }
+            tokio::select! {
+                _ = self.resume_notify.notified() => {}
+                _ = tokio::time::sleep(Duration::from_millis(CONTROL_POLL_INTERVAL_MS)) => {}
+            }
+        }
+        !self.should_abort(env)
+    }
+
+    fn should_abort(&self, env: &dyn AgentEnvironment) -> bool {
+        self.stop_requested.load(Ordering::SeqCst) || env.is_aborted()
+    }
+
+    fn record_step(&self, env: &dyn AgentEnvironment, step: u32, action: &AgentAction) {
+        let record = StepRecord {
+            step,
+            action_label: action.label().to_string(),
+            detail: action.detail(),
+            timestamp_ms: now_ms(),
+        };
+        self.history
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(record.clone());
+        env.on_step(&record);
+    }
+
+    fn update_status(
+        &self,
+        env: &dyn AgentEnvironment,
+        mutate: impl FnOnce(&mut AgentStatus),
+    ) -> AgentStatus {
+        let snapshot = {
+            let mut st = self.status.lock().unwrap_or_else(|e| e.into_inner());
+            mutate(&mut st);
+            st.clone()
+        };
+        env.on_status(&snapshot);
+        snapshot
+    }
+
+    fn finish_aborted(&self, env: &dyn AgentEnvironment) -> AgentStatus {
+        let reason = env
+            .abort_reason()
+            .unwrap_or_else(|| "Stopped by user".to_string());
+        self.update_status(env, |st| {
+            st.phase = AgentPhase::Paused;
+            st.last_action = reason.clone();
+            st.error_message = Some(reason);
+        })
+    }
+
+    fn finish_error(&self, env: &dyn AgentEnvironment, err: String) -> String {
+        self.update_status(env, |st| {
+            st.phase = AgentPhase::Error;
+            st.last_action = err.clone();
+            st.error_message = Some(err.clone());
+        });
+        err
+    }
+}
+
+fn resolve_target_label(action: &AgentAction, elements: &[UiElement]) -> Option<String> {
+    match action {
+        AgentAction::ClickElement { id } => elements
+            .iter()
+            .find(|el| el.id == *id)
+            .map(|el| {
+                if el.name.trim().is_empty() {
+                    el.role.clone()
+                } else {
+                    el.name.clone()
+                }
+            }),
+        _ => None,
+    }
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::providers::BoxFuture;
+    use std::collections::VecDeque;
+
+    struct MockProvider {
+        responses: Mutex<VecDeque<Result<AgentAction, String>>>,
+        seen_hints: Mutex<Vec<Option<String>>>,
+    }
+
+    impl MockProvider {
+        fn new(actions: Vec<AgentAction>) -> Self {
+            Self {
+                responses: Mutex::new(actions.into_iter().map(Ok).collect()),
+                seen_hints: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn with_responses(responses: Vec<Result<AgentAction, String>>) -> Self {
+            Self {
+                responses: Mutex::new(VecDeque::from(responses)),
+                seen_hints: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn seen_hints(&self) -> Vec<Option<String>> {
+            self.seen_hints.lock().unwrap().clone()
+        }
+    }
+
+    impl VisionProvider for MockProvider {
+        fn next_action<'a>(
+            &'a self,
+            req: &'a ModelRequest<'a>,
+        ) -> BoxFuture<'a, Result<AgentAction, String>> {
+            let hint = req.stuck_hint.map(|s| s.to_string());
+            self.seen_hints.lock().unwrap().push(hint);
+            let next = self
+                .responses
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| Err("MockProvider exhausted".to_string()));
+            Box::pin(async move { next })
+        }
+
+        fn test_connection<'a>(&'a self) -> BoxFuture<'a, Result<String, String>> {
+            Box::pin(async { Ok("Mock OK".to_string()) })
+        }
+    }
+
+    struct MockEnv {
+        changed_sequence: Mutex<VecDeque<bool>>,
+        executed: Mutex<Vec<AgentAction>>,
+        ripples: Mutex<Vec<(i32, i32, Option<String>)>>,
+        confirm_requests: Mutex<Vec<ConfirmRequest>>,
+        confirm_notify: Notify,
+        statuses: Mutex<Vec<AgentPhase>>,
+        steps: Mutex<Vec<StepRecord>>,
+        aborted: AtomicBool,
+        abort_reason: Mutex<Option<String>>,
+        active_transitions: Mutex<Vec<bool>>,
+        risk_on_label: Option<String>,
+    }
+
+    impl MockEnv {
+        fn new() -> Self {
+            Self {
+                changed_sequence: Mutex::new(VecDeque::new()),
+                executed: Mutex::new(Vec::new()),
+                ripples: Mutex::new(Vec::new()),
+                confirm_requests: Mutex::new(Vec::new()),
+                confirm_notify: Notify::new(),
+                statuses: Mutex::new(Vec::new()),
+                steps: Mutex::new(Vec::new()),
+                aborted: AtomicBool::new(false),
+                abort_reason: Mutex::new(None),
+                active_transitions: Mutex::new(Vec::new()),
+                risk_on_label: None,
+            }
+        }
+
+        fn with_risk_keyword(mut self, keyword: &str) -> Self {
+            self.risk_on_label = Some(keyword.to_string());
+            self
+        }
+
+        fn with_changed_seq(mut self, seq: Vec<bool>) -> Self {
+            self.changed_sequence = Mutex::new(VecDeque::from(seq));
+            self
+        }
+
+        fn set_aborted(&self, reason: &str) {
+            *self.abort_reason.lock().unwrap() = Some(reason.to_string());
+            self.aborted.store(true, Ordering::SeqCst);
+        }
+    }
+
+    impl AgentEnvironment for MockEnv {
+        fn observe(&self) -> Result<ObservedScreen, String> {
+            let changed = self
+                .changed_sequence
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or(true);
+            Ok(ObservedScreen {
+                width: 1920,
+                height: 1080,
+                jpeg_base64: "fakejpeg".into(),
+                changed,
+                foreground_title: "Test Window".into(),
+                elements: vec![
+                    UiElement {
+                        id: 1,
+                        role: "Button".into(),
+                        name: "Open".into(),
+                        value: None,
+                        bounds: [10, 10, 50, 50],
+                    },
+                    UiElement {
+                        id: 2,
+                        role: "Button".into(),
+                        name: "Delete All".into(),
+                        value: None,
+                        bounds: [100, 10, 200, 50],
+                    },
+                ],
+            })
+        }
+
+        fn execute(
+            &self,
+            action: &AgentAction,
+            _elements: &[UiElement],
+            _speed_percent: u8,
+        ) -> Result<Option<(i32, i32)>, String> {
+            self.executed.lock().unwrap().push(action.clone());
+            match action {
+                AgentAction::ClickElement { .. } | AgentAction::ClickXy { .. } => {
+                    Ok(Some((250, 300)))
+                }
+                _ => Ok(None),
+            }
+        }
+
+        fn check_risk(&self, _action: &AgentAction, target_label: Option<&str>) -> Option<String> {
+            if let (Some(kw), Some(label)) = (&self.risk_on_label, target_label) {
+                if label.contains(kw) {
+                    return Some(format!("Action targets sensitive button '{label}'"));
+                }
+            }
+            None
+        }
+
+        fn is_aborted(&self) -> bool {
+            self.aborted.load(Ordering::SeqCst)
+        }
+
+        fn abort_reason(&self) -> Option<String> {
+            self.abort_reason.lock().unwrap().clone()
+        }
+
+        fn set_active(&self, active: bool) {
+            self.active_transitions.lock().unwrap().push(active);
+        }
+
+        fn on_status(&self, status: &AgentStatus) {
+            self.statuses.lock().unwrap().push(status.phase);
+        }
+
+        fn on_step(&self, step: &StepRecord) {
+            self.steps.lock().unwrap().push(step.clone());
+        }
+
+        fn on_confirm_request(&self, req: &ConfirmRequest) {
+            self.confirm_requests.lock().unwrap().push(req.clone());
+            self.confirm_notify.notify_waiters();
+        }
+
+        fn on_ripple(&self, x: i32, y: i32, label: Option<&str>) {
+            self.ripples
+                .lock()
+                .unwrap()
+                .push((x, y, label.map(|s| s.to_string())));
+        }
+    }
+
+    #[tokio::test]
+    async fn happy_path_multi_step_completion() {
+        let orch = AgentOrchestrator::new();
+        let provider = Arc::new(MockProvider::new(vec![
+            AgentAction::ClickElement { id: 1 },
+            AgentAction::TypeText {
+                text: "hello".into(),
+                press_enter: false,
+            },
+            AgentAction::Done {
+                summary: "Completed task".into(),
+            },
+        ]));
+        let env = Arc::new(MockEnv::new());
+
+        let result = orch
+            .run_task(
+                "Type hello".into(),
+                provider,
+                env.clone(),
+                "gemini-flash".into(),
+                "gemini-2.5-flash".into(),
+                true,
+                70,
+                2,
+            )
+            .await
+            .expect("task should succeed");
+
+        assert_eq!(result.phase, AgentPhase::Done);
+        assert_eq!(result.steps_completed, 2);
+        assert_eq!(result.last_action, "Completed task");
+        assert!(result.error_message.is_none());
+        assert_eq!(env.executed.lock().unwrap().len(), 2);
+        assert_eq!(env.ripples.lock().unwrap().len(), 1);
+        assert_eq!(*env.active_transitions.lock().unwrap(), vec![true, false]);
+        assert_eq!(orch.history().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn loop_detector_injects_hint_after_three_repeats() {
+        let orch = AgentOrchestrator::new();
+        let repeat = AgentAction::ClickElement { id: 1 };
+        let provider = Arc::new(MockProvider::new(vec![
+            repeat.clone(),
+            repeat.clone(),
+            repeat.clone(),
+            AgentAction::Done {
+                summary: "Recovered".into(),
+            },
+        ]));
+        let env = Arc::new(MockEnv::new().with_changed_seq(vec![true, false, false, false]));
+
+        let result = orch
+            .run_task(
+                "Click open".into(),
+                provider.clone(),
+                env,
+                "gemini-flash".into(),
+                "gemini-2.5-flash".into(),
+                false,
+                70,
+                10,
+            )
+            .await
+            .expect("task should succeed");
+
+        assert_eq!(result.phase, AgentPhase::Done);
+        let hints = provider.seen_hints();
+        assert_eq!(hints.len(), 4);
+        assert!(hints[0].is_none());
+        assert!(hints[1].is_none());
+        assert!(hints[2].is_none());
+        assert!(hints[3].as_deref().unwrap().contains("click_element:1"));
+    }
+
+    #[tokio::test]
+    async fn high_risk_allow_once_executes_and_cancel_stops() {
+        // Case 1: AllowOnce executes the risky action and continues.
+        let orch = Arc::new(AgentOrchestrator::new());
+        let provider = Arc::new(MockProvider::new(vec![
+            AgentAction::ClickElement { id: 2 },
+            AgentAction::Done {
+                summary: "Deleted after approval".into(),
+            },
+        ]));
+        let env = Arc::new(MockEnv::new().with_risk_keyword("Delete"));
+
+        let orch_responder = orch.clone();
+        let env_responder = env.clone();
+        let responder = tokio::spawn(async move {
+            loop {
+                let req = env_responder.confirm_requests.lock().unwrap().first().cloned();
+                if let Some(req) = req {
+                    orch_responder
+                        .respond_confirmation(&req.request_id, ConfirmDecision::AllowOnce)
+                        .expect("respond should succeed");
+                    break;
+                }
+                tokio::select! {
+                    _ = env_responder.confirm_notify.notified() => {}
+                    _ = tokio::time::sleep(Duration::from_millis(10)) => {}
+                }
+            }
+        });
+
+        let result = orch
+            .run_task(
+                "Delete item".into(),
+                provider,
+                env.clone(),
+                "gemini-flash".into(),
+                "gemini-2.5-flash".into(),
+                true,
+                70,
+                10,
+            )
+            .await
+            .expect("task should succeed");
+        responder.await.unwrap();
+
+        assert_eq!(result.phase, AgentPhase::Done);
+        assert_eq!(env.executed.lock().unwrap().len(), 1);
+
+        // Case 2: Cancel skips execution and exits cleanly.
+        let orch2 = Arc::new(AgentOrchestrator::new());
+        let provider2 = Arc::new(MockProvider::new(vec![
+            AgentAction::ClickElement { id: 2 },
+            AgentAction::Done {
+                summary: "Should never reach".into(),
+            },
+        ]));
+        let env2 = Arc::new(MockEnv::new().with_risk_keyword("Delete"));
+
+        let orch2_responder = orch2.clone();
+        let env2_responder = env2.clone();
+        let responder2 = tokio::spawn(async move {
+            loop {
+                let req = env2_responder.confirm_requests.lock().unwrap().first().cloned();
+                if let Some(req) = req {
+                    orch2_responder
+                        .respond_confirmation(&req.request_id, ConfirmDecision::Cancel)
+                        .expect("cancel should succeed");
+                    break;
+                }
+                tokio::select! {
+                    _ = env2_responder.confirm_notify.notified() => {}
+                    _ = tokio::time::sleep(Duration::from_millis(10)) => {}
+                }
+            }
+        });
+
+        let result2 = orch2
+            .run_task(
+                "Delete item".into(),
+                provider2,
+                env2.clone(),
+                "gemini-flash".into(),
+                "gemini-2.5-flash".into(),
+                true,
+                70,
+                10,
+            )
+            .await
+            .expect("cancelled task returns Ok");
+        responder2.await.unwrap();
+
+        assert_eq!(result2.phase, AgentPhase::Idle);
+        assert_eq!(result2.last_action, "Cancelled by user");
+        assert!(env2.executed.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn immediate_abort_exits_without_calling_provider() {
+        let orch = AgentOrchestrator::new();
+        let provider = Arc::new(MockProvider::new(vec![AgentAction::Done {
+            summary: "Should not run".into(),
+        }]));
+        let env = Arc::new(MockEnv::new());
+        env.set_aborted("Double-Esc pressed");
+
+        let result = orch
+            .run_task(
+                "Anything".into(),
+                provider.clone(),
+                env.clone(),
+                "gemini-flash".into(),
+                "gemini-2.5-flash".into(),
+                true,
+                70,
+                10,
+            )
+            .await
+            .expect("abort should return Ok");
+
+        assert_eq!(result.phase, AgentPhase::Paused);
+        assert_eq!(result.error_message.as_deref(), Some("Double-Esc pressed"));
+        assert!(provider.seen_hints().is_empty());
+        assert_eq!(*env.active_transitions.lock().unwrap(), vec![true, false]);
+    }
+
+    #[tokio::test]
+    async fn rejects_concurrent_run_task() {
+        let orch = Arc::new(AgentOrchestrator::new());
+        let provider = Arc::new(MockProvider::new(vec![AgentAction::ClickElement { id: 2 }]));
+        let env = Arc::new(MockEnv::new().with_risk_keyword("Delete"));
+
+        let orch_task = orch.clone();
+        let env_task = env.clone();
+        let handle = tokio::spawn(async move {
+            orch_task
+                .run_task(
+                    "First task".into(),
+                    provider,
+                    env_task,
+                    "gemini-live".into(),
+                    "gemini-live-1".into(),
+                    true,
+                    70,
+                    5,
+                )
+                .await
+        });
+
+        // Wait until first task reaches confirmation wait (with bounded timeout).
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if !env.confirm_requests.lock().unwrap().is_empty() {
+                    break;
+                }
+                tokio::select! {
+                    _ = env.confirm_notify.notified() => {}
+                    _ = tokio::time::sleep(Duration::from_millis(10)) => {}
+                }
+            }
+        })
+        .await
+        .expect("first task should reach confirmation wait");
+        assert!(orch.is_running());
+
+        let second = orch
+            .run_task(
+                "Second task".into(),
+                Arc::new(MockProvider::new(vec![AgentAction::Done {
+                    summary: "nope".into(),
+                }])),
+                Arc::new(MockEnv::new()),
+                "gemini-live".into(),
+                "gemini-live-1".into(),
+                true,
+                70,
+                5,
+            )
+            .await;
+        assert!(second.is_err());
+
+        orch.stop();
+        let _ = handle.await.unwrap();
+        assert!(!orch.is_running());
+    }
+
+    #[tokio::test]
+    async fn single_parse_error_recovers_and_completes() {
+        let orch = AgentOrchestrator::new();
+        let provider = Arc::new(MockProvider::with_responses(vec![
+            Err("Failed to parse valid AgentAction JSON from model output: oops".into()),
+            Ok(AgentAction::Done {
+                summary: "Recovered".into(),
+            }),
+        ]));
+        let env = Arc::new(MockEnv::new());
+
+        let result = orch
+            .run_task(
+                "Do something".into(),
+                provider.clone(),
+                env,
+                "gemini-flash".into(),
+                "gemini-2.5-flash".into(),
+                false,
+                70,
+                1,
+            )
+            .await
+            .expect("single parse error should recover");
+
+        assert_eq!(result.phase, AgentPhase::Done);
+        assert_eq!(result.last_action, "Recovered");
+        let hints = provider.seen_hints();
+        assert_eq!(hints.len(), 2);
+        assert!(hints[0].is_none());
+        assert!(hints[1]
+            .as_deref()
+            .unwrap()
+            .contains("not valid JSON matching an AgentAction schema"));
+    }
+
+    #[tokio::test]
+    async fn three_consecutive_parse_errors_fail_with_error_phase() {
+        let orch = AgentOrchestrator::new();
+        let parse_err = "Failed to parse valid AgentAction JSON from model output: bad";
+        let provider = Arc::new(MockProvider::with_responses(vec![
+            Err(parse_err.into()),
+            Err(parse_err.into()),
+            Err(parse_err.into()),
+            Ok(AgentAction::Done {
+                summary: "Should not reach".into(),
+            }),
+        ]));
+        let env = Arc::new(MockEnv::new());
+
+        let err = orch
+            .run_task(
+                "Do something".into(),
+                provider.clone(),
+                env,
+                "gemini-flash".into(),
+                "gemini-2.5-flash".into(),
+                false,
+                70,
+                10,
+            )
+            .await
+            .expect_err("three consecutive parse errors should fail");
+
+        assert!(err.contains("Failed to parse valid AgentAction JSON"));
+        assert_eq!(orch.status().phase, AgentPhase::Error);
+        assert_eq!(provider.seen_hints().len(), 3);
+    }
+}

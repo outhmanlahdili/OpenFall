@@ -1,0 +1,20 @@
+# Node & Frontend
+node_modules/
+dist/
+.vite/
+*.local
+
+# Rust / Tauri
+src-tauri/target/
+src-tauri/gen/
+
+# OS & Editors
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Environment & local secrets
+.env
+.env.*
+!.env.example
