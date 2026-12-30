@@ -37,7 +37,7 @@ export function TraceDrawer({ running, steps, onClear }: TraceDrawerProps) {
   }, [steps]);
 
   return (
-    <div className="openfall-floating animate-fade-in-up w-full overflow-hidden rounded-2xl border border-white/[0.10] bg-[#161618]">
+    <div className="openfall-floating animate-fade-in-up w-full overflow-hidden rounded-2xl border border-white/[0.11] bg-[#141416]">
       <div className="flex items-center justify-between border-b border-white/[0.06] px-4 py-2.5">
         <div className="flex items-center gap-2 text-xs">
           <span className="font-medium text-[#F5F5F7]">Action trace</span>

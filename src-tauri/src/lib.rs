@@ -550,9 +550,9 @@ fn delete_api_key(provider_id: String, state: State<'_, AppState>) -> Result<(),
 
 #[tauri::command]
 fn resize_pill(height: u32, app: AppHandle) -> Result<(), String> {
-    let clamped = height.clamp(76, 480);
+    let clamped = height.clamp(60, 480);
     if let Some(pill) = app.get_webview_window("pill") {
-        pill.set_size(tauri::LogicalSize::new(540.0, clamped as f64))
+        pill.set_size(tauri::LogicalSize::new(480.0, clamped as f64))
             .map_err(|e| e.to_string())?;
     }
     Ok(())

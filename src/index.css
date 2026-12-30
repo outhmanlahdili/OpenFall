@@ -43,7 +43,7 @@
 
 /* Tactile dark surface depth for floating transparent windows */
 .openfall-floating {
-  box-shadow: inset 0 0.5px 0 rgba(255, 255, 255, 0.1), 0 4px 12px rgba(0, 0, 0, 0.42);
+  box-shadow: inset 0 0.5px 0 rgba(255, 255, 255, 0.12), 0 4px 10px rgba(0, 0, 0, 0.48);
 }
 
 /* Click feedback ripple on OverlayWindow */
