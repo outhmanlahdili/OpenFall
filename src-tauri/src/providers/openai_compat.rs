@@ -96,7 +96,7 @@ impl OpenAiCompatProvider {
         format!("{}/chat/completions", self.base_url)
     }
 
-    async fn post_chat_completions(&self, payload: &Value) -> Result<String, String> {
+    async fn post_chat_completions_json(&self, payload: &Value) -> Result<Value, String> {
         let url = self.endpoint();
         let mut last_error = String::new();
 
@@ -121,10 +121,9 @@ impl OpenAiCompatProvider {
 
             let status = response.status();
             if status.is_success() {
-                let body: Value = response.json().await.map_err(|e| {
+                return response.json().await.map_err(|e| {
                     format!("Failed to decode provider JSON response: {}", e.without_url())
-                })?;
-                return extract_openai_message_content(&body);
+                });
             }
 
             let (message, delay) = http_failure(response, attempt).await;
@@ -137,6 +136,11 @@ impl OpenAiCompatProvider {
         }
 
         Err(last_error)
+    }
+
+    async fn post_chat_completions(&self, payload: &Value) -> Result<String, String> {
+        let body = self.post_chat_completions_json(payload).await?;
+        extract_openai_message_content(&body)
     }
 }
 
@@ -164,10 +168,42 @@ fn extract_openai_message_content(body: &Value) -> Result<String, String> {
             return Ok(out);
         }
     }
+    let has_reasoning = ["reasoning", "reasoning_content"].iter().any(|field| {
+        message[*field]
+            .as_str()
+            .is_some_and(|s| !s.trim().is_empty())
+    });
+    if has_reasoning && body["choices"][0]["finish_reason"].as_str() == Some("length") {
+        return Err(
+            "Failed to parse valid AgentAction JSON: OpenAI-compatible model hit max_tokens during reasoning before emitting message.content text"
+                .to_string(),
+        );
+    }
     Err(
         "Failed to parse valid AgentAction JSON: OpenAI-compatible response did not contain choices[0].message.content text"
             .to_string(),
     )
+}
+
+fn has_openai_connection_reply(body: &Value) -> Result<(), String> {
+    if extract_openai_message_content(body).is_ok() {
+        return Ok(());
+    }
+    let message = &body["choices"][0]["message"];
+    if let Some(refusal) = message["refusal"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+        return Err(format!("Provider refused this request: {refusal}"));
+    }
+    // Reasoning models (e.g. Nemotron, DeepSeek-R1, Qwen3) may verify connectivity
+    // by emitting reasoning/reasoning_content before finishing a short test prompt.
+    let has_reasoning = ["reasoning", "reasoning_content"].iter().any(|field| {
+        message[*field]
+            .as_str()
+            .is_some_and(|s| !s.trim().is_empty())
+    });
+    if has_reasoning {
+        return Ok(());
+    }
+    extract_openai_message_content(body).map(|_| ())
 }
 
 #[test]
@@ -202,6 +238,17 @@ fn empty_openai_content_is_recoverable_and_refusal_is_reported() {
     let err_ref = extract_openai_message_content(&refusal).unwrap_err();
     assert!(err_ref.contains("Policy refusal"));
     assert!(!err_ref.contains("Failed to parse valid AgentAction JSON"));
+
+    let reasoning_truncated = json!({
+        "choices": [{
+            "finish_reason": "length",
+            "message": { "content": null, "reasoning": "Thinking about OK..." }
+        }]
+    });
+    assert!(extract_openai_message_content(&reasoning_truncated)
+        .unwrap_err()
+        .contains("max_tokens during reasoning"));
+    assert!(has_openai_connection_reply(&reasoning_truncated).is_ok());
 }
 
 impl VisionProvider for OpenAiCompatProvider {
@@ -213,7 +260,7 @@ impl VisionProvider for OpenAiCompatProvider {
             let payload = json!({
                 "model": self.model,
                 "temperature": 0.1,
-                "max_tokens": 512,
+                "max_tokens": 2048,
                 "messages": [
                     {
                         "role": "system",
@@ -242,14 +289,15 @@ impl VisionProvider for OpenAiCompatProvider {
             let payload = json!({
                 "model": self.model,
                 "temperature": 0.0,
-                "max_tokens": 16,
+                "max_tokens": 256,
                 "messages": [
                     { "role": "user", "content": "Reply with OK." }
                 ]
             });
 
             let started = Instant::now();
-            let _ = self.post_chat_completions(&payload).await?;
+            let body = self.post_chat_completions_json(&payload).await?;
+            has_openai_connection_reply(&body)?;
             let elapsed_ms = started.elapsed().as_millis();
             Ok(format!("Connected to {} in {elapsed_ms}ms", self.model))
         })
