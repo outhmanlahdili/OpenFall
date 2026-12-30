@@ -253,6 +253,7 @@ mod tests {
             changed: true,
             foreground_title: "Documents".into(),
             elements: vec![UiElement {
+                focused_text_input: false,
                 id: 1,
                 name: "Address".into(),
                 role: "edit".into(),
@@ -278,6 +279,7 @@ mod tests {
             changed: true,
             foreground_title: "Accueil".into(),
             elements: vec![UiElement {
+                focused_text_input: false,
                 id: 1,
                 name: "Barre d'adresse et de recherche".into(),
                 role: "edit".into(),

@@ -45,6 +45,13 @@ pub struct ObservedScreen {
     pub elements: Vec<UiElement>,
 }
 
+impl ObservedScreen {
+    pub(super) fn gained_text_focus(&self, previous: &Self) -> bool {
+        self.elements.iter().any(|el| el.focused_text_input)
+            && !previous.elements.iter().any(|el| el.focused_text_input)
+    }
+}
+
 pub trait AgentEnvironment: Send + Sync {
     fn observe(&self) -> Result<ObservedScreen, String>;
     fn browser_search_loaded(&self, _site: &str, _query: &str, _url: &reqwest::Url) -> bool {
@@ -650,7 +657,7 @@ impl AgentOrchestrator {
                 env.as_ref(),
                 step,
                 &action,
-                next_observed.changed,
+                next_observed.changed || next_observed.gained_text_focus(&observed),
                 target_label.as_deref(),
             );
             stuck_hint = loop_detector.observe_transition(&action, &goal_lower, &observed, &next_observed);
@@ -1226,6 +1233,7 @@ mod tests {
                 foreground_title: "Test Window".into(),
                 elements: vec![
                     UiElement {
+                        focused_text_input: false,
                         id: 1,
                         role: "Button".into(),
                         name: "Open".into(),
@@ -1233,6 +1241,7 @@ mod tests {
                         bounds: [10, 10, 50, 50],
                     },
                     UiElement {
+                        focused_text_input: false,
                         id: 2,
                         role: "Button".into(),
                         name: "Delete All".into(),

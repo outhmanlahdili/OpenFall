@@ -203,6 +203,7 @@ mod tests {
 
         let elements = vec![
             UiElement {
+                focused_text_input: false,
                 id: 1,
                 role: "button".into(),
                 name: "OK".into(),
@@ -210,6 +211,7 @@ mod tests {
                 bounds: [100, 100, 300, 250],
             },
             UiElement {
+                focused_text_input: false,
                 id: 42,
                 role: "button".into(),
                 name: "Google Chrome".into(),
@@ -241,6 +243,7 @@ mod tests {
 
         let mut img = RgbImage::from_pixel(40, 40, Rgb([0, 0, 0]));
         let bad = vec![UiElement {
+            focused_text_input: false,
             id: 999,
             role: "button".into(),
             name: "Bad".into(),
@@ -255,6 +258,7 @@ mod tests {
     fn annotate_frame_skips_collapsed_offscreen_badges_and_uses_dark_digits() {
         let mut img = RgbImage::from_pixel(200, 120, Rgb([20, 20, 20]));
         let collapsed = vec![UiElement {
+            focused_text_input: false,
             id: 7,
             role: "button".into(),
             name: "Offscreen".into(),
@@ -265,6 +269,7 @@ mod tests {
         assert!(img.pixels().all(|&p| p != FG_BOX_COLOR));
 
         let visible = vec![UiElement {
+            focused_text_input: false,
             id: 1,
             role: "button".into(),
             name: "OK".into(),

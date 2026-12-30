@@ -17,7 +17,7 @@ use windows::Win32::UI::Accessibility::{
     UIA_BoundingRectanglePropertyId, UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId,
     UIA_ComboBoxControlTypeId, UIA_ControlTypePropertyId, UIA_CustomControlTypeId,
     UIA_DataItemControlTypeId, UIA_DocumentControlTypeId, UIA_EditControlTypeId,
-    UIA_GroupControlTypeId, UIA_HyperlinkControlTypeId, UIA_InvokePatternId,
+    UIA_GroupControlTypeId, UIA_HasKeyboardFocusPropertyId, UIA_HyperlinkControlTypeId, UIA_InvokePatternId,
     UIA_IsEnabledPropertyId, UIA_IsInvokePatternAvailablePropertyId, UIA_IsOffscreenPropertyId,
     UIA_IsPasswordPropertyId, UIA_ListItemControlTypeId, UIA_MenuItemControlTypeId,
     UIA_NamePropertyId, UIA_PaneControlTypeId, UIA_RadioButtonControlTypeId,
@@ -152,6 +152,23 @@ fn try_read_cached_value(element: &IUIAutomationElement) -> Option<String> {
     }
 }
 
+fn focused_text_input(node: &IUIAutomationElement, cached: bool) -> bool {
+    let focused = unsafe {
+        if cached { node.CachedHasKeyboardFocus() } else { node.CurrentHasKeyboardFocus() }
+    };
+    if !focused.is_ok_and(|v| v.as_bool())
+        || !unsafe { node.CurrentIsPassword() }.is_ok_and(|v| !v.as_bool())
+    {
+        return false;
+    }
+    unsafe {
+        node.GetCurrentPattern(UIA_ValuePatternId)
+            .and_then(|pattern| pattern.cast::<IUIAutomationValuePattern>())
+            .and_then(|pattern| pattern.CurrentIsReadOnly())
+            .is_ok_and(|v| !v.as_bool())
+    }
+}
+
 fn read_control(node: &IUIAutomationElement, id: u32, w: u32, h: u32, cached: bool) -> Option<UiElement> {
     let (role, rect, name) = unsafe {
         if cached {
@@ -183,11 +200,24 @@ fn read_control(node: &IUIAutomationElement, id: u32, w: u32, h: u32, cached: bo
         None
     };
     Some(UiElement {
+        focused_text_input: matches!(role, "edit" | "combo_box") && focused_text_input(node, cached),
         id,
         role: role.into(),
         name: truncate_chars(name.trim(), MAX_NAME_CHARS),
         value,
         bounds,
+    })
+}
+
+pub(super) fn still_focused(expected: &UiElement, w: u32, h: u32) -> bool {
+    let Ok(_com) = ComGuard::init_sta() else { return false };
+    let Ok(automation): Result<IUIAutomation, _> =
+        (unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) })
+    else { return false };
+    let Ok(node) = (unsafe { automation.GetFocusedElement() }) else { return false };
+    let (x, y) = expected.center();
+    read_control(&node, expected.id, w, h, false).is_some_and(|current| {
+        current.focused_text_input && is_compatible_target(expected, &current, x, y)
     })
 }
 
@@ -296,6 +326,7 @@ pub(super) fn matches_control_at(
                             automation.CreateCacheRequest().and_then(|cache| {
                                 for property in [
                                     UIA_ControlTypePropertyId,
+                                    UIA_HasKeyboardFocusPropertyId,
                                     UIA_NamePropertyId,
                                     UIA_BoundingRectanglePropertyId,
                                     UIA_IsPasswordPropertyId,
@@ -360,6 +391,7 @@ fn collect_elements_from_hwnd(
             automation.CreateCacheRequest().and_then(|cache| {
                 for property in [
                     UIA_ControlTypePropertyId,
+                    UIA_HasKeyboardFocusPropertyId,
                     UIA_NamePropertyId,
                     UIA_BoundingRectanglePropertyId,
                     UIA_IsPasswordPropertyId,
@@ -596,6 +628,10 @@ pub(crate) fn capture_foreground_elements(
                 &mut next_id,
             );
             taskbar_elements.retain(|el| !el.name.starts_with("OpenFall"));
+            // Keyboard focus is transient and must never be replayed from the taskbar cache.
+            for el in &mut taskbar_elements {
+                el.focused_text_input = false;
+            }
             let cleaned = filter_and_dedup_elements(taskbar_elements, 12.min(max_elements / 4));
             if let Ok(mut guard) = TASKBAR_CACHE.lock() {
                 *guard = Some(CachedTaskbar {
@@ -614,7 +650,7 @@ pub(crate) fn capture_foreground_elements(
         Vec::new()
     };
 
-    fg_elements.sort_by_cached_key(|el| super::priority(el, goal));
+    fg_elements.sort_by_cached_key(|el| (!el.focused_text_input, super::priority(el, goal)));
     let fg_cap = max_elements.saturating_sub(taskbar_clean.len());
     let mut elements = filter_and_dedup_elements(fg_elements, fg_cap);
     elements.extend(taskbar_clean);

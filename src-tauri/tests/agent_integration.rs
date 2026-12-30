@@ -122,6 +122,7 @@ impl AgentEnvironment for TestEnv {
             foreground_title: title,
             elements: vec![
                 UiElement {
+                    focused_text_input: false,
                     id: 1,
                     role: "button".to_string(),
                     name: "New File".to_string(),
@@ -129,6 +130,7 @@ impl AgentEnvironment for TestEnv {
                     bounds: [10, 10, 120, 50],
                 },
                 UiElement {
+                    focused_text_input: false,
                     id: 2,
                     role: "button".to_string(),
                     name: "Delete Folder".to_string(),
@@ -136,6 +138,7 @@ impl AgentEnvironment for TestEnv {
                     bounds: [200, 10, 320, 50],
                 },
                 UiElement {
+                    focused_text_input: false,
                     id: 3,
                     role: "button".to_string(),
                     name: "Remove Cache".to_string(),
@@ -647,8 +650,8 @@ async fn workflow_open_advanced_display_and_bluetooth_read_only() {
     let display_screen = screen(
         "Settings",
         vec![
-            UiElement { id: 1, role: "heading".into(), name: "Advanced display".into(), value: None, bounds: [220, 40, 560, 90] },
-            UiElement { id: 2, role: "combo_box".into(), name: "Choose a refresh rate".into(), value: Some("120 Hz".into()), bounds: [220, 260, 560, 310] },
+            UiElement { focused_text_input: false, id: 1, role: "heading".into(), name: "Advanced display".into(), value: None, bounds: [220, 40, 560, 90] },
+            UiElement { focused_text_input: false, id: 2, role: "combo_box".into(), name: "Choose a refresh rate".into(), value: Some("120 Hz".into()), bounds: [220, 260, 560, 310] },
         ],
     );
     let orch = AgentOrchestrator::new();
@@ -673,8 +676,8 @@ async fn workflow_open_advanced_display_and_bluetooth_read_only() {
     let bt_screen = screen(
         "Settings",
         vec![
-            UiElement { id: 1, role: "heading".into(), name: "Bluetooth & devices".into(), value: None, bounds: [220, 40, 560, 90] },
-            UiElement { id: 2, role: "checkbox".into(), name: "Bluetooth".into(), value: Some("On".into()), bounds: [220, 140, 560, 200] },
+            UiElement { focused_text_input: false, id: 1, role: "heading".into(), name: "Bluetooth & devices".into(), value: None, bounds: [220, 40, 560, 90] },
+            UiElement { focused_text_input: false, id: 2, role: "checkbox".into(), name: "Bluetooth".into(), value: Some("On".into()), bounds: [220, 140, 560, 200] },
         ],
     );
     let provider2 = Arc::new(TrackingProvider::new(
@@ -702,11 +705,11 @@ async fn workflow_notepad_types_sentence_exactly_once_and_explorer_navigates() {
     // 3. Notepad: second identical TypeText is blocked and recovered into Done
     let notepad = screen(
         "Untitled - Notepad",
-        vec![UiElement { id: 1, role: "edit".into(), name: "Text editor".into(), value: Some("".into()), bounds: [50, 100, 900, 900] }],
+        vec![UiElement { focused_text_input: false, id: 1, role: "edit".into(), name: "Text editor".into(), value: Some("".into()), bounds: [50, 100, 900, 900] }],
     );
     let notepad_typed = screen(
         "Untitled - Notepad",
-        vec![UiElement { id: 1, role: "edit".into(), name: "Text editor".into(), value: Some("Hello OpenFall".into()), bounds: [50, 100, 900, 900] }],
+        vec![UiElement { focused_text_input: false, id: 1, role: "edit".into(), name: "Text editor".into(), value: Some("Hello OpenFall".into()), bounds: [50, 100, 900, 900] }],
     );
     let orch = AgentOrchestrator::new();
     let provider = Arc::new(TrackingProvider::new(
@@ -734,11 +737,11 @@ async fn workflow_notepad_types_sentence_exactly_once_and_explorer_navigates() {
     // 4. File Explorer navigation to Downloads
     let explorer_home = screen(
         "Home - File Explorer",
-        vec![UiElement { id: 1, role: "tree_item".into(), name: "Downloads".into(), value: None, bounds: [20, 180, 180, 220] }],
+        vec![UiElement { focused_text_input: false, id: 1, role: "tree_item".into(), name: "Downloads".into(), value: None, bounds: [20, 180, 180, 220] }],
     );
     let explorer_downloads = screen(
         "Downloads - File Explorer",
-        vec![UiElement { id: 1, role: "list_item".into(), name: "notes.txt".into(), value: None, bounds: [220, 180, 600, 220] }],
+        vec![UiElement { focused_text_input: false, id: 1, role: "list_item".into(), name: "notes.txt".into(), value: None, bounds: [220, 180, 600, 220] }],
     );
     let provider2 = Arc::new(TrackingProvider::new(
         vec![AgentAction::ClickElement { id: 1 }],
@@ -768,7 +771,7 @@ async fn workflow_cancel_during_inference_calls_end_task_aborted_and_executes_no
         400,
     ));
     let env = Arc::new(RichTestEnv::new(
-        vec![screen("Desktop", vec![UiElement { id: 1, role: "button".into(), name: "Run".into(), value: None, bounds: [100, 100, 200, 140] }])],
+        vec![screen("Desktop", vec![UiElement { focused_text_input: false, id: 1, role: "button".into(), name: "Run".into(), value: None, bounds: [100, 100, 200, 140] }])],
         watchdog,
     ));
 
@@ -905,6 +908,7 @@ async fn workflow_chrome_profile_gemini_recovers_error_and_labels_clicks() {
             screen(
                 "Who's using Chrome?",
                 vec![UiElement {
+                    focused_text_input: false,
                     id: 1,
                     role: "button".into(),
                     name: "Outhman Lahdili".into(),

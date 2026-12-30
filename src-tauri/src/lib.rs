@@ -359,6 +359,12 @@ impl AgentEnvironment for WindowsAgentEnv {
                 Ok(Some((x, y)))
             }
             AgentAction::TypeText { text, press_enter } => {
+                #[cfg(windows)]
+                if let Some(field) = elements.iter().find(|el| el.focused_text_input) {
+                    if !field.still_focused(w, h) || capture::foreground_id() != view.0 || self.is_aborted() {
+                        return Err("Focused text input not found in current view".into());
+                    }
+                }
                 input::type_text(text)?;
                 if *press_enter {
                     std::thread::sleep(Duration::from_millis(40));

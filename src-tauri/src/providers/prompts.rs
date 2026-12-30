@@ -84,11 +84,14 @@ fn format_context(req: &ModelRequest<'_>) -> String {
 
     let _ = writeln!(out);
     let _ = writeln!(out, "UI Elements:");
+    if let Some(input) = req.elements.iter().find(|el| el.focused_text_input) {
+        let _ = writeln!(out, "Keyboard focus: [{}] is a writable text input. If this is the intended empty composer, use type_text directly without clicking again. Verify the draft before sending and only send when requested.", input.id);
+    }
     if req.elements.is_empty() {
         let _ = writeln!(out, "(none detected — rely on screenshot coordinates)");
     } else {
         let mut ranked: Vec<_> = req.elements.iter().collect();
-        ranked.sort_by_cached_key(|el| crate::uia::priority(el, &goal));
+        ranked.sort_by_cached_key(|el| (!el.focused_text_input, crate::uia::priority(el, &goal)));
         for el in ranked.into_iter().take(MAX_ELEMENTS_IN_PROMPT) {
             let [l, t, r, b] = el.bounds;
             if let Some(val) = el.value.as_deref().filter(|v| !v.is_empty() && *v != el.name) {
@@ -415,6 +418,7 @@ mod tests {
     #[test]
     fn build_user_prompt_includes_context_and_hint() {
         let elements = vec![UiElement {
+            focused_text_input: false,
             id: 3,
             role: "Button".into(),
             name: "Save".into(),
@@ -451,8 +455,23 @@ mod tests {
         assert!(live_prompt.contains("call ONE tool"));
         assert!(!live_prompt.contains("JSON action object"));
 
+        let composer = [UiElement {
+            focused_text_input: true,
+            id: 12,
+            role: "combo_box".into(),
+            name: "Message input".into(),
+            value: None,
+            bounds: [350, 893, 795, 933],
+        }];
+        let chat = ModelRequest { goal: "Draft a greeting", elements: &composer, ..req };
+        for prompt in [build_user_prompt(&chat), build_live_user_prompt(&chat)] {
+            assert!(prompt.contains("Keyboard focus: [12] is a writable text input"));
+            assert!(!prompt.contains("Visible Goal Matches:"));
+        }
+        assert!(!prompt.contains("Keyboard focus:"));
         let general = ModelRequest { goal: "open bluetooth in the settings", ..req };
         let bt_elements = vec![UiElement {
+            focused_text_input: false,
             id: 4,
             role: "button".into(),
             name: "Bluetooth & devices".into(),

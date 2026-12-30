@@ -21,6 +21,9 @@ pub(crate) fn matches_search_url(expected: &reqwest::Url, value: &str) -> bool {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UiElement {
+    /// UIA confirmed keyboard focus and a writable, non-password value.
+    #[serde(default)]
+    pub focused_text_input: bool,
     pub id: u32,
     pub role: String,
     pub name: String,
@@ -30,6 +33,11 @@ pub struct UiElement {
 }
 
 impl UiElement {
+    #[cfg(windows)]
+    pub(crate) fn still_focused(&self, w: u32, h: u32) -> bool {
+        win32::still_focused(self, w, h)
+    }
+
     pub(crate) fn matches_point(&self, x: i32, y: i32, w: u32, h: u32) -> bool {
         #[cfg(windows)]
         {
@@ -216,7 +224,7 @@ pub fn filter_and_dedup_elements(raw: Vec<UiElement>, max_elements: usize) -> Ve
             let existing_is_input = matches!(existing.role.as_str(), "edit" | "combo_box");
             let replace_unnamed = existing.name.trim().is_empty() && has_name;
             let prefer_input = is_input && !existing_is_input && (has_name || has_value);
-            if replace_unnamed || prefer_input {
+            if el.focused_text_input || (!existing.focused_text_input && (replace_unnamed || prefer_input)) {
                 *existing = el;
             }
             continue;
@@ -284,6 +292,7 @@ mod tests {
     #[test]
     fn computes_element_center() {
         let el = UiElement {
+            focused_text_input: false,
             id: 1,
             role: "button".into(),
             name: "OK".into(),
@@ -329,6 +338,7 @@ mod tests {
 
     fn make_el(id: u32, role: &str, name: &str, value: Option<&str>, bounds: [u32; 4]) -> UiElement {
         UiElement {
+            focused_text_input: false,
             id,
             role: role.into(),
             name: name.into(),

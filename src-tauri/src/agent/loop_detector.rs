@@ -308,10 +308,12 @@ impl LoopDetector {
         };
         let typed_progress = matches!(action, AgentAction::TypeText { .. }) && (after.changed || !same_as_before);
 
+        let gained_focus = after.gained_text_focus(before);
         let progress = if settings {
             new_goal_control || title_matches_goal || typed_progress
         } else {
-            title_matches_goal
+            gained_focus
+                || title_matches_goal
                 || new_goal_control
                 || typed_progress
                 || (matches!(
@@ -386,7 +388,7 @@ impl LoopDetector {
             }
         }
 
-        let hint = self.record_and_check(action, after.changed || new_page);
+        let hint = self.record_and_check(action, after.changed || new_page || gained_focus);
         if self.stall_reason().is_some() {
             return Some("Navigation limit reached. Return done only if the full goal is visible, otherwise ask_user or fail. No more actions.".into());
         }
@@ -488,6 +490,7 @@ mod tests {
             width: 1920, height: 1080, jpeg_base64: String::new(),
             foreground_title: "Settings".into(), changed: true,
             elements: vec![crate::uia::UiElement {
+                focused_text_input: false,
                 id, name: label.into(), role: "hyperlink".into(), value: None,
                 bounds: [10, 10, 200, 50],
             }],
@@ -610,6 +613,7 @@ mod tests {
             changed: true,
             foreground_title: title.into(),
             elements: vec![crate::uia::UiElement {
+                focused_text_input: false,
                 id: 1,
                 role: "button".into(),
                 name: name.into(),
@@ -648,6 +652,33 @@ mod tests {
     }
 
     #[test]
+    fn focusing_a_chat_composer_counts_once_even_without_pixel_changes() {
+        let mut detector = LoopDetector::new();
+        let mut chat = ObservedScreen {
+            width: 2560,
+            height: 1530,
+            jpeg_base64: String::new(),
+            changed: false,
+            foreground_title: "Antigravity".into(),
+            elements: vec![crate::uia::UiElement {
+                focused_text_input: false,
+                id: 1,
+                role: "combo_box".into(),
+                name: "Message input".into(),
+                value: None,
+                bounds: [350, 893, 795, 933],
+            }],
+        };
+        let before = chat.clone();
+        chat.elements[0].focused_text_input = true;
+        let click = AgentAction::ClickElement { id: 1 };
+        detector.observe_transition(&click, "draft a greeting", &before, &chat);
+        assert_eq!(detector.stalled_clicks, 0);
+        detector.observe_transition(&click, "draft a greeting", &chat, &chat);
+        assert_eq!(detector.stalled_clicks, 1);
+    }
+
+    #[test]
     fn blocks_blind_xy_guesses_after_two_stalled_coordinate_clicks() {
         let mut detector = LoopDetector::new();
         let screen = ObservedScreen {
@@ -657,6 +688,7 @@ mod tests {
             changed: false,
             foreground_title: "Settings".into(),
             elements: vec![crate::uia::UiElement {
+                focused_text_input: false,
                 id: 1,
                 role: "button".into(),
                 name: "Sound".into(),
@@ -684,6 +716,7 @@ mod tests {
             changed: true,
             foreground_title: "Explorer".into(),
             elements: vec![crate::uia::UiElement {
+                focused_text_input: false,
                 id: 1,
                 role: "list_item".into(),
                 name: "Home".into(),
@@ -696,6 +729,7 @@ mod tests {
             let next = ObservedScreen {
                 foreground_title: "Explorer".into(),
                 elements: vec![crate::uia::UiElement {
+                    focused_text_input: false,
                     id: 1,
                     role: "list_item".into(),
                     name: label.into(),
@@ -717,6 +751,7 @@ mod tests {
             let mut elements = Vec::new();
             for i in 1..=8 {
                 elements.push(crate::uia::UiElement {
+                    focused_text_input: false,
                     id: i,
                     role: "button".into(),
                     name: format!("Tab {i}"),
@@ -726,6 +761,7 @@ mod tests {
             }
             if let Some(name) = extra {
                 elements.push(crate::uia::UiElement {
+                    focused_text_input: false,
                     id: 9,
                     role: "menu_item".into(),
                     name: name.into(),
@@ -769,6 +805,7 @@ mod tests {
             foreground_title: title.into(),
             elements: vec![
                 crate::uia::UiElement {
+                    focused_text_input: false,
                     id: 1,
                     role: "button".into(),
                     name: "Rectangle".into(),
@@ -776,6 +813,7 @@ mod tests {
                     bounds: [500, 140, 520, 165],
                 },
                 crate::uia::UiElement {
+                    focused_text_input: false,
                     id: 2,
                     role: "button".into(),
                     name: "Triangle".into(),
@@ -833,6 +871,7 @@ mod tests {
             changed: true,
             foreground_title: "Untitled - Paint".into(),
             elements: vec![crate::uia::UiElement {
+                focused_text_input: false,
                 id: 1,
                 role: "button".into(),
                 name: "Brush".into(),
