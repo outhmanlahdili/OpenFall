@@ -29,6 +29,8 @@
         "label": "overlay",
         "title": "OpenFall Overlay",
         "fullscreen": true,
+        "focus": false,
+        "focusable": false,
         "resizable": false,
         "decorations": false,
         "transparent": true,

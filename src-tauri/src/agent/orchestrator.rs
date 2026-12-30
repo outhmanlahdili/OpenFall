@@ -88,6 +88,7 @@ pub struct AgentOrchestrator {
     history: Mutex<Vec<StepRecord>>,
     running: AtomicBool,
     paused: AtomicBool,
+    needs_refresh: AtomicBool,
     stop_requested: AtomicBool,
     resume_notify: Notify,
     pending_confirm: Mutex<Option<(String, oneshot::Sender<ConfirmDecision>)>>,
@@ -107,6 +108,7 @@ impl AgentOrchestrator {
             history: Mutex::new(Vec::new()),
             running: AtomicBool::new(false),
             paused: AtomicBool::new(false),
+            needs_refresh: AtomicBool::new(false),
             stop_requested: AtomicBool::new(false),
             resume_notify: Notify::new(),
             pending_confirm: Mutex::new(None),
@@ -141,6 +143,7 @@ impl AgentOrchestrator {
 
     pub fn pause(&self) {
         self.paused.store(true, Ordering::SeqCst);
+        self.needs_refresh.store(true, Ordering::SeqCst);
         let mut st = self.status.lock().unwrap_or_else(|e| e.into_inner());
         if matches!(
             st.phase,
@@ -223,6 +226,7 @@ impl AgentOrchestrator {
             max_steps
         };
 
+        self.needs_refresh.store(false, Ordering::SeqCst);
         self.stop_requested.store(false, Ordering::SeqCst);
         self.paused.store(false, Ordering::SeqCst);
         self.pending_confirm
@@ -267,6 +271,11 @@ impl AgentOrchestrator {
                 return Ok(self.finish_aborted(env.as_ref()));
             }
 
+            if self.needs_refresh.swap(false, Ordering::SeqCst) {
+                observed = env.observe().map_err(|e| self.finish_error(env.as_ref(), e))?;
+                loop_detector.reset();
+                stuck_hint = None;
+            }
             self.update_status(env.as_ref(), |st| {
                 st.phase = AgentPhase::Thinking;
                 st.error_message = None;
@@ -284,7 +293,18 @@ impl AgentOrchestrator {
                 stuck_hint: stuck_hint.as_deref(),
             };
 
-            let action = match provider.next_action(&req).await {
+            let response = tokio::select! {
+                result = provider.next_action(&req) => result,
+                _ = async {
+                    while !self.should_abort(env.as_ref()) && !self.needs_refresh.load(Ordering::SeqCst) {
+                        tokio::time::sleep(Duration::from_millis(CONTROL_POLL_INTERVAL_MS)).await;
+                    }
+                } => continue,
+            };
+            if self.needs_refresh.load(Ordering::SeqCst) {
+                continue;
+            }
+            let action = match response {
                 Ok(act) => act,
                 Err(err)
                     if err.contains("Failed to parse valid AgentAction JSON")
@@ -347,6 +367,13 @@ impl AgentOrchestrator {
                 break;
             }
 
+            if loop_detector.would_repeat_without_progress(&action) {
+                return Err(self.finish_error(
+                    env.as_ref(),
+                    "Stopped after three repetitions without visible progress. Check the target window and try again.".into(),
+                ));
+            }
+
             let target_label = resolve_target_label(&action, &observed.elements);
 
             if confirm_high_risk && !allow_task_risk {
@@ -379,12 +406,19 @@ impl AgentOrchestrator {
                 return Ok(self.finish_aborted(env.as_ref()));
             }
 
+            if self.needs_refresh.load(Ordering::SeqCst) {
+                continue;
+            }
             self.update_status(env.as_ref(), |st| {
                 st.phase = AgentPhase::Acting;
                 st.last_action = action.detail();
             });
 
-            let ripple_coords = match env.execute(&action, &observed.elements, speed_percent) {
+            let execution = env.execute(&action, &observed.elements, speed_percent);
+            if execution.is_err() && self.should_abort(env.as_ref()) {
+                return Ok(self.finish_aborted(env.as_ref()));
+            }
+            let ripple_coords = match execution {
                 Ok(coords) => coords,
                 Err(err)
                     if err.contains("not found in current view")
@@ -398,7 +432,7 @@ impl AgentOrchestrator {
                     });
                     observed = env.observe().map_err(|e| self.finish_error(env.as_ref(), e))?;
                     stuck_hint = Some(format!(
-                        "Your previous action failed: {err}. Element IDs are re-numbered on every step — pick an ID from the CURRENT UI Elements list, or use open_app/open_url/click_xy."
+                        "Your previous action failed: {err}. Check for completion first. Re-identify the target in the current frame. Never bypass a failed target check with a guessed coordinate."
                     ));
                     continue;
                 }
@@ -821,6 +855,21 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn blocks_fourth_unchanged_click_and_over_budget_actions() {
+        for (limit, expected) in [(1, 1), (10, 3)] {
+            let orch = AgentOrchestrator::new();
+            let provider = Arc::new(MockProvider::new(vec![AgentAction::ClickElement { id: 1 }; 4]));
+            let env = Arc::new(MockEnv::new().with_changed_seq(vec![false; 5]));
+            let _ = orch.run_task(
+                "Click open".into(), provider, env.clone(), "test".into(), "test".into(),
+                false, 70, limit,
+            ).await;
+            assert_eq!(orch.status().phase, AgentPhase::Error);
+            assert_eq!(env.executed.lock().unwrap().len(), expected);
+        }
+    }
+
+    #[tokio::test]
     async fn loop_detector_injects_hint_after_three_repeats() {
         let orch = AgentOrchestrator::new();
         let repeat = AgentAction::ClickElement { id: 1 };
@@ -980,6 +1029,70 @@ mod tests {
         assert_eq!(result.error_message.as_deref(), Some("Double-Esc pressed"));
         assert!(provider.seen_hints().is_empty());
         assert_eq!(*env.active_transitions.lock().unwrap(), vec![true, false]);
+    }
+
+    #[tokio::test]
+    async fn discards_action_planned_before_pause() {
+        struct PausingProvider(Arc<AgentOrchestrator>, AtomicBool);
+        impl VisionProvider for PausingProvider {
+            fn next_action<'a>(&'a self, _: &'a ModelRequest<'a>) -> BoxFuture<'a, Result<AgentAction, String>> {
+                Box::pin(async move {
+                    if self.1.swap(false, Ordering::SeqCst) {
+                        self.0.pause();
+                        self.0.resume();
+                        Ok(AgentAction::ClickElement { id: 1 })
+                    } else {
+                        Ok(AgentAction::Done { summary: "Already open".into() })
+                    }
+                })
+            }
+
+            fn test_connection(&self) -> BoxFuture<'_, Result<String, String>> {
+                unreachable!()
+            }
+        }
+
+        let orch = Arc::new(AgentOrchestrator::new());
+        let env = Arc::new(MockEnv::new());
+        let result = orch.run_task(
+            "Open".into(), Arc::new(PausingProvider(orch.clone(), AtomicBool::new(true))), env.clone(),
+            "test".into(), "test".into(), false, 70, 1,
+        ).await.unwrap();
+        assert_eq!(result.phase, AgentPhase::Done);
+        assert!(env.executed.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn stopping_interrupts_in_flight_provider() {
+        struct PendingProvider;
+        impl VisionProvider for PendingProvider {
+            fn next_action<'a>(&'a self, _: &'a ModelRequest<'a>) -> BoxFuture<'a, Result<AgentAction, String>> {
+                Box::pin(std::future::pending())
+            }
+
+            fn test_connection(&self) -> BoxFuture<'_, Result<String, String>> {
+                unreachable!()
+            }
+        }
+
+        let orch = AgentOrchestrator::new();
+        let env = Arc::new(MockEnv::new());
+        let run = orch.run_task(
+            "Open".into(), Arc::new(PendingProvider), env.clone(),
+            "test".into(), "test".into(), false, 70, 1,
+        );
+        let stop = async {
+            while orch.status().phase != AgentPhase::Thinking {
+                tokio::task::yield_now().await;
+            }
+            orch.stop();
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(run, stop)
+        }).await.expect("Stop should not wait for a network response");
+        assert_eq!(result.unwrap().phase, AgentPhase::Paused);
+        assert!(!orch.is_running());
+        assert!(env.executed.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

@@ -1,4 +1,4 @@
-import { type FormEvent, type KeyboardEvent, useCallback, useEffect, useState } from "react";
+import { type FormEvent, type KeyboardEvent, useCallback, useEffect, useRef, useState } from "react";
 import { Loader2, Plus, Trash2, X } from "lucide-react";
 import {
   DEFAULT_PRESETS,
@@ -57,6 +57,10 @@ export function SettingsWindow() {
     latencyMs: null,
   });
 
+  useEffect(() => {
+    setConnTest({ status: "idle", message: null, latencyMs: null });
+  }, [settings.active_model, settings.custom_base_url]);
+
   // Blocklist input
   const [newKeyword, setNewKeyword] = useState("");
 
@@ -98,12 +102,14 @@ export function SettingsWindow() {
     };
   }, []);
 
+  const keyRequest = useRef(0);
   const refreshKeyStatus = useCallback(async (providerId: string) => {
-    try {
-      const exists = await hasApiKey(providerId);
-      setKeySaved(exists);
-    } catch {
-      setKeySaved(false);
+    const request = ++keyRequest.current;
+    const exists = await hasApiKey(providerId).catch(() => null);
+    if (request !== keyRequest.current) return;
+    setKeySaved(exists === true);
+    if (exists === null) {
+      setKeyFeedback({ kind: "error", text: "Could not read Windows Credential Manager. Check access and retry." });
     }
   }, []);
 
@@ -118,15 +124,16 @@ export function SettingsWindow() {
   useEffect(() => {
     const onFocus = () => {
       void refreshKeyStatus(settings.active_provider_id);
-      if (!dirty) {
+      if (!dirty && !apiKeyInput && !keyBusy && connTest.status !== "testing") {
         getSettings()
-          .then((fresh) => setSettings(fresh))
+          // A keyboard selection may have changed the draft while IPC was pending.
+          .then((fresh) => setSettings((current) => current === settings ? fresh : current))
           .catch(() => {});
       }
     };
     window.addEventListener("focus", onFocus);
     return () => window.removeEventListener("focus", onFocus);
-  }, [dirty, settings.active_provider_id, refreshKeyStatus]);
+  }, [dirty, settings, apiKeyInput, keyBusy, connTest.status, refreshKeyStatus]);
 
   const selectedPreset =
     presets.find((p) => p.id === settings.active_provider_id) ?? presets[0];
@@ -138,6 +145,7 @@ export function SettingsWindow() {
       active_model: preset.default_model,
       custom_base_url: null,
     }));
+    setKeySaved(false);
     setApiKeyInput("");
     setDirty(true);
     setSaveFeedback(null);
@@ -146,6 +154,8 @@ export function SettingsWindow() {
   async function handleSaveKey() {
     const trimmed = apiKeyInput.trim();
     if (!trimmed) return;
+    ++keyRequest.current;
+    setConnTest({ status: "idle", message: null, latencyMs: null });
     setKeyBusy(true);
     setKeyFeedback(null);
     try {
@@ -172,13 +182,16 @@ export function SettingsWindow() {
   }
 
   async function handleDeleteKey() {
+    ++keyRequest.current;
+    setConnTest({ status: "idle", message: null, latencyMs: null });
     setKeyBusy(true);
     setKeyFeedback(null);
     try {
       await deleteApiKey(settings.active_provider_id);
-      setKeySaved(false);
+      const shared = await hasApiKey(settings.active_provider_id);
+      setKeySaved(shared);
       setApiKeyInput("");
-      setKeyFeedback({ kind: "ok", text: "Saved key removed" });
+      setKeyFeedback({ kind: "ok", text: shared ? "Using the other Gemini preset’s saved key" : "Saved key removed" });
     } catch (err) {
       setKeyFeedback({
         kind: "error",
@@ -190,6 +203,7 @@ export function SettingsWindow() {
   }
 
   async function handleTestConnection() {
+    ++keyRequest.current;
     setConnTest({ status: "testing", message: null, latencyMs: null });
     const started = performance.now();
     try {
@@ -270,6 +284,10 @@ export function SettingsWindow() {
 
   async function handleSaveSettings(e?: FormEvent<HTMLFormElement>) {
     if (e) e.preventDefault();
+    if (!selectedPreset.supports_vision) {
+      setSaveFeedback({ kind: "error", text: "Choose a vision preset after saving your voice key." });
+      return;
+    }
     setSaving(true);
     setSaveFeedback(null);
     try {
@@ -317,10 +335,16 @@ export function SettingsWindow() {
   const isLocalProvider = selectedPreset.id === "ollama-local";
 
   return (
-    <div className="openfall-scroll h-full w-full overflow-y-auto bg-[#0E0E10] text-zinc-100">
+    <div className="openfall-scroll h-full w-full scroll-pb-24 overflow-y-auto [scrollbar-gutter:stable] bg-[#0E0E10] text-zinc-100">
       <form
         onSubmit={(e) => void handleSaveSettings(e)}
-        className="mx-auto max-w-xl px-6 py-8"
+        onKeyDown={(event) => {
+          if (event.ctrlKey && event.key.toLowerCase() === "s") {
+            event.preventDefault();
+            if (!saving) event.currentTarget.requestSubmit();
+          }
+        }}
+        className="mx-auto max-w-xl px-4 py-6 sm:px-6"
       >
         {/* Header */}
         <header className="flex items-start justify-between gap-4 pb-6">
@@ -358,9 +382,21 @@ export function SettingsWindow() {
                   key={preset.id}
                   type="button"
                   role="radio"
+                  disabled={keyBusy || connTest.status === "testing"}
+                  title={preset.supports_vision ? preset.notes : "Voice transcription only. Choose a vision model for desktop tasks."}
+                  tabIndex={selected ? 0 : -1}
+                  onKeyDown={(event) => {
+                    if (!["ArrowDown", "ArrowRight", "ArrowUp", "ArrowLeft"].includes(event.key)) return;
+                    event.preventDefault();
+                    const radios = Array.from(event.currentTarget.parentElement!.querySelectorAll<HTMLButtonElement>("button:enabled"));
+                    const direction = ["ArrowDown", "ArrowRight"].includes(event.key) ? 1 : -1;
+                    const next = radios[(radios.indexOf(event.currentTarget) + direction + radios.length) % radios.length];
+                    next.focus();
+                    next.click();
+                  }}
                   aria-checked={selected}
-                  onClick={() => handleSelectPreset(preset)}
-                  className={`flex w-full items-center gap-3 rounded-lg border px-3 py-2.5 text-left transition-colors ${FOCUS_RING} ${
+                  onClick={() => !selected && handleSelectPreset(preset)}
+                  className={`flex w-full items-center gap-3 rounded-lg border disabled:opacity-50 px-3 py-2.5 text-left transition-colors ${FOCUS_RING} ${
                     selected
                       ? "border-white/25 bg-[#151517]"
                       : "border-transparent hover:bg-[#1E1E22]"
@@ -379,7 +415,7 @@ export function SettingsWindow() {
                     <div className="truncate text-[13px] font-medium text-zinc-100">
                       {preset.name}
                     </div>
-                    <p className="truncate text-xs text-zinc-400">{preset.notes}</p>
+                    <p className="text-xs text-zinc-400 [overflow-wrap:anywhere]">{preset.notes}</p>
                   </div>
 
                   <span className="shrink-0 font-mono text-[11px] text-zinc-500">
@@ -401,6 +437,7 @@ export function SettingsWindow() {
               </label>
               <input
                 id="openfall-model"
+                disabled={connTest.status === "testing"}
                 type="text"
                 value={settings.active_model}
                 onChange={(e) => {
@@ -422,6 +459,7 @@ export function SettingsWindow() {
               </label>
               <input
                 id="openfall-base-url"
+                disabled={selectedPreset.id !== "custom-openai" || connTest.status === "testing"}
                 type="url"
                 value={settings.custom_base_url ?? ""}
                 onChange={(e) => {
@@ -458,10 +496,21 @@ export function SettingsWindow() {
             <div className="flex items-center gap-2">
               <input
                 id="openfall-api-key"
+                disabled={keyBusy || connTest.status === "testing"}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter" && !event.nativeEvent.isComposing) {
+                    event.preventDefault();
+                    void handleSaveKey();
+                  }
+                }}
                 type="password"
                 autoComplete="off"
                 value={apiKeyInput}
-                onChange={(e) => setApiKeyInput(e.target.value)}
+                onChange={(e) => {
+                  setApiKeyInput(e.target.value);
+                  setKeyFeedback(null);
+                  setConnTest({ status: "idle", message: null, latencyMs: null });
+                }}
                 placeholder={
                   isLocalProvider
                     ? "Optional for local Ollama"
@@ -474,7 +523,7 @@ export function SettingsWindow() {
 
               <button
                 type="button"
-                disabled={keyBusy || !apiKeyInput.trim()}
+                disabled={keyBusy || connTest.status === "testing" || !apiKeyInput.trim()}
                 onClick={() => void handleSaveKey()}
                 className={`flex h-8 shrink-0 items-center gap-1.5 rounded-lg border border-white/[0.08] bg-[#1E1E22] px-3 text-xs font-medium text-zinc-100 transition-colors hover:border-white/20 disabled:opacity-40 ${FOCUS_RING}`}
               >
@@ -485,7 +534,7 @@ export function SettingsWindow() {
               {keySaved && (
                 <button
                   type="button"
-                  disabled={keyBusy}
+                  disabled={keyBusy || connTest.status === "testing"}
                   onClick={() => void handleDeleteKey()}
                   aria-label="Delete saved key"
                   title="Delete saved key"
@@ -499,6 +548,7 @@ export function SettingsWindow() {
 
             {keyFeedback && (
               <p
+                role="status"
                 className={`text-xs ${
                   keyFeedback.kind === "ok" ? "text-emerald-400" : "text-rose-400"
                 }`}
@@ -508,12 +558,12 @@ export function SettingsWindow() {
             )}
 
             {/* Connection test row */}
-            <div className="flex flex-wrap items-start gap-2 pt-1">
+            <div aria-live="polite" className="flex min-h-10 flex-wrap items-start gap-2 pt-1 [overflow-wrap:anywhere]">
               <button
                 type="button"
-                disabled={connTest.status === "testing"}
+                disabled={keyBusy || !selectedPreset.supports_vision || connTest.status === "testing"}
                 onClick={() => void handleTestConnection()}
-                className={`flex h-8 shrink-0 items-center gap-1.5 rounded-lg border border-white/[0.08] bg-[#151517] px-3 text-xs font-medium text-zinc-200 transition-colors hover:bg-[#1E1E22] disabled:opacity-50 ${FOCUS_RING}`}
+                className={`flex h-8 w-36 shrink-0 items-center justify-center gap-1.5 rounded-lg border border-white/[0.08] bg-[#151517] px-3 text-xs font-medium text-zinc-200 transition-colors hover:bg-[#1E1E22] disabled:opacity-50 ${FOCUS_RING}`}
               >
                 {connTest.status === "testing" && (
                   <Loader2 className="h-4 w-4 animate-spin text-sky-400" strokeWidth={1.5} />
@@ -521,14 +571,14 @@ export function SettingsWindow() {
                 Test connection
               </button>
 
+              {!selectedPreset.supports_vision && (
+                <p className="min-w-0 flex-1 text-xs text-zinc-400">
+                  Save this key for voice input, then select a vision provider for desktop tasks.
+                </p>
+              )}
               {connTest.status === "ok" && (
                 <p className="min-w-0 flex-1 break-words pt-1.5 text-xs text-emerald-400">
                   {connTest.message}
-                  {connTest.latencyMs !== null && (
-                    <span className="ml-2 font-mono text-[11px] tabular-nums text-zinc-500">
-                      {connTest.latencyMs}ms
-                    </span>
-                  )}
                 </p>
               )}
 
@@ -720,9 +770,9 @@ export function SettingsWindow() {
                 {settings.blocked_window_keywords.map((kw) => (
                   <span
                     key={kw}
-                    className="inline-flex items-center gap-1 rounded-md border border-white/[0.08] bg-[#151517] px-2 py-1 text-xs text-zinc-300"
+                    className="inline-flex max-w-full items-center gap-1 rounded-md border border-white/[0.08] bg-[#151517] px-2 py-1 text-xs text-zinc-300"
                   >
-                    {kw}
+                    <span className="min-w-0 [overflow-wrap:anywhere]">{kw}</span>
                     <button
                       type="button"
                       onClick={() => handleRemoveKeyword(kw)}
@@ -751,7 +801,7 @@ export function SettingsWindow() {
         </section>
 
         {/* Footer actions */}
-        <footer className="flex flex-wrap items-center justify-between gap-3 border-t border-white/[0.08] pt-4">
+        <footer className="sticky bottom-0 flex flex-wrap items-center justify-between gap-3 border-t border-white/[0.08] bg-[#0E0E10] py-3 [overflow-wrap:anywhere]">
           <div className="flex items-center gap-3">
             <button
               type="button"

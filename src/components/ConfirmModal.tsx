@@ -26,11 +26,17 @@ export function ConfirmModal({ request, onDecision }: ConfirmModalProps) {
   return (
     <div
       role="alertdialog"
+      onKeyDown={(event) => {
+        if (event.key === "Escape") {
+          event.preventDefault();
+          void handleChoose("cancel");
+        }
+      }}
       aria-labelledby="openfall-confirm-title"
       aria-describedby="openfall-confirm-reason"
       className="animate-fade-in-up w-full rounded-xl border border-amber-400/25 bg-[#151517] p-3 shadow-[0_8px_24px_rgba(0,0,0,0.45)]"
     >
-      <div className="flex items-start gap-2">
+      <div tabIndex={0} aria-label="Action details" className="openfall-scroll flex max-h-40 items-start gap-2 overflow-y-auto [overflow-wrap:anywhere]">
         <ShieldAlert
           className="mt-0.5 h-4 w-4 shrink-0 text-amber-400"
           strokeWidth={1.5}
@@ -40,7 +46,7 @@ export function ConfirmModal({ request, onDecision }: ConfirmModalProps) {
           <div className="flex items-center justify-between gap-2">
             <h2
               id="openfall-confirm-title"
-              className="truncate text-[13px] font-medium text-zinc-100"
+              className="min-w-0 text-[13px] font-medium text-zinc-100"
             >
               {request.action_label}
             </h2>
@@ -50,7 +56,7 @@ export function ConfirmModal({ request, onDecision }: ConfirmModalProps) {
           </div>
 
           {request.detail && (
-            <p className="break-words rounded-lg border border-white/[0.08] bg-[#0E0E10] px-2 py-1.5 font-mono text-[11px] text-zinc-200">
+            <p className="whitespace-pre-wrap break-words rounded-lg border border-white/[0.08] bg-[#0E0E10] px-2 py-1.5 font-mono text-[11px] text-zinc-200">
               {request.detail}
             </p>
           )}
@@ -66,6 +72,7 @@ export function ConfirmModal({ request, onDecision }: ConfirmModalProps) {
 
       <div className="mt-3 flex items-center justify-end gap-2">
         <button
+          autoFocus
           type="button"
           disabled={submitting !== null}
           onClick={() => void handleChoose("cancel")}

@@ -1,6 +1,13 @@
 #[cfg(windows)]
 mod win32;
 
+#[cfg(windows)]
+pub(crate) use win32::click_at_cursor;
+#[cfg(not(windows))]
+pub(crate) fn click_at_cursor(_: i32, _: i32, _: MouseButton, _: bool) -> Result<(), String> {
+    Err("Input automation is only supported on Windows".into())
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MouseButton {
     Left,

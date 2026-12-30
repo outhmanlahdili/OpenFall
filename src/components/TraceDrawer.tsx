@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import type { StepRecord } from "../lib/types";
 
 interface TraceDrawerProps {
+  running: boolean;
   steps: StepRecord[];
   onClear: () => void;
 }
@@ -16,9 +17,11 @@ function formatRelativeTime(timestampMs: number, nowMs: number): string {
   return `${diffHr}h ago`;
 }
 
-export function TraceDrawer({ steps, onClear }: TraceDrawerProps) {
+export function TraceDrawer({ running, steps, onClear }: TraceDrawerProps) {
   const [nowMs, setNowMs] = useState(() => Date.now());
-  const listEndRef = useRef<HTMLDivElement | null>(null);
+  const listRef = useRef<HTMLOListElement | null>(null);
+
+  const followLatest = useRef(true);
 
   useEffect(() => {
     const id = window.setInterval(() => {
@@ -28,8 +31,10 @@ export function TraceDrawer({ steps, onClear }: TraceDrawerProps) {
   }, []);
 
   useEffect(() => {
-    listEndRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
-  }, [steps.length]);
+    const list = listRef.current;
+    if (!list) followLatest.current = true;
+    else if (followLatest.current) list.scrollTop = list.scrollHeight;
+  }, [steps]);
 
   return (
     <div className="animate-fade-in-up w-full overflow-hidden rounded-xl border border-white/[0.08] bg-[#151517] shadow-[0_8px_24px_rgba(0,0,0,0.45)]">
@@ -44,7 +49,7 @@ export function TraceDrawer({ steps, onClear }: TraceDrawerProps) {
         <button
           type="button"
           onClick={onClear}
-          disabled={steps.length === 0}
+          disabled={running || steps.length === 0}
           title="Clear trace and reset agent history"
           className="rounded px-1.5 py-0.5 text-xs text-zinc-400 transition-colors hover:text-zinc-100 focus-visible:outline focus-visible:outline-1 focus-visible:outline-white/25 disabled:pointer-events-none disabled:opacity-40"
         >
@@ -57,7 +62,15 @@ export function TraceDrawer({ steps, onClear }: TraceDrawerProps) {
           <p className="text-xs text-zinc-500">No actions yet</p>
         </div>
       ) : (
-        <ol className="openfall-scroll max-h-52 divide-y divide-white/[0.04] overflow-y-auto">
+        <ol
+          ref={listRef}
+          tabIndex={0}
+          aria-label="Action history"
+          onScroll={({ currentTarget: list }) => {
+            followLatest.current = list.scrollHeight - list.clientHeight - list.scrollTop < 8;
+          }}
+          className="openfall-scroll max-h-44 divide-y divide-white/[0.04] overflow-y-auto"
+        >
           {steps.map((item, idx) => (
             <li
               key={`${item.step}-${item.timestamp_ms}-${idx}`}
@@ -77,7 +90,7 @@ export function TraceDrawer({ steps, onClear }: TraceDrawerProps) {
                 </div>
                 {item.detail && (
                   <p
-                    className="mt-0.5 truncate text-[11px] text-zinc-400"
+                    className="mt-0.5 [overflow-wrap:anywhere] text-[11px] text-zinc-400"
                     title={item.detail}
                   >
                     {item.detail}
@@ -86,7 +99,6 @@ export function TraceDrawer({ steps, onClear }: TraceDrawerProps) {
               </div>
             </li>
           ))}
-          <div ref={listEndRef} />
         </ol>
       )}
     </div>

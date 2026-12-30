@@ -14,6 +14,29 @@ pub struct UiElement {
 }
 
 impl UiElement {
+    pub(crate) fn matches_point(&self, x: i32, y: i32, w: u32, h: u32) -> bool {
+        #[cfg(windows)]
+        {
+            win32::control_at(x, y, w, h, self.id).as_ref() == Some(self)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (x, y, w, h);
+            false
+        }
+    }
+
+    // UIA rectangles describe pixel edges, with exclusive right/bottom.
+    // Preserve half-units until the final pixel conversion on high-DPI displays.
+    pub(crate) fn physical_center(&self, width: u32, height: u32) -> (i32, i32) {
+        let [l, t, r, b] = self.bounds;
+        let axis = |a: u32, b: u32, size: u32| {
+            ((u64::from(a + b) * u64::from(size)) / 2000)
+                .min(u64::from(size.saturating_sub(1))) as i32
+        };
+        (axis(l, r, width), axis(t, b, height))
+    }
+
     pub fn center(&self) -> (u32, u32) {
         let [l, t, r, b] = self.bounds;
         ((l + r) / 2, (t + b) / 2)
@@ -150,6 +173,8 @@ mod tests {
             bounds: [100, 200, 300, 400],
         };
         assert_eq!(el.center(), (200, 300));
+        let odd = UiElement { bounds: [900, 900, 921, 921], ..el };
+        assert_eq!(odd.physical_center(3840, 2160), (3496, 1966));
     }
 
     #[test]

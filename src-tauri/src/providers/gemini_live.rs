@@ -261,7 +261,7 @@ fn as_i64_tolerant(val: Option<&Value>) -> Option<i64> {
         return i64::try_from(u).ok();
     }
     if let Some(f) = v.as_f64() {
-        if f.is_finite() {
+        if f.is_finite() && f.fract() == 0.0 {
             return Some(f.round() as i64);
         }
     }
@@ -271,7 +271,7 @@ fn as_i64_tolerant(val: Option<&Value>) -> Option<i64> {
             return Some(i);
         }
         if let Ok(f) = trimmed.parse::<f64>() {
-            if f.is_finite() {
+            if f.is_finite() && f.fract() == 0.0 {
                 return Some(f.round() as i64);
             }
         }
@@ -288,7 +288,7 @@ fn req_u32(args: &Value, field: &str, tool: &str) -> Result<u32, String> {
 fn req_i32(args: &Value, field: &str, tool: &str) -> Result<i32, String> {
     let n = as_i64_tolerant(args.get(field))
         .ok_or_else(|| format!("Gemini Live tool '{tool}' missing numeric '{field}'"))?;
-    Ok(n.clamp(i32::MIN as i64, i32::MAX as i64) as i32)
+    i32::try_from(n).map_err(|_| format!("Invalid numeric field {field}"))
 }
 
 fn req_string(args: &Value, field: &str, tool: &str) -> Result<String, String> {
@@ -332,9 +332,9 @@ pub fn parse_tool_call_to_action(name: &str, args: &Value) -> Result<AgentAction
                 .and_then(Value::as_array)
                 .ok_or_else(|| "Gemini Live tool 'hotkey' missing array 'keys'".to_string())?
                 .iter()
-                .filter_map(Value::as_str)
-                .map(str::to_string)
-                .collect::<Vec<_>>();
+                .map(|key| key.as_str().map(str::to_string))
+                .collect::<Option<Vec<_>>>()
+                .ok_or_else(|| "Invalid hotkey sequence".to_string())?;
             if keys.is_empty() {
                 return Err("Gemini Live tool 'hotkey' received empty 'keys' array".to_string());
             }
@@ -366,18 +366,10 @@ pub fn parse_tool_call_to_action(name: &str, args: &Value) -> Result<AgentAction
             question: req_string(args, "question", name)?,
         }),
         "done" => Ok(AgentAction::Done {
-            summary: args
-                .get("summary")
-                .and_then(Value::as_str)
-                .unwrap_or("Task completed")
-                .to_string(),
+            summary: req_string(args, "summary", name)?,
         }),
         "fail" => Ok(AgentAction::Fail {
-            reason: args
-                .get("reason")
-                .and_then(Value::as_str)
-                .unwrap_or("Task failed")
-                .to_string(),
+            reason: req_string(args, "reason", name)?,
         }),
         other => Err(format!("Unsupported Gemini Live tool call: '{other}'")),
     }?;
@@ -585,6 +577,18 @@ impl GeminiLiveConfig {
         })
     }
 
+    // A tool response itself triggers generation. Sending a second completed
+    // user turn would queue an action based on the previous screenshot.
+    fn desktop_turn(&self, pending: Option<(String, String)>, jpeg: &str, prompt: &str) -> (Option<Value>, Value) {
+        match pending {
+            Some((id, name)) => (
+                Some(self.build_realtime_image_frame(jpeg)),
+                self.build_tool_response_frame(&id, &name, prompt),
+            ),
+            None => (None, self.build_multimodal_turn_frame(jpeg, prompt)),
+        }
+    }
+
     /// Builds a `toolResponse` acknowledgement frame after executing a tool call.
     pub fn build_tool_response_frame(&self, id: &str, name: &str, result_message: &str) -> Value {
         json!({
@@ -668,46 +672,18 @@ fn parse_function_call_obj(fc: &Value) -> Option<(String, String, Value)> {
     Some((id, name, args))
 }
 
-/// Checks all three Gemini Live wire locations where a function call may appear:
-/// 1. `msg["toolCall"]["functionCalls"][0]`
-/// 2. `msg["serverContent"]["toolCall"]["functionCalls"][0]`
-/// 3. `msg["serverContent"]["modelTurn"]["parts"][*]["functionCall"]`
-fn extract_first_tool_call(msg: &Value) -> Option<(String, String, Value)> {
-    if let Some(fc) = msg
-        .get("toolCall")
-        .and_then(|tc| tc.get("functionCalls"))
+// Each turn must contain exactly one action, regardless of wire format.
+fn tool_calls(msg: &Value) -> impl Iterator<Item = &Value> {
+    let calls = ["/toolCall/functionCalls", "/serverContent/toolCall/functionCalls"]
+        .into_iter()
+        .filter_map(move |path| msg.pointer(path)?.as_array())
+        .flatten();
+    let parts = msg.pointer("/serverContent/modelTurn/parts")
         .and_then(Value::as_array)
-        .and_then(|arr| arr.first())
-    {
-        return parse_function_call_obj(fc);
-    }
-
-    if let Some(fc) = msg
-        .get("serverContent")
-        .and_then(|sc| sc.get("toolCall"))
-        .and_then(|tc| tc.get("functionCalls"))
-        .and_then(Value::as_array)
-        .and_then(|arr| arr.first())
-    {
-        return parse_function_call_obj(fc);
-    }
-
-    if let Some(parts) = msg
-        .get("serverContent")
-        .and_then(|sc| sc.get("modelTurn"))
-        .and_then(|t| t.get("parts"))
-        .and_then(Value::as_array)
-    {
-        for part in parts {
-            if let Some(fc) = part.get("functionCall") {
-                if let Some(parsed) = parse_function_call_obj(fc) {
-                    return Some(parsed);
-                }
-            }
-        }
-    }
-
-    None
+        .into_iter()
+        .flatten()
+        .filter_map(|part| part.get("functionCall"));
+    calls.chain(parts)
 }
 
 fn message_has_audio(msg: &Value) -> bool {
@@ -749,7 +725,7 @@ fn redact_secret(text: &str, secret: &str) -> String {
 /// A generic 1011 server failure alone does not imply quota exhaustion.
 pub fn is_quota_error(err: &str) -> bool {
     let lower = err.to_ascii_lowercase();
-    lower.contains("429")
+    lower.split(|c: char| !c.is_ascii_digit()).any(|code| code == "429")
         || lower.contains("quota exceeded")
         || lower.contains("too many requests")
         || lower.contains("exceeded your current quota")
@@ -881,29 +857,10 @@ impl GeminiLiveProvider {
 
     async fn send_and_collect_turn(
         session: &mut LiveSession,
-        config: &GeminiLiveConfig,
         media_frame: Option<&Value>,
         text_frame: &Value,
         api_key: &str,
     ) -> Result<TurnResult, String> {
-        if let Some((call_id, call_name)) = session.pending_tool_call.take() {
-            let ack = config.build_tool_response_frame(
-                &call_id,
-                &call_name,
-                "Request received. Verify the outcome using only the latest screen and history.",
-            );
-            session
-                .ws
-                .send(Message::Text(ack.to_string().into()))
-                .await
-                .map_err(|e| {
-                    format!(
-                        "Failed to send Gemini Live toolResponse: {}",
-                        redact_secret(&e.to_string(), api_key)
-                    )
-                })?;
-        }
-
         if let Some(frame) = media_frame {
             session
                 .ws
@@ -950,7 +907,11 @@ impl GeminiLiveProvider {
                             redact_secret(&err.to_string(), api_key)
                         ));
                     }
-                    if let Some((id, name, args)) = extract_first_tool_call(&json) {
+                    let mut calls = tool_calls(&json);
+                    if let Some(call) = calls.next() {
+                        let (id, name, args) = parse_function_call_obj(call)
+                            .filter(|_| calls.next().is_none())
+                            .ok_or("Failed to parse valid AgentAction JSON: expected one Live tool")?;
                         session.pending_tool_call = Some((id, name.clone()));
                         return Ok(TurnResult::ToolCall { name, args });
                     }
@@ -982,13 +943,16 @@ impl GeminiLiveProvider {
     ) -> Result<TurnResult, String> {
         let mut guard = self.session.lock().await;
         // Only put a healthy socket back. Cancellation must discard an unfinished turn.
+        tracing::info!(reused = guard.is_some(), "Starting Gemini Live turn");
         let mut session = match guard.take() {
             Some(session) => session,
             None => self.connect_and_setup().await?,
         };
-        let frame = self.config.build_multimodal_turn_frame(req.screenshot_base64, prompt);
+        let (media, frame) = self.config.desktop_turn(
+            session.pending_tool_call.take(), req.screenshot_base64, prompt,
+        );
         let first = Self::send_and_collect_turn(
-            &mut session, &self.config, None, &frame, &self.api_key,
+            &mut session, media.as_ref(), &frame, &self.api_key,
         ).await;
         let result = match first {
             Ok(TurnResult::Empty { .. }) => {
@@ -996,19 +960,20 @@ impl GeminiLiveProvider {
                     "Call done if the whole goal is satisfied, otherwise call ONE tool.", true,
                 );
                 Self::send_and_collect_turn(
-                    &mut session, &self.config, None, &nudge, &self.api_key,
+                    &mut session, None, &nudge, &self.api_key,
                 ).await?
             }
             Ok(turn) => turn,
             Err(err) if is_quota_error(&err) || err.starts_with("Gemini Live error:")
-                || err.starts_with("Timed out") => return Err(err),
+                || err.starts_with("Failed to parse") || err.starts_with("Timed out") => return Err(err),
             Err(_) => {
+                tracing::info!("Reconnecting Gemini Live");
                 session = self.connect_and_setup().await?;
                 let media = (!req.screenshot_base64.is_empty())
                     .then(|| self.config.build_realtime_image_frame(req.screenshot_base64));
                 let text = self.config.build_client_text_frame(prompt, true);
                 Self::send_and_collect_turn(
-                    &mut session, &self.config, media.as_ref(), &text, &self.api_key,
+                    &mut session, media.as_ref(), &text, &self.api_key,
                 ).await?
             }
         };
@@ -1030,6 +995,7 @@ impl VisionProvider for GeminiLiveProvider {
             match self.execute_turn_with_reconnect(req, &prompt).await {
                 Ok(TurnResult::ToolCall { name, args }) => {
                     parse_tool_call_to_action(&name, &args)
+                        .inspect(|action| tracing::info!(tool = action.label(), "Gemini Live action"))
                         .map_err(|_| "Failed to parse valid AgentAction JSON: invalid Live tool arguments".into())
                 }
                 Ok(TurnResult::Text(raw)) => parse_action_json(&raw),
@@ -1050,36 +1016,40 @@ impl VisionProvider for GeminiLiveProvider {
     fn test_connection<'a>(&'a self) -> BoxFuture<'a, Result<String, String>> {
         Box::pin(async move {
             let started = Instant::now();
-            let ping = self
-                .config
-                .build_client_text_frame("Connection check. Reply briefly with OK.", true);
-            let mut guard = self.session.lock().await;
-            let reused = guard.is_some();
-            if guard.is_none() {
-                *guard = Some(self.connect_and_setup().await?);
+            if self.quota_until.lock().await.is_some_and(|until| Instant::now() < until) {
+                return Err("Gemini Live is rate limited. Tasks use Flash temporarily. Retry in a minute.".into());
             }
-            let mut session = guard.take().expect("session initialized");
-            match Self::send_and_collect_turn(
-                &mut session,
-                &self.config,
-                None,
-                &ping,
-                &self.api_key,
-            )
-            .await
-            {
-                Ok(_) => {
+            // A model turn here would acknowledge a pending desktop action and
+            // pollute the next task. Check the socket without generating tokens.
+            let mut guard = self.session.try_lock()
+                .map_err(|_| "Gemini Live is busy. Test again after the current turn.")?;
+            if let Some(session) = guard.as_mut() {
+                let ping = async {
+                    session.ws.send(Message::Ping(Vec::new().into())).await.ok()?;
+                    while let Some(item) = session.ws.next().await {
+                        match item.ok()? {
+                            Message::Pong(_) => return Some(()),
+                            Message::Ping(_) => continue,
+                            _ => return None,
+                        }
+                    }
+                    None
+                };
+                if matches!(timeout(Duration::from_secs(3), ping).await, Ok(Some(()))) {
+                    return Ok(format!("Gemini Live session verified in {} ms", started.elapsed().as_millis()));
+                }
+                *guard = None;
+            }
+            match self.connect_and_setup().await {
+                Ok(session) => {
                     *guard = Some(session);
-                    let elapsed_ms = started.elapsed().as_millis();
-                    let label = if reused { "reused session" } else { "persistent session" };
-                    Ok(format!(
-                        "Connected to Gemini Live ({}, {label}) in {} ms",
-                        self.config.normalized_model(),
-                        elapsed_ms
-                    ))
+                    Ok(format!("Connected to Gemini Live ({}) in {} ms",
+                        self.config.normalized_model(), started.elapsed().as_millis()))
                 }
                 Err(err) => {
-                    *guard = None;
+                    if is_quota_error(&err) {
+                        *self.quota_until.lock().await = Some(Instant::now() + Duration::from_secs(60));
+                    }
                     Err(err)
                 }
             }
@@ -1090,6 +1060,21 @@ impl VisionProvider for GeminiLiveProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn desktop_turn_sends_one_generation_trigger_per_observation() {
+        let config = GeminiLiveConfig::default();
+        let (media, first) = config.desktop_turn(None, "before", "goal");
+        assert!(media.is_none());
+        assert_eq!(first["clientContent"]["turnComplete"], true);
+        let pending = Some(("call-1".into(), "click_xy".into()));
+        let (media, next) = config.desktop_turn(pending, "after", "updated context");
+        assert_eq!(media.unwrap()["realtimeInput"]["video"]["data"], "after");
+        assert!(next.get("clientContent").is_none());
+        let response = &next["toolResponse"]["functionResponses"][0];
+        assert_eq!(response["id"], "call-1");
+        assert_eq!(response["response"]["result"], "updated context");
+    }
 
     #[test]
     fn gemini_live_config_normalizes_model_and_urls() {
@@ -1241,6 +1226,8 @@ mod tests {
                 summary: "All set".into()
             }
         );
+        assert!(parse_tool_call_to_action("done", &json!({})).is_err());
+        assert!(parse_tool_call_to_action("scroll", &json!({"delta_y": 4294967296_i64})).is_err());
         assert!(parse_tool_call_to_action("unknown_tool", &json!({})).is_err());
     }
 
@@ -1277,7 +1264,9 @@ mod tests {
     }
 
     #[test]
-    fn extracts_first_tool_call_from_all_three_wire_locations() {
+    fn extracts_tool_calls_from_all_three_wire_locations() {
+        let multiple = json!({"toolCall": {"functionCalls": [{"name":"done"}, {"name":"click_xy"}]}});
+        assert_eq!(tool_calls(&multiple).count(), 2);
         let top_level = json!({
             "toolCall": {
                 "functionCalls": [
@@ -1286,7 +1275,7 @@ mod tests {
             }
         });
         assert_eq!(
-            extract_first_tool_call(&top_level),
+            tool_calls(&top_level).next().and_then(parse_function_call_obj),
             Some(("call-1".into(), "click_element".into(), json!({ "id": 3 })))
         );
 
@@ -1300,7 +1289,7 @@ mod tests {
             }
         });
         assert_eq!(
-            extract_first_tool_call(&nested_sc),
+            tool_calls(&nested_sc).next().and_then(parse_function_call_obj),
             Some(("call-2".into(), "press_key".into(), json!({ "key": "enter" })))
         );
 
@@ -1315,7 +1304,7 @@ mod tests {
             }
         });
         assert_eq!(
-            extract_first_tool_call(&part_fc),
+            tool_calls(&part_fc).next().and_then(parse_function_call_obj),
             Some((
                 "call-3".into(),
                 "hotkey".into(),

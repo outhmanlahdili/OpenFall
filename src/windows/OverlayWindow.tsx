@@ -37,6 +37,11 @@ export function OverlayWindow() {
     register(
       onEvent("overlay:active", (payload) => {
         setActive(payload.active);
+        if (!payload.active) {
+          for (const timer of timersRef.current) window.clearTimeout(timer);
+          timersRef.current.clear();
+          setRipples([]);
+        }
       })
     );
 
@@ -48,8 +53,8 @@ export function OverlayWindow() {
           ...prev,
           {
             id,
-            x: Math.round(payload.x / dpr),
-            y: Math.round(payload.y / dpr),
+            x: payload.x / dpr,
+            y: payload.y / dpr,
             label: payload.label ?? null,
           },
         ]);
@@ -97,8 +102,11 @@ export function OverlayWindow() {
           />
           {ripple.label && (
             <span
-              style={{ left: ripple.x, top: ripple.y - 28 }}
-              className="animate-label-pop fixed whitespace-nowrap rounded-md border border-white/12 bg-[#141416]/92 px-2 py-0.5 text-[11px] font-medium text-zinc-100"
+              style={{
+                left: `clamp(min(128px, 50vw), ${ripple.x}px, max(50vw, 100vw - 128px))`,
+                top: ripple.y < 40 ? ripple.y + 14 : ripple.y - 28,
+              }}
+              className="animate-label-pop fixed max-w-[min(240px,90vw)] truncate rounded-md border border-white/12 bg-[#141416]/92 px-2 py-0.5 text-[11px] font-medium text-zinc-100"
             >
               {ripple.label}
             </span>

@@ -1,6 +1,6 @@
 use crate::agent::AgentAction;
 use crate::providers::prompts::{build_user_prompt, parse_action_json, SYSTEM_PROMPT};
-use crate::providers::{backoff_delay, retry_delay, BoxFuture, ModelRequest, VisionProvider};
+use crate::providers::{backoff_delay, http_failure, BoxFuture, ModelRequest, VisionProvider};
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
 
@@ -9,7 +9,7 @@ const REQUEST_TIMEOUT_SECS: u64 = 60;
 
 pub struct GeminiNativeProvider {
     base_url: String,
-    api_key: String,
+    api_key: reqwest::header::HeaderValue,
     model: String,
     client: reqwest::Client,
 }
@@ -28,6 +28,9 @@ impl GeminiNativeProvider {
         if api_key.is_empty() {
             return Err("Gemini API key is required".to_string());
         }
+        let mut api_key = reqwest::header::HeaderValue::from_str(&api_key)
+            .map_err(|_| "Invalid characters in Gemini API key".to_string())?;
+        api_key.set_sensitive(true);
         let model = model.into().trim().trim_start_matches("models/").to_string();
         if model.is_empty() {
             return Err("Gemini model must not be empty".to_string());
@@ -94,22 +97,11 @@ impl GeminiNativeProvider {
                 return extract_gemini_text(&body);
             }
 
-            let retry_after = response.headers().get(reqwest::header::RETRY_AFTER).cloned();
-            let body = response.text().await.unwrap_or_default();
-            let advice = match status.as_u16() {
-                401 | 403 => "Check your API key and model permissions in Settings.",
-                404 => "Check the model name and provider endpoint in Settings.",
-                429 => "Rate or quota limit reached. Check provider usage before retrying.",
-                500..=599 => "Provider unavailable. Retry later or switch providers.",
-                _ => "Check the endpoint and model's vision support in Settings.",
-            };
-            last_error = format!("Provider HTTP {status}. {advice}");
-            if attempt + 1 < MAX_ATTEMPTS {
-                let header = retry_after.as_ref().and_then(|v| v.to_str().ok());
-                if let Some(delay) = retry_delay(status, header, &body, attempt) {
-                    tokio::time::sleep(delay).await;
-                    continue;
-                }
+            let (message, delay) = http_failure(response, attempt).await;
+            last_error = message;
+            if let Some(delay) = delay.filter(|_| attempt + 1 < MAX_ATTEMPTS) {
+                tokio::time::sleep(delay).await;
+                continue;
             }
             return Err(last_error);
         }
@@ -134,8 +126,8 @@ fn extract_gemini_text(body: &Value) -> Result<String, String> {
         }
     }
 
-    if let Some(block_reason) = body["promptFeedback"]["blockReason"].as_str() {
-        return Err(format!("Gemini blocked the prompt: {block_reason}"));
+    if body["promptFeedback"]["blockReason"].is_string() {
+        return Err("Gemini blocked this request. Review the goal and visible content.".into());
     }
 
     Err("Gemini response did not contain candidate text parts".to_string())

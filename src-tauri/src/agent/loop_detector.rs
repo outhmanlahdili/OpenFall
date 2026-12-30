@@ -42,6 +42,20 @@ impl LoopDetector {
         self.history.is_empty()
     }
 
+    pub fn would_repeat_without_progress(&self, action: &AgentAction) -> bool {
+        let signature = action.signature();
+        // Catch unchanged A-A-A and A-B-A-B-A-B cycles before repeating them.
+        [1, 2].into_iter().any(|period| {
+            let Some(start) = self.history.len().checked_sub(period * REPEAT_THRESHOLD) else {
+                return false;
+            };
+            self.history[start].0 == signature
+                && self.history.iter().skip(start).enumerate().all(|(i, (sig, changed))| {
+                    !changed && sig == &self.history[start + i % period].0
+                })
+        })
+    }
+
     pub fn record_and_check(&mut self, action: &AgentAction, screen_changed: bool) -> Option<String> {
         let sig = action.signature();
         if self.history.len() >= self.cap {
@@ -59,7 +73,7 @@ impl LoopDetector {
 
         match (repeated_action, no_screen_change) {
             (true, true) => Some(format!(
-                "You repeated '{}' {} times in a row and the screen did not change. Stop repeating this action; try a different element, coordinate, keyboard shortcut, scrolling, or emit ask_user/fail.",
+                "You repeated '{}' {} times in a row and the screen did not change. If the goal is satisfied, emit done now. Otherwise choose a verified alternative or ask_user/fail.",
                 recent[0].0, REPEAT_THRESHOLD
             )),
             (true, false) => Some(format!(
@@ -78,6 +92,21 @@ impl LoopDetector {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stops_alternating_cycles_only_without_progress() {
+        let mut detector = LoopDetector::new();
+        let a = AgentAction::ClickElement { id: 1 };
+        let b = AgentAction::Wait { ms: 250 };
+        for _ in 0..3 {
+            detector.record_and_check(&a, false);
+            detector.record_and_check(&b, false);
+        }
+        assert!(detector.would_repeat_without_progress(&a));
+        assert!(!detector.would_repeat_without_progress(&b));
+        detector.record_and_check(&a, true);
+        assert!(!detector.would_repeat_without_progress(&b));
+    }
 
     #[test]
     fn detects_three_identical_actions() {

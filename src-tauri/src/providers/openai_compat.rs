@@ -1,6 +1,6 @@
 use crate::agent::AgentAction;
 use crate::providers::prompts::{build_user_prompt, parse_action_json, SYSTEM_PROMPT};
-use crate::providers::{backoff_delay, retry_delay, BoxFuture, ModelRequest, VisionProvider};
+use crate::providers::{backoff_delay, http_failure, BoxFuture, ModelRequest, VisionProvider};
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
 
@@ -12,6 +12,20 @@ pub struct OpenAiCompatProvider {
     api_key: Option<String>,
     model: String,
     client: reqwest::Client,
+}
+
+pub(crate) fn validate_base_url(base_url: &str) -> Result<reqwest::Url, String> {
+    let url = reqwest::Url::parse(base_url)
+        .map_err(|_| "Enter a valid provider base URL in Settings.")?;
+    if !url.username().is_empty() || url.password().is_some()
+        || url.query().is_some() || url.fragment().is_some()
+    {
+        return Err("Remove credentials, query parameters and fragments from the base URL. Use the API key field.".into());
+    }
+    if !matches!(url.scheme(), "http" | "https") || !url.has_host() {
+        return Err("Enter an HTTP or HTTPS provider URL in Settings.".into());
+    }
+    Ok(url)
 }
 
 impl OpenAiCompatProvider {
@@ -31,6 +45,15 @@ impl OpenAiCompatProvider {
         let api_key = api_key
             .map(|k| k.trim().to_string())
             .filter(|k| !k.is_empty());
+
+        let url = validate_base_url(&base_url)?;
+        let local = url.host_str().is_some_and(|host| {
+            host == "localhost" || host.trim_matches(['[', ']']).parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback())
+        });
+        if url.scheme() != "https" && !(url.scheme() == "http" && (local || api_key.is_none())) {
+            return Err("Use HTTPS for remote providers with API keys. HTTP with a key is limited to localhost.".into());
+        }
 
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
@@ -90,22 +113,11 @@ impl OpenAiCompatProvider {
                 return extract_openai_message_content(&body);
             }
 
-            let retry_after = response.headers().get(reqwest::header::RETRY_AFTER).cloned();
-            let body = response.text().await.unwrap_or_default();
-            let advice = match status.as_u16() {
-                401 | 403 => "Check your API key and model permissions in Settings.",
-                404 => "Check the model name and provider endpoint in Settings.",
-                429 => "Rate or quota limit reached. Check provider usage before retrying.",
-                500..=599 => "Provider unavailable. Retry later or switch providers.",
-                _ => "Check the endpoint and model's vision support in Settings.",
-            };
-            last_error = format!("Provider HTTP {status}. {advice}");
-            if attempt + 1 < MAX_ATTEMPTS {
-                let header = retry_after.as_ref().and_then(|v| v.to_str().ok());
-                if let Some(delay) = retry_delay(status, header, &body, attempt) {
-                    tokio::time::sleep(delay).await;
-                    continue;
-                }
+            let (message, delay) = http_failure(response, attempt).await;
+            last_error = message;
+            if let Some(delay) = delay.filter(|_| attempt + 1 < MAX_ATTEMPTS) {
+                tokio::time::sleep(delay).await;
+                continue;
             }
             return Err(last_error);
         }
@@ -133,6 +145,14 @@ fn extract_openai_message_content(body: &Value) -> Result<String, String> {
         }
     }
     Err("OpenAI-compatible response did not contain choices[0].message.content text".to_string())
+}
+
+#[test]
+fn protects_custom_provider_keys() {
+    for url in ["http://example.org/v1", "https://example.org/v1?key=secret", "https://secret@example.org"] {
+        let result = OpenAiCompatProvider::new(url, Some("secret".into()), "model");
+        assert!(result.is_err_and(|err| !err.contains("secret")));
+    }
 }
 
 impl VisionProvider for OpenAiCompatProvider {

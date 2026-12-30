@@ -91,6 +91,26 @@ pub fn build_provider(
     }
 }
 
+async fn http_failure(response: reqwest::Response, attempt: u32) -> (String, Option<Duration>) {
+    let status = response.status();
+    let retry_after = response.headers().get(reqwest::header::RETRY_AFTER).cloned();
+    let body = if status == StatusCode::TOO_MANY_REQUESTS {
+        response.text().await.unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let advice = match status.as_u16() {
+        401 | 403 => "Check your API key and model permissions in Settings.",
+        404 => "Check the model name and provider endpoint in Settings.",
+        429 => "Rate or quota limit reached. Check provider usage before retrying.",
+        500..=599 => "Provider unavailable. Retry later or switch providers.",
+        _ => "Check the endpoint and model's vision support in Settings.",
+    };
+    let header = retry_after.as_ref().and_then(|v| v.to_str().ok());
+    let delay = retry_delay(status, header, &body, attempt);
+    (format!("Provider HTTP {status}. {advice}"), delay)
+}
+
 // Never retry before the server's deadline or block desktop control for long waits.
 fn retry_delay(status: StatusCode, retry_after: Option<&str>, body: &str, attempt: u32) -> Option<Duration> {
     if status != StatusCode::TOO_MANY_REQUESTS && !status.is_server_error() {
@@ -102,11 +122,26 @@ fn retry_delay(status: StatusCode, retry_after: Option<&str>, body: &str, attemp
     {
         return None;
     }
+    // Gemini may supply google.rpc.RetryInfo only in the response body.
+    let json = serde_json::from_str::<serde_json::Value>(body).ok();
+    let server_delay = json.as_ref()
+        .and_then(|v| v["error"]["details"].as_array())
+        .and_then(|details| details.iter().find_map(|d| d.get("retryDelay")));
+    let minimum = match server_delay {
+        Some(value) => {
+            let seconds = value.as_str()?.strip_suffix('s')?.parse::<f64>().ok()?;
+            if !(0.0..=5.0).contains(&seconds) {
+                return None;
+            }
+            Duration::from_secs_f64(seconds).max(backoff_delay(attempt))
+        }
+        None => backoff_delay(attempt),
+    };
     match retry_after {
         Some(value) => value.trim().parse::<u64>().ok()
             .filter(|secs| *secs <= 5)
-            .map(|secs| Duration::from_secs(secs).max(backoff_delay(attempt))),
-        None => Some(backoff_delay(attempt)),
+            .map(|secs| Duration::from_secs(secs).max(minimum)),
+        None => Some(minimum),
     }
 }
 
@@ -115,6 +150,9 @@ fn respects_limits_and_quota() {
     let status = StatusCode::TOO_MANY_REQUESTS;
     assert_eq!(retry_delay(status, Some("2"), "", 0), Some(Duration::from_secs(2)));
     assert_eq!(retry_delay(status, Some("60"), "", 0), None);
+    let body = r#"{"error":{"details":[{"retryDelay":"2.5s"}]}}"#;
+    assert_eq!(retry_delay(status, Some("1"), body, 0), Some(Duration::from_millis(2500)));
+    assert_eq!(retry_delay(status, None, &body.replace("2.5s", "30s"), 0), None);
     assert_eq!(retry_delay(status, None, "insufficient_quota", 0), None);
     assert_eq!(retry_delay(StatusCode::UNAUTHORIZED, None, "", 0), None);
 }

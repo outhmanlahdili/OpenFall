@@ -143,6 +143,15 @@ pub(crate) fn click(
     speed_percent: u8,
 ) -> Result<(), String> {
     move_mouse_smooth(x, y, speed_percent)?;
+    click_at_cursor(x, y, button, double)
+}
+
+pub(crate) fn click_at_cursor(
+    x: i32,
+    y: i32,
+    button: MouseButton,
+    double: bool,
+) -> Result<(), String> {
     if get_cursor_pos()? != (x, y) {
         return Err("Cursor moved away from the click target. Click cancelled.".into());
     }
@@ -150,6 +159,9 @@ pub(crate) fn click(
     let click_count = if double { 2 } else { 1 };
 
     for i in 0..click_count {
+        if i > 0 && get_cursor_pos()? != (x, y) {
+            return Err("Cursor moved after the first click. Double-click cancelled.".into());
+        }
         send_inputs(&[mouse_input(down, 0), mouse_input(up, 0)])?;
         if i + 1 < click_count {
             thread::sleep(Duration::from_millis(45));
@@ -166,6 +178,9 @@ pub(crate) fn drag(
     speed_percent: u8,
 ) -> Result<(), String> {
     move_mouse_smooth(from_x, from_y, speed_percent)?;
+    if get_cursor_pos()? != (from_x, from_y) {
+        return Err("Cursor moved away from the drag origin. Drag cancelled.".into());
+    }
     send_inputs(&[mouse_input(MOUSEEVENTF_LEFTDOWN, 0)])?;
     thread::sleep(Duration::from_millis(30));
 

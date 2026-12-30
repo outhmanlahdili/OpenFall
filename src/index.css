@@ -96,6 +96,14 @@
   animation: fade-in-up 160ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
 }
 
+@media (prefers-reduced-motion: reduce) {
+  .animate-fade-in-up, .animate-live-dot, .animate-ripple-out, .animate-label-pop {
+    animation: none;
+  }
+  .animate-ripple-out { transform: translate(-50%, -50%); }
+  .animate-label-pop { transform: translateX(-50%); }
+}
+
 /* Refined dark scrollbars for TraceDrawer and SettingsWindow */
 .openfall-scroll {
   scrollbar-width: thin;

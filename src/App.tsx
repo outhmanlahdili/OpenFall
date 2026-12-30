@@ -1,4 +1,3 @@
-import { useEffect, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { PillWindow } from "./windows/PillWindow";
 import { OverlayWindow } from "./windows/OverlayWindow";
@@ -13,18 +12,12 @@ function resolveRole(label: string): WindowRole {
 }
 
 export default function App() {
-  const [role, setRole] = useState<WindowRole>("pill");
-
-  useEffect(() => {
-    try {
-      const label = getCurrentWindow().label;
-      setRole(resolveRole(label));
-    } catch {
-      // Browser preview fallback: ?window=settings|overlay|pill
-      const param = new URLSearchParams(window.location.search).get("window");
-      setRole(resolveRole(param ?? "pill"));
-    }
-  }, []);
+  let role: WindowRole;
+  try {
+    role = resolveRole(getCurrentWindow().label);
+  } catch {
+    role = resolveRole(new URLSearchParams(window.location.search).get("window") ?? "pill");
+  }
 
   if (role === "overlay") return <OverlayWindow />;
   if (role === "settings") return <SettingsWindow />;

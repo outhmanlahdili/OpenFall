@@ -53,6 +53,7 @@ export function PillWindow() {
   const containerRef = useRef<HTMLDivElement | null>(null);
 
   const status = useAgentStore((s) => s.status);
+  const running = useAgentStore((s) => s.overlayActive);
   const steps = useAgentStore((s) => s.steps);
   const pendingConfirm = useAgentStore((s) => s.pendingConfirm);
   const voice = useAgentStore((s) => s.voice);
@@ -76,7 +77,7 @@ export function PillWindow() {
     if (!el) return;
     let lastHeight = 0;
     const syncSize = () => {
-      const nextHeight = Math.max(68, Math.min(480, Math.ceil(el.scrollHeight)));
+      const nextHeight = Math.max(76, Math.min(480, Math.ceil(el.scrollHeight)));
       if (nextHeight !== lastHeight) {
         lastHeight = nextHeight;
         void resizePill(nextHeight).catch(() => {});
@@ -104,7 +105,7 @@ export function PillWindow() {
     phase === "thinking" ||
     phase === "confirming" ||
     phase === "acting";
-  const isPaused = phase === "paused";
+  const isPaused = phase === "paused" && running;
   const showControls = isActive || isPaused;
 
   const isRecording = voice.state === "recording";
@@ -123,7 +124,7 @@ export function PillWindow() {
   async function handleSubmit(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
     const prompt = command.trim();
-    if (!prompt) return;
+    if (!prompt || showControls || isRecording || isTranscribing) return;
     setLocalError(null);
     setCommand("");
     inputRef.current?.blur();
@@ -132,10 +133,12 @@ export function PillWindow() {
     } catch (err) {
       setLocalError(err instanceof Error ? err.message : String(err));
       setCommand(prompt);
+      inputRef.current?.focus();
     }
   }
 
   function handleInputKeyDown(e: KeyboardEvent<HTMLInputElement>) {
+    if (e.nativeEvent.isComposing) return;
     if (e.key === "Escape") {
       if (command.length > 0) {
         e.preventDefault();
@@ -212,10 +215,18 @@ export function PillWindow() {
   return (
     <div
       ref={containerRef}
-      className="flex w-full flex-col items-center justify-start gap-2 p-2"
+      onKeyDown={(event) => {
+        if (event.key === "Escape" && traceOpen && !pendingConfirm && !event.nativeEvent.isComposing) {
+          event.preventDefault();
+          toggleTraceOpen();
+          inputRef.current?.focus();
+        }
+      }}
+      className="openfall-scroll flex max-h-[480px] w-full flex-col items-center gap-2 overflow-y-auto p-2 [&>*]:shrink-0"
     >
       {/* Floating matte command bar */}
       <form
+        aria-label={tooltip}
         onSubmit={(e) => void handleSubmit(e)}
         data-tauri-drag-region
         className="flex h-[52px] w-full max-w-[524px] items-center gap-2 rounded-xl border border-white/10 bg-[#141416]/96 px-2 shadow-[0_8px_24px_rgba(0,0,0,0.45)] backdrop-blur-md"
@@ -246,6 +257,8 @@ export function PillWindow() {
         {/* Command input */}
         <input
           ref={inputRef}
+          aria-label="Desktop task"
+          readOnly={showControls || isRecording || isTranscribing}
           type="text"
           value={command}
           onChange={(e) => setCommand(e.target.value)}
@@ -255,11 +268,11 @@ export function PillWindow() {
               ? "Listening"
               : isTranscribing
                 ? "Transcribing"
-                : isActive
+                : showControls
                   ? status.last_action || meta.label
                   : "Ask OpenFall..."
           }
-          className="min-w-0 flex-1 bg-transparent px-1 text-[13px] text-zinc-100 placeholder-zinc-500 outline-none"
+          className="min-w-0 flex-1 bg-transparent px-1 text-[13px] text-zinc-100 placeholder-zinc-400 outline-none focus-visible:ring-1 focus-visible:ring-white/30 rounded"
         />
 
         {/* Right action cluster */}
@@ -277,7 +290,7 @@ export function PillWindow() {
           <button
             type="button"
             onClick={() => void handleVoiceToggle()}
-            disabled={isTranscribing}
+            disabled={isTranscribing || (showControls && !isRecording)}
             aria-label={isRecording ? "Stop recording" : "Voice input"}
             title={
               isRecording
@@ -318,6 +331,7 @@ export function PillWindow() {
             <>
               <button
                 type="button"
+                disabled={phase === "confirming"}
                 onClick={() => void handlePauseResume()}
                 aria-label={isPaused ? "Resume task" : "Pause task"}
                 title={isPaused ? "Resume task" : "Pause task"}
@@ -342,7 +356,7 @@ export function PillWindow() {
           ) : (
             <button
               type="submit"
-              disabled={!command.trim()}
+              disabled={!command.trim() || isRecording || isTranscribing}
               aria-label="Run task"
               title="Run task (Enter)"
               className={`flex h-8 w-8 items-center justify-center rounded-lg transition-colors ${FOCUS_RING} ${
@@ -363,7 +377,7 @@ export function PillWindow() {
             aria-expanded={traceOpen}
             title={traceOpen ? "Hide action trace" : "Show action trace"}
             className={`flex h-8 items-center justify-center gap-1 rounded-lg transition-colors ${FOCUS_RING} ${
-              steps.length > 0 ? "px-2" : "w-8"
+              steps.length > 0 ? "w-14" : "w-8"
             } ${
               traceOpen
                 ? "bg-[#1E1E22] text-zinc-100"
@@ -391,6 +405,12 @@ export function PillWindow() {
         </div>
       </form>
 
+      {phase === "paused" && !running && !status.error_message && (
+        <p role="status" className="openfall-scroll max-h-24 w-full overflow-y-auto rounded-lg bg-[#151517] px-3 py-2 text-xs text-zinc-200 [overflow-wrap:anywhere]">
+          {status.last_action} Start a new task with the missing details.
+        </p>
+      )}
+
       {/* Dismissible error strip */}
       {visibleError && (
         <div
@@ -398,8 +418,12 @@ export function PillWindow() {
           className="animate-fade-in-up flex w-full max-w-[524px] items-start gap-2 rounded-lg border border-rose-400/25 bg-[#1A1214] px-3 py-2 text-xs text-rose-200"
         >
           <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-rose-400" strokeWidth={1.5} />
-          <span className="min-w-0 flex-1 break-words leading-relaxed">
-            {visibleError}
+          <span className="openfall-scroll max-h-20 min-w-0 flex-1 overflow-y-auto leading-relaxed [overflow-wrap:anywhere]">
+            {visibleError === "double_esc" || visibleError === "user_stopped"
+              ? "Task stopped. Enter a command to start again."
+              : visibleError === "mouse_takeover"
+                ? "Mouse movement stopped the task. Enter a command to start again."
+                : visibleError}
           </span>
           <button
             type="button"
@@ -423,6 +447,7 @@ export function PillWindow() {
       {pendingConfirm && (
         <div className="w-full max-w-[524px]">
           <ConfirmModal
+            key={pendingConfirm.request_id}
             request={pendingConfirm}
             onDecision={handleConfirmDecision}
           />
@@ -430,9 +455,9 @@ export function PillWindow() {
       )}
 
       {/* Collapsible action trace drawer */}
-      {traceOpen && (
+      {traceOpen && !pendingConfirm && (
         <div className="w-full max-w-[524px]">
-          <TraceDrawer steps={steps} onClear={() => void clearSteps()} />
+          <TraceDrawer running={running} steps={steps} onClear={() => void clearSteps()} />
         </div>
       )}
     </div>

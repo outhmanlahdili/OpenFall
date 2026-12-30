@@ -76,15 +76,7 @@ impl WindowsAgentEnv {
                     .iter()
                     .find(|e| e.id == *id)
                     .ok_or_else(|| format!("UI element [{id}] not found in current view"))?;
-                // IDs are local to a single screenshot. Never follow a recycled ID.
-                let fresh = capture_foreground_elements(w, h, 75)?;
-                if !fresh.contains(elem) || self.is_aborted()
-                    || capture::foreground_id() != self.observed_view.lock().unwrap_or_else(|e| e.into_inner()).0
-                {
-                    return Err(format!("UI element [{id}] not found in current view"));
-                }
-                let (cx, cy) = elem.center();
-                Ok(Some(normalized_to_physical(cx, cy, w, h)))
+                Ok(Some(elem.physical_center(w, h)))
             }
             AgentAction::ClickXy { x, y }
             | AgentAction::DoubleClickXy { x, y }
@@ -92,10 +84,8 @@ impl WindowsAgentEnv {
             _ => Ok(None),
         }
     }
-}
 
-impl AgentEnvironment for WindowsAgentEnv {
-    fn observe(&self) -> Result<ObservedScreen, String> {
+    fn observe_once(&self) -> Result<Option<ObservedScreen>, String> {
         let prev = self
             .prev_sample
             .lock()
@@ -119,9 +109,11 @@ impl AgentEnvironment for WindowsAgentEnv {
         let elements = capture_foreground_elements(raw.width, raw.height, 75)
             .unwrap_or_default();
 
-        if foreground != capture::foreground_id() {
+        if foreground != capture::foreground_id()
+            || capture::get_screen_dimensions() != (raw.width, raw.height)
+        {
             raw.clear_sensitive();
-            return Err("Active window changed during capture. Focus the target and retry.".into());
+            return Ok(None);
         }
         *self.observed_view.lock().unwrap_or_else(|e| e.into_inner()) =
             (foreground, raw.width, raw.height);
@@ -137,13 +129,26 @@ impl AgentEnvironment for WindowsAgentEnv {
             *guard = Some(frame.sample_hash_bytes.clone());
         }
 
-        Ok(ObservedScreen {
+        Ok(Some(ObservedScreen {
             width: frame.width,
             height: frame.height,
             jpeg_base64: frame.jpeg_base64,
             changed: frame.changed,
             foreground_title: frame.foreground_title,
             elements,
+        }))
+    }
+}
+
+impl AgentEnvironment for WindowsAgentEnv {
+    fn observe(&self) -> Result<ObservedScreen, String> {
+        // Window activation can settle during capture. Discard the entire mixed
+        // observation and repeat both the privacy and focus checks once.
+        if let Some(screen) = self.observe_once()? {
+            return Ok(screen);
+        }
+        self.observe_once()?.ok_or_else(|| {
+            "Active window or display kept changing during capture. Focus the target and retry.".into()
         })
     }
 
@@ -159,27 +164,34 @@ impl AgentEnvironment for WindowsAgentEnv {
             return Err("Observed window or display not found in current view".into());
         }
         match action {
-            AgentAction::ClickElement { .. } | AgentAction::ClickXy { .. } => {
+            AgentAction::ClickElement { .. }
+            | AgentAction::ClickXy { .. }
+            | AgentAction::DoubleClickXy { .. }
+            | AgentAction::RightClickXy { .. } => {
                 let (x, y) = self
                     .resolve_target(action, elements, w, h)?
                     .ok_or_else(|| "Missing click coordinates".to_string())?;
-                input::click(x, y, MouseButton::Left, false, speed_percent)?;
-                std::thread::sleep(Duration::from_millis(350));
-                Ok(Some((x, y)))
-            }
-            AgentAction::DoubleClickXy { .. } => {
-                let (x, y) = self
-                    .resolve_target(action, elements, w, h)?
-                    .ok_or_else(|| "Missing double-click coordinates".to_string())?;
-                input::click(x, y, MouseButton::Left, true, speed_percent)?;
-                std::thread::sleep(Duration::from_millis(350));
-                Ok(Some((x, y)))
-            }
-            AgentAction::RightClickXy { .. } => {
-                let (x, y) = self
-                    .resolve_target(action, elements, w, h)?
-                    .ok_or_else(|| "Missing right-click coordinates".to_string())?;
-                input::click(x, y, MouseButton::Right, false, speed_percent)?;
+                input::move_mouse_smooth(x, y, speed_percent)?;
+                if let AgentAction::ClickElement { id } = action {
+                    // Hover may change the UI. Never follow a recycled ID.
+                    if !elements.iter().any(|e| e.id == *id && e.matches_point(x, y, w, h)) {
+                        return Err(format!("UI element [{id}] not found in current view"));
+                    }
+                }
+                if self.is_aborted() || capture::foreground_id() != view.0
+                    || capture::get_screen_dimensions() != (w, h)
+                    || input::get_cursor_pos()? != (x, y)
+                {
+                    return Err("Click target not found in current view".into());
+                }
+                let button = if matches!(action, AgentAction::RightClickXy { .. }) {
+                    MouseButton::Right
+                } else {
+                    MouseButton::Left
+                };
+                let double = matches!(action, AgentAction::DoubleClickXy { .. });
+                input::click_at_cursor(x, y, button, double)?;
+                tracing::info!(w, h, x, y, "Verified physical click");
                 std::thread::sleep(Duration::from_millis(350));
                 Ok(Some((x, y)))
             }
@@ -187,6 +199,9 @@ impl AgentEnvironment for WindowsAgentEnv {
                 input::type_text(text)?;
                 if *press_enter {
                     std::thread::sleep(Duration::from_millis(60));
+                    if self.is_aborted() || capture::foreground_id() != view.0 {
+                        return Err("Text entered, but focus changed or the task stopped. Enter was cancelled.".into());
+                    }
                     input::press_key("enter")?;
                     std::thread::sleep(Duration::from_millis(300));
                 } else {
@@ -232,7 +247,12 @@ impl AgentEnvironment for WindowsAgentEnv {
                 Ok(None)
             }
             AgentAction::Wait { ms } => {
-                std::thread::sleep(Duration::from_millis((*ms).min(10_000)));
+                let mut remaining = (*ms).min(10_000);
+                while remaining > 0 && !self.is_aborted() {
+                    let slice = remaining.min(50);
+                    std::thread::sleep(Duration::from_millis(slice));
+                    remaining -= slice;
+                }
                 Ok(None)
             }
             AgentAction::AskUser { .. } | AgentAction::Done { .. } | AgentAction::Fail { .. } => {
@@ -493,6 +513,9 @@ fn save_settings(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
+    if let Some(url) = settings.custom_base_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        providers::openai_compat::validate_base_url(url)?;
+    }
     state.settings_store.save(&settings)?;
     let _ = app.emit("settings:updated", &settings);
     Ok(())
@@ -605,6 +628,9 @@ async fn start_task(
 
     let settings = state.settings_store.load();
     let preset = find_preset(&settings.active_provider_id)?;
+    if !preset.supports_vision {
+        return Err("Choose a vision provider in Settings. This preset supports voice input only.".into());
+    }
     let api_key = resolve_provider_api_key(&settings.active_provider_id)?;
     let model_override = (!settings.active_model.trim().is_empty()).then(|| settings.active_model.clone());
     let base_url_override = if settings.active_provider_id == "custom-openai" {
@@ -730,6 +756,9 @@ fn open_settings_window(app: AppHandle) -> Result<(), String> {
 
 #[tauri::command]
 fn reset_agent_history(state: State<'_, AppState>) -> Result<(), String> {
+    if state.orchestrator.is_running() {
+        return Err("Stop the current task before clearing its history.".into());
+    }
     state.orchestrator.reset_history();
     Ok(())
 }

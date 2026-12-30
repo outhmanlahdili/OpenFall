@@ -86,6 +86,48 @@ fn try_read_value(element: &IUIAutomationElement) -> Option<String> {
     }
 }
 
+fn read_control(node: &IUIAutomationElement, id: u32, w: u32, h: u32) -> Option<UiElement> {
+    let role = interactive_role(unsafe { node.CurrentControlType() }.ok()?)?;
+    if unsafe { node.CurrentIsOffscreen() }.ok()?.as_bool()
+        || !unsafe { node.CurrentIsEnabled() }.ok()?.as_bool()
+    {
+        return None;
+    }
+    let rect = unsafe { node.CurrentBoundingRectangle() }.ok()?;
+    let bounds = normalize_rect(rect.left, rect.top, rect.right, rect.bottom, w, h)?;
+    let name = unsafe { node.CurrentName() }.ok()?.to_string();
+    let value = if matches!(role, "edit" | "combo_box") {
+        try_read_value(node)
+    } else {
+        None
+    };
+    Some(UiElement {
+        id,
+        role: role.into(),
+        name: truncate_chars(name.trim(), MAX_NAME_CHARS),
+        value,
+        bounds,
+    })
+}
+
+// Hit-test after hover. A text or icon child can belong to the requested button,
+// but a different interactive control at the same point must never be clicked.
+pub(super) fn control_at(x: i32, y: i32, w: u32, h: u32, id: u32) -> Option<UiElement> {
+    let _com = ComGuard::init_sta().ok()?;
+    let automation: IUIAutomation =
+        unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }.ok()?;
+    let point = windows::Win32::Foundation::POINT { x, y };
+    let mut node = unsafe { automation.ElementFromPoint(point) }.ok()?;
+    let walker = unsafe { automation.ControlViewWalker() }.ok()?;
+    for _ in 0..=MAX_DEPTH {
+        if interactive_role(unsafe { node.CurrentControlType() }.ok()?).is_some() {
+            return read_control(&node, id, w, h);
+        }
+        node = unsafe { walker.GetParentElement(&node) }.ok()?;
+    }
+    None
+}
+
 #[allow(clippy::too_many_arguments)]
 fn collect_elements_from_hwnd(
     automation: &IUIAutomation,
@@ -121,48 +163,11 @@ fn collect_elements_from_hwnd(
         }
         visited += 1;
 
-        if let Ok(control_type) = unsafe { node.CurrentControlType() } {
-            if let Some(role) = interactive_role(control_type) {
-                let is_offscreen = unsafe { node.CurrentIsOffscreen() }
-                    .map(|b| b.as_bool())
-                    .unwrap_or(false);
-
-                if !is_offscreen && unsafe { node.CurrentIsEnabled() }.is_ok_and(|v| v.as_bool()) {
-                    if let Ok(rect) = unsafe { node.CurrentBoundingRectangle() } {
-                        if let Some(bounds) = normalize_rect(
-                            rect.left,
-                            rect.top,
-                            rect.right,
-                            rect.bottom,
-                            screen_w,
-                            screen_h,
-                        ) {
-                            let name_raw = unsafe { node.CurrentName() }
-                                .map(|b| String::from_utf16_lossy(&b))
-                                .unwrap_or_default();
-                            let name = truncate_chars(name_raw.trim(), MAX_NAME_CHARS);
-
-                            let value = if matches!(role, "edit" | "combo_box") {
-                                try_read_value(&node)
-                            } else {
-                                None
-                            };
-
-                            elements.push(UiElement {
-                                id: *next_id,
-                                role: role.to_string(),
-                                name,
-                                value,
-                                bounds,
-                            });
-                            *next_id += 1;
-
-                            if elements.len() - start_len >= budget {
-                                break;
-                            }
-                        }
-                    }
-                }
+        if let Some(element) = read_control(&node, *next_id, screen_w, screen_h) {
+            elements.push(element);
+            *next_id += 1;
+            if elements.len() - start_len >= budget {
+                break;
             }
         }
 
