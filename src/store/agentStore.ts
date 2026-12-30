@@ -101,13 +101,20 @@ export const useAgentStore = create<AgentStoreState>((set, get) => ({
 
   setPendingConfirm: (pendingConfirm) => set({ pendingConfirm }),
   setVoice: (voice) =>
-    set((state) => ({
-      voice,
-      voiceTranscriptSeq:
-        voice.state === "idle" && voice.transcript && voice.transcript.trim().length > 0
+    set((state) => {
+      const nextTranscript = voice.transcript?.trim() ?? "";
+      const prevTranscript = state.voice.transcript?.trim() ?? "";
+      const isNewTranscript =
+        voice.state === "idle" &&
+        nextTranscript.length > 0 &&
+        (state.voice.state !== "idle" || nextTranscript !== prevTranscript);
+      return {
+        voice,
+        voiceTranscriptSeq: isNewTranscript
           ? state.voiceTranscriptSeq + 1
           : state.voiceTranscriptSeq,
-    })),
+      };
+    }),
   setSettings: (settings) => set({ settings }),
   setPresets: (presets) => set({ presets }),
   setOverlayActive: (overlayActive) => set({ overlayActive }),

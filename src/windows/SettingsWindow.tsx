@@ -181,6 +181,8 @@ export function SettingsWindow() {
   }, []);
 
   const keyRequest = useRef(0);
+  const settingsRef = useRef(settings);
+  settingsRef.current = settings;
   const refreshKeyStatus = useCallback(async (providerId: string) => {
     const request = ++keyRequest.current;
     setKeyChecking(true);
@@ -210,14 +212,13 @@ export function SettingsWindow() {
       if (keyBusy || connTest.status === "testing") return;
       void refreshKeyStatus(settings.active_provider_id);
       if (!dirty && !apiKeyInput) {
+        const snapshot = settings;
         getSettings()
           // A keyboard selection may have changed the draft while IPC was pending.
           .then((fresh) => {
-            setSettings((current) => {
-              if (current !== settings) return current;
-              setMaxStepsDraft(String(fresh.max_steps || DEFAULT_SETTINGS.max_steps));
-              return fresh;
-            });
+            if (settingsRef.current !== snapshot) return;
+            setSettings(fresh);
+            setMaxStepsDraft(String(fresh.max_steps || DEFAULT_SETTINGS.max_steps));
           })
           .catch(() => {});
       }
@@ -338,15 +339,17 @@ export function SettingsWindow() {
       settings.custom_base_url && settings.custom_base_url.trim().length > 0
         ? settings.custom_base_url.trim()
         : null;
-    const keyReqId = ++keyRequest.current;
+    const pendingKey = apiKeyInput.trim();
+    const keyReqId = pendingKey.length > 0 ? ++keyRequest.current : null;
     const testReqId = ++connTestRequest.current;
-    setKeyChecking(false);
+    if (keyReqId !== null) {
+      setKeyChecking(false);
+    }
     setConnTest({ status: "testing", message: null, latencyMs: null });
     const started = performance.now();
     try {
       // Auto-save any newly typed key before testing so the user does not hit a missing-key error.
-      const pendingKey = apiKeyInput.trim();
-      if (pendingKey.length > 0) {
+      if (keyReqId !== null) {
         await saveApiKey(providerId, pendingKey);
         if (testReqId !== connTestRequest.current) return;
         setApiKeyInput("");
@@ -437,9 +440,10 @@ export function SettingsWindow() {
       return;
     }
     const parsedSteps = Number(maxStepsDraft);
-    const normalizedSteps = Number.isFinite(parsedSteps)
-      ? Math.max(1, Math.min(200, Math.round(parsedSteps)))
-      : DEFAULT_SETTINGS.max_steps;
+    const normalizedSteps =
+      maxStepsDraft.trim() !== "" && Number.isFinite(parsedSteps)
+        ? Math.max(1, Math.min(200, Math.round(parsedSteps)))
+        : DEFAULT_SETTINGS.max_steps;
     const normalizedSpeed = Number.isFinite(settings.mouse_speed_percent)
       ? Math.max(10, Math.min(100, Math.round(settings.mouse_speed_percent)))
       : DEFAULT_SETTINGS.mouse_speed_percent;
