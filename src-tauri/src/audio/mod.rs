@@ -7,7 +7,8 @@ use serde::{Deserialize, Serialize};
 
 pub use recorder::{
     compute_rms_level, compute_spectrum_bands, downsample_to_16k_mono, encode_wav_16k_mono,
-    AudioMetrics, AudioRecorder, SPECTRUM_BANDS, SPECTRUM_CENTER_HZ, TARGET_SAMPLE_RATE,
+    AudioMetrics, AudioRecorder, LiveUtteranceDetector, LiveVadConfig, SPECTRUM_BANDS,
+    SPECTRUM_CENTER_HZ, TARGET_SAMPLE_RATE,
 };
 pub use stt::{SttClient, SttProvider, DEFAULT_GEMINI_BASE_URL, DEFAULT_GROQ_BASE_URL, DEFAULT_GROQ_MODEL};
 
@@ -31,6 +32,38 @@ pub enum VoiceIntent {
     Steer(String),
 }
 
+/// Returns `false` for empty strings, pure punctuation, or common Whisper
+/// ambient-silence hallucinations so Live Voice only triggers on clear speech.
+pub fn is_clear_voice_instruction(transcript: &str) -> bool {
+    let normalized = normalize_command_phrase(transcript);
+    if normalized.is_empty() {
+        return false;
+    }
+    !matches!(
+        normalized.as_str(),
+        "you"
+            | "thank you"
+            | "thanks"
+            | "thanks for watching"
+            | "thank you for watching"
+            | "bye"
+            | "bye bye"
+            | "goodbye"
+            | "um"
+            | "uh"
+            | "hmm"
+            | "ah"
+            | "oh"
+            | "okay"
+            | "ok"
+            | "yeah"
+            | "yes"
+            | "no"
+            | "huh"
+            | "subtitles"
+    )
+}
+
 /// Classifies a voice transcript into a control intent, steering message, or new task prompt.
 pub fn classify_voice_intent(transcript: &str, agent_busy: bool) -> VoiceIntent {
     let trimmed = transcript.trim();
@@ -40,9 +73,10 @@ pub fn classify_voice_intent(transcript: &str, agent_busy: bool) -> VoiceIntent 
 
     let normalized = normalize_command_phrase(trimmed);
     match normalized.as_str() {
-        "stop" | "cancel" | "abort" | "halt" | "stop now" => VoiceIntent::Stop,
-        "pause" | "wait" | "hold on" => VoiceIntent::Pause,
-        "resume" | "continue" | "go on" => VoiceIntent::Resume,
+        "stop" | "cancel" | "abort" | "halt" | "stop now" | "stop it" | "stop task"
+        | "cancel task" | "never mind" | "nevermind" => VoiceIntent::Stop,
+        "pause" | "wait" | "hold on" | "pause task" => VoiceIntent::Pause,
+        "resume" | "continue" | "go on" | "keep going" => VoiceIntent::Resume,
         _ if agent_busy => VoiceIntent::Steer(trimmed.to_string()),
         _ => VoiceIntent::NewTask(trimmed.to_string()),
     }
@@ -79,6 +113,7 @@ impl Drop for TranscribingGuard<'_> {
 pub struct VoiceController {
     state: Mutex<VoiceState>,
     recorder: Mutex<AudioRecorder>,
+    live_active: Mutex<bool>,
     stt: SttClient,
 }
 
@@ -87,12 +122,59 @@ impl VoiceController {
         Self {
             state: Mutex::new(VoiceState::Idle),
             recorder: Mutex::new(AudioRecorder::new()),
+            live_active: Mutex::new(false),
             stt: SttClient::new(),
         }
     }
 
     pub fn state(&self) -> VoiceState {
         *self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn is_live_active(&self) -> bool {
+        *self.live_active.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Starts a hands-free continuous Live Voice session.
+    pub fn start_live_session(
+        &self,
+        metrics_cb: Arc<dyn Fn(AudioMetrics) + Send + Sync>,
+        utterance_tx: std::sync::mpsc::Sender<Vec<u8>>,
+    ) -> Result<(), String> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        match *state {
+            VoiceState::Idle => {}
+            VoiceState::Recording => {
+                return Err("Voice session is already active.".to_string());
+            }
+            VoiceState::Transcribing => {
+                return Err("Previous voice command is still transcribing. Please wait a moment.".to_string());
+            }
+        }
+        let mut recorder = self.recorder.lock().unwrap_or_else(|e| e.into_inner());
+        recorder.start_live(metrics_cb, utterance_tx)?;
+        *state = VoiceState::Recording;
+        *self.live_active.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        Ok(())
+    }
+
+    /// Ends an active Live Voice session without touching any running desktop task.
+    pub fn stop_live_session(&self) -> Result<(), String> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut recorder = self.recorder.lock().unwrap_or_else(|e| e.into_inner());
+        let res = recorder.stop_live();
+        *self.live_active.lock().unwrap_or_else(|e| e.into_inner()) = false;
+        *state = VoiceState::Idle;
+        res
+    }
+
+    /// Transcribes one segmented WAV utterance while keeping the Live Voice mic open.
+    pub async fn transcribe_wav(
+        &self,
+        provider: &SttProvider,
+        wav_bytes: Vec<u8>,
+    ) -> Result<String, String> {
+        self.stt.transcribe(provider, wav_bytes).await
     }
 
     /// Starts push-to-talk recording if currently `Idle`.
@@ -286,5 +368,28 @@ mod tests {
             classify_voice_intent("  Scroll down a bit ", true),
             VoiceIntent::Steer("Scroll down a bit".to_string())
         );
+        assert_eq!(classify_voice_intent("stop it please", true), VoiceIntent::Steer("stop it please".to_string()));
+        assert_eq!(classify_voice_intent("stop it!", true), VoiceIntent::Stop);
+        assert_eq!(classify_voice_intent("never mind", true), VoiceIntent::Stop);
+        assert_eq!(classify_voice_intent("keep going", true), VoiceIntent::Resume);
+    }
+
+    #[test]
+    fn clear_voice_instruction_filters_whisper_ambient_hallucinations() {
+        for noise in ["", "   ", "...", "you", "Thank you.", "thanks for watching", "um", "hmm"] {
+            assert!(!is_clear_voice_instruction(noise), "should filter {noise:?}");
+        }
+        for cmd in [
+            "Open Paint and draw a person.",
+            "Open Notepad",
+            "scroll down",
+            "click back",
+            "stop",
+            "pause",
+            "resume",
+            "Actually open Bluetooth instead",
+        ] {
+            assert!(is_clear_voice_instruction(cmd), "should accept {cmd:?}");
+        }
     }
 }

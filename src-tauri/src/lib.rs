@@ -7,6 +7,7 @@ pub mod safety;
 pub mod storage;
 pub mod uia;
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -15,8 +16,8 @@ use agent::{
     ConfirmDecision, ConfirmRequest, NotRunReason, ObservedScreen, StepRecord, VerificationStatus,
 };
 use audio::{
-    classify_voice_intent, AudioMetrics, SttProvider, VoiceController, VoiceIntent, VoiceState,
-    DEFAULT_GEMINI_BASE_URL, DEFAULT_GROQ_MODEL, SPECTRUM_BANDS,
+    classify_voice_intent, is_clear_voice_instruction, AudioMetrics, SttProvider, VoiceController,
+    VoiceIntent, VoiceState, DEFAULT_GEMINI_BASE_URL, DEFAULT_GROQ_MODEL, SPECTRUM_BANDS,
 };
 use capture::gate::ChangeGate;
 use capture::settle::{wait_until_settled_with, ChurnTracker, SettleConfig};
@@ -28,7 +29,7 @@ use safety::{
     SafetyWatchdog, TypedSecretScrubber,
 };
 use serde::Serialize;
-use storage::{AppSettings, KeyVault, SettingsStore};
+use storage::{AppSettings, KeyVault, SettingsStore, VoiceMode};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton as TrayMouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -53,6 +54,9 @@ struct VoiceStatePayload {
     level: f32,
     bands: [f32; SPECTRUM_BANDS],
     transcript: Option<String>,
+    live_session: bool,
+    mode: VoiceMode,
+    guidance: Option<String>,
 }
 
 pub struct AppState {
@@ -61,6 +65,7 @@ pub struct AppState {
     task_slot: Arc<tokio::sync::Mutex<()>>,
     watchdog: SafetyWatchdog,
     voice: VoiceController,
+    live_session_cancel: Mutex<Option<Arc<AtomicBool>>>,
     prev_sample: Arc<Mutex<Option<Vec<u8>>>>,
     change_gate: Arc<Mutex<ChangeGate>>,
     /// Shared persistent Gemini Live session reused across tasks and Test Connection
@@ -934,6 +939,31 @@ fn resolve_stt_provider(settings: &AppSettings) -> Result<SttProvider, String> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn emit_voice_state(
+    app: &AppHandle,
+    state: VoiceState,
+    level: f32,
+    bands: [f32; SPECTRUM_BANDS],
+    live_session: bool,
+    mode: VoiceMode,
+    transcript: Option<String>,
+    guidance: Option<String>,
+) {
+    let _ = app.emit(
+        "voice:state",
+        VoiceStatePayload {
+            state,
+            level,
+            bands,
+            transcript,
+            live_session,
+            mode,
+            guidance,
+        },
+    );
+}
+
 fn spawn_voice_level_callback(app: AppHandle) -> Arc<dyn Fn(AudioMetrics) + Send + Sync> {
     let last_emit = Arc::new(Mutex::new(Instant::now() - Duration::from_secs(1)));
     Arc::new(move |metrics| {
@@ -949,15 +979,7 @@ fn spawn_voice_level_callback(app: AppHandle) -> Arc<dyn Fn(AudioMetrics) + Send
             Err(_) => false,
         };
         if should_emit {
-            let _ = app.emit(
-                "voice:state",
-                VoiceStatePayload {
-                    state: VoiceState::Recording,
-                    level: metrics.level,
-                    bands: metrics.bands,
-                    transcript: None,
-                },
-            );
+            let _ = app.emit_to("pill", "voice:meter", metrics);
         }
     })
 }
@@ -971,40 +993,43 @@ async fn finish_voice_recording_internal(app: &AppHandle) -> Result<String, Stri
         Ok(p) => p,
         Err(err) => {
             state.voice.cancel_recording();
-            let _ = app.emit(
-                "voice:state",
-                VoiceStatePayload {
-                    state: VoiceState::Idle,
-                    level: 0.0,
-                    bands: [0.0; SPECTRUM_BANDS],
-                    transcript: None,
-                },
+            emit_voice_state(
+                app,
+                VoiceState::Idle,
+                0.0,
+                [0.0; SPECTRUM_BANDS],
+                false,
+                VoiceMode::PushToTalk,
+                None,
+                None,
             );
             return Err(err);
         }
     };
 
-    let _ = app.emit(
-        "voice:state",
-        VoiceStatePayload {
-            state: VoiceState::Transcribing,
-            level: 0.0,
-            bands: [0.0; SPECTRUM_BANDS],
-            transcript: None,
-        },
+    emit_voice_state(
+        app,
+        VoiceState::Transcribing,
+        0.0,
+        [0.0; SPECTRUM_BANDS],
+        false,
+        VoiceMode::PushToTalk,
+        None,
+        None,
     );
 
     let transcript = match state.voice.stop_and_transcribe(&provider).await {
         Ok(t) => t,
         Err(err) => {
-            let _ = app.emit(
-                "voice:state",
-                VoiceStatePayload {
-                    state: VoiceState::Idle,
-                    level: 0.0,
-                    bands: [0.0; SPECTRUM_BANDS],
-                    transcript: None,
-                },
+            emit_voice_state(
+                app,
+                VoiceState::Idle,
+                0.0,
+                [0.0; SPECTRUM_BANDS],
+                false,
+                VoiceMode::PushToTalk,
+                None,
+                None,
             );
             return Err(err);
         }
@@ -1031,17 +1056,153 @@ async fn finish_voice_recording_internal(app: &AppHandle) -> Result<String, Stri
         VoiceIntent::NewTask(_) => {}
     }
 
-    let _ = app.emit(
-        "voice:state",
-        VoiceStatePayload {
-            state: VoiceState::Idle,
-            level: 0.0,
-            bands: [0.0; SPECTRUM_BANDS],
-            transcript: (!transcript.trim().is_empty()).then(|| transcript.clone()),
-        },
+    emit_voice_state(
+        app,
+        VoiceState::Idle,
+        0.0,
+        [0.0; SPECTRUM_BANDS],
+        false,
+        VoiceMode::PushToTalk,
+        (!transcript.trim().is_empty()).then(|| transcript.clone()),
+        None,
     );
 
     Ok(transcript)
+}
+
+fn spawn_live_utterance_dispatcher(
+    app: AppHandle,
+    provider: SttProvider,
+    mut rx: tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
+    cancel: Arc<AtomicBool>,
+) {
+    tauri::async_runtime::spawn(async move {
+        while let Some(wav_bytes) = rx.recv().await {
+            if cancel.load(Ordering::SeqCst) {
+                break;
+            }
+            let Some(state) = app.try_state::<AppState>() else {
+                break;
+            };
+            if !state.voice.is_live_active() {
+                break;
+            }
+
+            emit_voice_state(
+                &app,
+                VoiceState::Transcribing,
+                0.0,
+                [0.0; SPECTRUM_BANDS],
+                true,
+                VoiceMode::Live,
+                None,
+                None,
+            );
+
+            let result = tokio::time::timeout(
+                Duration::from_secs(12),
+                state.voice.transcribe_wav(&provider, wav_bytes),
+            ).await.unwrap_or_else(|_| Err("Voice transcription timed out. Please repeat the command.".into()));
+            let transcript = match result {
+                Ok(t) => t,
+                Err(err) => {
+
+                    if !cancel.load(Ordering::SeqCst) && state.voice.is_live_active() {
+                        emit_voice_state(
+                            &app,
+                            VoiceState::Recording,
+                            0.0,
+                            [0.0; SPECTRUM_BANDS],
+                            true,
+                            VoiceMode::Live,
+                            None,
+                            None,
+                        );
+                        let _ = app.emit_to("pill", "voice:error", err);
+                    }
+                    continue;
+                }
+            };
+
+            if cancel.load(Ordering::SeqCst) || !state.voice.is_live_active() {
+                break;
+            }
+
+            let trimmed = transcript.trim().to_string();
+            if !is_clear_voice_instruction(&trimmed) {
+
+                emit_voice_state(
+                    &app,
+                    VoiceState::Recording,
+                    0.0,
+                    [0.0; SPECTRUM_BANDS],
+                    true,
+                    VoiceMode::Live,
+                    None,
+                    Some("No clear command heard. Please try again.".into()),
+                );
+                continue;
+            }
+
+            let agent_busy = state.orchestrator.is_running();
+
+            let guidance = match classify_voice_intent(&trimmed, agent_busy) {
+                VoiceIntent::Stop => {
+                    tracing::info!("Live voice command: stop");
+                    state.watchdog.trigger_abort("voice_stop");
+                    state.orchestrator.stop();
+                    Some("Stopped by voice — still listening".to_string())
+                }
+                VoiceIntent::Pause => {
+                    tracing::info!("Live voice command: pause");
+                    state.orchestrator.pause();
+                    Some("Paused — say resume or stop".to_string())
+                }
+                VoiceIntent::Resume => {
+                    tracing::info!("Live voice command: resume");
+                    state.orchestrator.resume();
+                    Some("Resumed".to_string())
+                }
+                VoiceIntent::Steer(correction) => {
+                    state.orchestrator.enqueue_steering(correction);
+                    Some("Listening for more instructions...".into())
+                }
+                VoiceIntent::NewTask(instruction) => {
+                    if let Err(err) = start_task_internal(instruction, app.clone()).await {
+                        let _ = app.emit_to("pill", "voice:error", err);
+                    }
+                    None
+                }
+            };
+
+            if !cancel.load(Ordering::SeqCst) && state.voice.is_live_active() {
+                emit_voice_state(
+                    &app,
+                    VoiceState::Recording,
+                    0.0,
+                    [0.0; SPECTRUM_BANDS],
+                    true,
+                    VoiceMode::Live,
+                    Some(trimmed),
+                    guidance,
+                );
+            }
+        }
+        // A disconnected mic closes the sender without a user stop request.
+        if !cancel.load(Ordering::SeqCst) {
+            if let Some(state) = app.try_state::<AppState>() {
+                let mut session = state.live_session_cancel.lock().unwrap_or_else(|e| e.into_inner());
+                if session.as_ref().is_some_and(|active| Arc::ptr_eq(active, &cancel)) {
+                    session.take();
+                    let error = state.voice.stop_live_session().err()
+                        .unwrap_or_else(|| "Microphone stopped. Start voice again.".into());
+                    emit_voice_state(&app, VoiceState::Idle, 0.0, [0.0; SPECTRUM_BANDS],
+                        false, VoiceMode::Live, None, None);
+                    let _ = app.emit_to("pill", "voice:error", error);
+                }
+            }
+        }
+    });
 }
 
 #[tauri::command]
@@ -1178,12 +1339,10 @@ fn reserve_task(slot: &Arc<tokio::sync::Mutex<()>>) -> Result<tokio::sync::Owned
     slot.clone().try_lock_owned().map_err(|_| "A task is already running. Stop it first.".into())
 }
 
-#[tauri::command]
-async fn start_task(
-    prompt: String,
-    app: AppHandle,
-    state: State<'_, AppState>,
-) -> Result<(), String> {
+async fn start_task_internal(prompt: String, app: AppHandle) -> Result<(), String> {
+    let Some(state) = app.try_state::<AppState>() else {
+        return Err("Application state unavailable.".into());
+    };
     let trimmed = prompt.trim().to_string();
     if trimmed.is_empty() {
         return Err("Prompt cannot be empty.".into());
@@ -1261,6 +1420,11 @@ async fn start_task(
 }
 
 #[tauri::command]
+async fn start_task(prompt: String, app: AppHandle) -> Result<(), String> {
+    start_task_internal(prompt, app).await
+}
+
+#[tauri::command]
 fn pause_task(state: State<'_, AppState>) -> Result<(), String> {
     state.orchestrator.pause();
     Ok(())
@@ -1296,24 +1460,95 @@ fn respond_confirmation(
 
 #[tauri::command]
 fn start_voice_recording(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
-    state
-        .voice
-        .start_recording(spawn_voice_level_callback(app.clone()))?;
+    let settings = state.settings_store.load();
+    match settings.voice_mode {
+        VoiceMode::Live => {
+            // Fail fast if no STT key is saved before opening the mic.
+            let stt_provider = resolve_stt_provider(&settings)?;
+            let (std_tx, std_rx) = std::sync::mpsc::channel::<Vec<u8>>();
+            let (tokio_tx, tokio_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+            let cancel = Arc::new(AtomicBool::new(false));
+            state.voice.start_live_session(
+                spawn_voice_level_callback(app.clone()),
+                std_tx,
+            )?;
+            *state
+                .live_session_cancel
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&cancel));
 
-    let _ = app.emit(
-        "voice:state",
-        VoiceStatePayload {
-            state: VoiceState::Recording,
-            level: 0.0,
-            bands: [0.0; SPECTRUM_BANDS],
-            transcript: None,
-        },
-    );
-    Ok(())
+            let bridge_cancel = Arc::clone(&cancel);
+            std::thread::Builder::new()
+                .name("openfall-live-vad-bridge".to_string())
+                .spawn(move || {
+                    while let Ok(wav) = std_rx.recv() {
+                        if bridge_cancel.load(Ordering::SeqCst) || tokio_tx.send(wav).is_err() {
+                            break;
+                        }
+                    }
+                })
+                .map_err(|e| format!("Failed to spawn live voice bridge thread: {e}"))?;
+
+            emit_voice_state(
+                &app,
+                VoiceState::Recording,
+                0.0,
+                [0.0; SPECTRUM_BANDS],
+                true,
+                VoiceMode::Live,
+                None,
+                Some("Live — speak naturally".to_string()),
+            );
+            spawn_live_utterance_dispatcher(app, stt_provider, tokio_rx, cancel);
+            Ok(())
+        }
+        VoiceMode::PushToTalk => {
+            state.voice.start_recording(spawn_voice_level_callback(app.clone()))?;
+            emit_voice_state(
+                &app,
+                VoiceState::Recording,
+                0.0,
+                [0.0; SPECTRUM_BANDS],
+                false,
+                VoiceMode::PushToTalk,
+                None,
+                None,
+            );
+            Ok(())
+        }
+    }
 }
 
 #[tauri::command]
 async fn stop_voice_recording(app: AppHandle) -> Result<String, String> {
+    let is_live = app
+        .try_state::<AppState>()
+        .is_some_and(|s| s.voice.is_live_active());
+    if is_live {
+        if let Some(state) = app.try_state::<AppState>() {
+            if let Some(cancel) = state
+                .live_session_cancel
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+            {
+                cancel.store(true, Ordering::SeqCst);
+            }
+            let _ = state.voice.stop_live_session();
+            let mode = state.settings_store.load().voice_mode;
+            emit_voice_state(
+                &app,
+                VoiceState::Idle,
+                0.0,
+                [0.0; SPECTRUM_BANDS],
+                false,
+                mode,
+                None,
+                None,
+            );
+        }
+        return Ok(String::new());
+    }
     finish_voice_recording_internal(&app).await
 }
 
@@ -1515,6 +1750,7 @@ pub fn run() {
         task_slot: Arc::default(),
         watchdog: watchdog.clone(),
         voice: VoiceController::new(),
+        live_session_cancel: Mutex::new(None),
         prev_sample: Arc::new(Mutex::new(None)),
         change_gate: Arc::new(Mutex::new(ChangeGate::default())),
         live_provider: Mutex::new(None),
@@ -1536,23 +1772,32 @@ pub fn run() {
                             let _ = pill.set_focus();
                         }
                         if let Some(app_state) = app.try_state::<AppState>() {
-                            match app_state.voice.state() {
-                                VoiceState::Idle => {
-                                    if let Err(err) = start_voice_recording(app.clone(), app_state) {
-                                        let _ = app.emit_to("pill", "voice:error", err);
+                            if app_state.voice.is_live_active() {
+                                let app_clone = app.clone();
+                                tauri::async_runtime::spawn(async move {
+                                    if let Err(err) = stop_voice_recording(app_clone.clone()).await {
+                                        let _ = app_clone.emit_to("pill", "voice:error", err);
                                     }
-                                }
-                                VoiceState::Recording => {
-                                    let app_clone = app.clone();
-                                    tauri::async_runtime::spawn(async move {
-                                        if let Err(err) =
-                                            finish_voice_recording_internal(&app_clone).await
-                                        {
-                                            let _ = app_clone.emit_to("pill", "voice:error", err);
+                                });
+                            } else {
+                                match app_state.voice.state() {
+                                    VoiceState::Idle => {
+                                        if let Err(err) = start_voice_recording(app.clone(), app_state) {
+                                            let _ = app.emit_to("pill", "voice:error", err);
                                         }
-                                    });
+                                    }
+                                    VoiceState::Recording => {
+                                        let app_clone = app.clone();
+                                        tauri::async_runtime::spawn(async move {
+                                            if let Err(err) =
+                                                finish_voice_recording_internal(&app_clone).await
+                                            {
+                                                let _ = app_clone.emit_to("pill", "voice:error", err);
+                                            }
+                                        });
+                                    }
+                                    VoiceState::Transcribing => {}
                                 }
-                                VoiceState::Transcribing => {}
                             }
                         }
                     }

@@ -10,6 +10,14 @@ static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 pub const CURRENT_SETTINGS_SCHEMA_VERSION: u32 = 1;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum VoiceMode {
+    #[default]
+    Live,
+    PushToTalk,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
@@ -18,6 +26,7 @@ pub struct AppSettings {
     pub active_model: String,
     pub fallback_provider_id: Option<String>,
     pub stt_provider_id: String,
+    pub voice_mode: VoiceMode,
     pub custom_base_url: Option<String>,
     pub confirm_high_risk: bool,
     pub mouse_speed_percent: u8,
@@ -44,6 +53,7 @@ impl Default for AppSettings {
             active_model: "gemini-live-1".into(),
             fallback_provider_id: None,
             stt_provider_id: "groq-whisper".into(),
+            voice_mode: VoiceMode::Live,
             custom_base_url: None,
             confirm_high_risk: true,
             mouse_speed_percent: 70,
@@ -304,6 +314,7 @@ mod tests {
             active_model: "meta-llama/llama-3.2-11b-vision-instruct:free".into(),
             fallback_provider_id: Some("gemini-flash".into()),
             stt_provider_id: "groq-whisper".into(),
+            voice_mode: VoiceMode::PushToTalk,
             custom_base_url: Some("https://example.local/v1".into()),
             confirm_high_risk: false,
             mouse_speed_percent: 45,
@@ -467,5 +478,27 @@ mod tests {
         assert!(KeyVault::validate_api_key("sk-abc\ndef").is_err());
         assert!(KeyVault::validate_api_key("sk-abc\0def").is_err());
         assert_eq!(KeyVault::validate_api_key("  sk-test-key \n").unwrap(), "sk-test-key");
+    }
+
+    #[test]
+    fn settings_voice_mode_defaults_to_live_and_roundtrips() {
+        let legacy: AppSettings =
+            serde_json::from_str(r#"{"active_provider_id":"gemini-live"}"#).unwrap();
+        assert_eq!(legacy.voice_mode, VoiceMode::Live);
+
+        let ptt = AppSettings {
+            voice_mode: VoiceMode::PushToTalk,
+            ..Default::default()
+        };
+        let encoded = serde_json::to_string(&ptt).unwrap();
+        assert!(encoded.contains(r#""voice_mode":"push_to_talk""#));
+        let decoded: AppSettings = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded.voice_mode, VoiceMode::PushToTalk);
+
+        let live = AppSettings::default();
+        let encoded_live = serde_json::to_string(&live).unwrap();
+        assert!(encoded_live.contains(r#""voice_mode":"live""#));
+        let decoded_live: AppSettings = serde_json::from_str(&encoded_live).unwrap();
+        assert_eq!(decoded_live.voice_mode, VoiceMode::Live);
     }
 }

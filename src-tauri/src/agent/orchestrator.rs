@@ -221,7 +221,7 @@ impl AgentOrchestrator {
         Arc::clone(&self.secret_scrubber)
     }
 
-    /// Queues a user voice-steering note to be delivered into the next planning step.
+    /// Queues a user voice-steering note to be delivered immediately into the next planning step.
     pub fn enqueue_steering(&self, note: String) {
         let trimmed = note.trim();
         if trimmed.is_empty() {
@@ -235,6 +235,12 @@ impl AgentOrchestrator {
             guard.pop_front();
         }
         guard.push_back(trimmed.to_string());
+        drop(guard);
+        self.control_notify.notify_waiters();
+    }
+
+    fn has_steering(&self) -> bool {
+        !self.steering_notes.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
     }
 
     fn drain_steering(&self) -> Option<String> {
@@ -246,7 +252,7 @@ impl AgentOrchestrator {
             return None;
         }
         let notes: Vec<String> = guard.drain(..).collect();
-        Some(format!("User guidance while running: {}", notes.join(" | ")))
+        Some(notes.join(" | "))
     }
 
     pub fn is_running(&self) -> bool {
@@ -441,6 +447,8 @@ impl AgentOrchestrator {
 
         let mut loop_detector = LoopDetector::new();
         let mut done_gate = DoneGate::new();
+        let mut prompt = prompt;
+        let mut corrected = false;
         let goal_lower = prompt.to_lowercase();
         let search = super::site_search::SiteSearch::parse(&prompt);
         let mut pending_web_launch: Option<std::time::Instant> = None;
@@ -471,6 +479,16 @@ impl AgentOrchestrator {
             // Do not hand a folder or a browser profile picker to the model
             // as the next interactive page after a web launch. Use lightweight
             // HWND/title polling first so we skip full GDI/UIA captures while loading.
+            if let Some(steering) = self.drain_steering() {
+                // Keep corrections across retries and bypass shortcuts for the original goal.
+                corrected = true;
+                pending_web_launch = None;
+                prompt.push_str("\nUser correction (supersedes earlier instructions): ");
+                prompt.push_str(&steering);
+                self.update_status(env.as_ref(), |st| {
+                    st.last_action = "Applying voice correction".into();
+                });
+            }
             if let Some(started) = pending_web_launch {
                 let lw = env.lightweight_foreground();
                 let browser_ready = match &lw {
@@ -499,12 +517,6 @@ impl AgentOrchestrator {
                     continue;
                 }
             }
-            if let Some(steering) = self.drain_steering() {
-                stuck_hint = Some(match stuck_hint.take() {
-                    Some(existing) => format!("{existing} {steering}"),
-                    None => steering,
-                });
-            }
             self.update_status(env.as_ref(), |st| {
                 st.phase = AgentPhase::Thinking;
                 st.error_message = None;
@@ -524,6 +536,9 @@ impl AgentOrchestrator {
 
             let inference_started = std::time::Instant::now();
             let decide = async {
+                if corrected {
+                    return provider.next_action(&req).await;
+                }
                 if pending_web_launch.is_some() {
                     return Ok(AgentAction::AskUser {
                         question: "I opened the link but couldn't find an active browser tab. Bring the page forward or choose a browser profile.".into(),
@@ -566,7 +581,7 @@ impl AgentOrchestrator {
                 result = decide => result,
                 _ = abort_wait => continue,
             };
-            if self.needs_refresh.load(Ordering::SeqCst) {
+            if self.needs_refresh.load(Ordering::SeqCst) || self.has_steering() {
                 continue;
             }
             let action = match response {
@@ -615,8 +630,8 @@ impl AgentOrchestrator {
                     let scrubbed_done = AgentAction::Done {
                         summary: clean_summary.clone(),
                     };
-                    let deterministic_done = goal_visibly_satisfied(&goal_lower, &observed).is_some()
-                        || search.as_ref().is_some_and(|s| s.verified(&observed));
+                    let deterministic_done = !corrected && (goal_visibly_satisfied(&goal_lower, &observed).is_some()
+                        || search.as_ref().is_some_and(|s| s.verified(&observed)));
                     let done_verification = if deterministic_done
                         || last_action_verification == Some(VerificationStatus::Verified)
                     {
@@ -821,7 +836,7 @@ impl AgentOrchestrator {
                 return Ok(self.finish_aborted(env.as_ref()));
             }
 
-            if self.needs_refresh.load(Ordering::SeqCst) {
+            if self.needs_refresh.load(Ordering::SeqCst) || self.has_steering() {
                 continue;
             }
             let action_display = trace_action_detail(&action, target_label.as_deref());
@@ -2604,8 +2619,12 @@ mod tests {
                 *s += 1;
                 let action = if *s == 1 {
                     self.orch.enqueue_steering("Focus the main window first.".into());
+                    AgentAction::Done { summary: "Stale result.".into() }
+                } else if *s == 2 {
+                    assert!(req.goal.contains("Focus the main window first."));
                     AgentAction::Done { summary: "Unable to complete the task.".into() }
                 } else {
+                    assert!(req.goal.contains("Focus the main window first."));
                     AgentAction::Done { summary: "Reported honestly after recheck.".into() }
                 };
                 Box::pin(async move { Ok(action) })
@@ -2628,10 +2647,9 @@ mod tests {
             .unwrap();
         assert_eq!(status.phase, AgentPhase::Done);
         let hints = provider.hints.lock().unwrap().clone();
-        assert_eq!(hints.len(), 2);
+        assert_eq!(hints.len(), 3);
         assert!(hints[0].is_none());
-        let second = hints[1].as_deref().unwrap_or("");
-        assert!(second.contains("Focus the main window first."));
-        assert!(second.contains("Done rejected"));
+        assert!(hints[1].is_none());
+        assert!(hints[2].as_deref().unwrap_or("").contains("Done rejected"));
     }
 }

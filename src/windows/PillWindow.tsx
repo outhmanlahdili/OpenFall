@@ -123,38 +123,43 @@ export function PillWindow() {
   const isPaused = phase === "paused" && running;
   const showControls = isActive || isPaused;
 
-  // Populate input whenever a new voice transcript arrives while idle
+  // Populate input only for Push to Talk dictations while idle.
   useEffect(() => {
     if (voiceTranscriptSeq === lastTranscriptSeqRef.current) return;
-    if (voice.state !== "idle" || !voice.transcript?.trim()) return;
+    if (voice.live_session || voice.state !== "idle" || !voice.transcript?.trim()) return;
     lastTranscriptSeqRef.current = voiceTranscriptSeq;
     if (!showControls) {
       setCommand(voice.transcript.trim());
       inputRef.current?.focus();
     }
-  }, [voiceTranscriptSeq, voice.state, voice.transcript, showControls]);
+  }, [voiceTranscriptSeq, voice.live_session, voice.state, voice.transcript, showControls]);
 
+  const isLiveSession = Boolean(
+    voice.live_session && (voice.state === "recording" || voice.state === "transcribing")
+  );
   const isRecording = voice.state === "recording";
 
-  // Clear stale errors when a task or recording starts.
+  const micActive = isLiveSession || isRecording;
   useEffect(() => {
-    if (isActive || isRecording) {
+    if (isActive || micActive) {
       setLocalError(null);
       setLocalErrorSource(null);
     }
-  }, [isActive, isRecording]);
+  }, [isActive, micActive]);
 
   const isTranscribing = voice.state === "transcribing";
+  const isLiveVoiceMode = (settings.voice_mode ?? "live") === "live";
   const canSubmit = Boolean(command.trim()) && !isRecording && !isTranscribing && !starting;
   const clampedLevel = Math.min(1, Math.max(0.08, voice.level || 0));
 
   useEffect(() => {
-    voiceLevelRef.current = isRecording ? Math.max(0.08, voice.level || 0) : 0;
+    const activeAudio = isRecording || isLiveSession;
+    voiceLevelRef.current = activeAudio ? Math.max(0.08, voice.level || 0) : 0;
     voiceBandsRef.current =
-      isRecording && Array.isArray(voice.bands) && voice.bands.length >= 7
+      activeAudio && Array.isArray(voice.bands) && voice.bands.length >= 7
         ? voice.bands
         : null;
-  }, [isRecording, voice.level, voice.bands]);
+  }, [isRecording, isLiveSession, voice.level, voice.bands]);
 
   const visibleError =
     localError ??
@@ -229,9 +234,9 @@ export function PillWindow() {
     setLocalError(null);
     setLocalErrorSource(null);
     try {
-      if (isRecording) {
+      if (isLiveSession || isRecording) {
         const transcript = await stopVoiceRecording();
-        if (transcript && transcript.trim()) {
+        if (!isLiveSession && transcript && transcript.trim()) {
           setCommand(transcript.trim());
           inputRef.current?.focus();
         }
@@ -317,12 +322,19 @@ export function PillWindow() {
       {/* Movable dark command bar with reactive bottom-edge Voice Glow */}
       <VoiceGlow
         data-expanded={Boolean(
-          command || showControls || traceOpen || pendingConfirm || visibleError || isRecording || isTranscribing
+          command ||
+            showControls ||
+            traceOpen ||
+            pendingConfirm ||
+            visibleError ||
+            isRecording ||
+            isTranscribing ||
+            isLiveSession
         )}
         level={() => voiceLevelRef.current}
         bands={() => voiceBandsRef.current}
-        processing={isTranscribing || isActive}
-        paused={isPaused}
+        processing={(isTranscribing && !isLiveSession) || isActive}
+        paused={isPaused && !isLiveSession}
         active={!visibleError}
         attack={0.045}
         release={0.22}
@@ -330,7 +342,7 @@ export function PillWindow() {
         sensitivity={1.35}
         threshold={0.04}
         idle={0.11}
-        strength={isRecording ? 1 : isActive || isTranscribing ? 0.92 : 0.78}
+        strength={isRecording || isLiveSession ? 1 : isActive || isTranscribing ? 0.92 : 0.78}
         className="island w-full rounded-2xl"
       >
         <form
@@ -347,7 +359,11 @@ export function PillWindow() {
             <span
               aria-hidden="true"
               data-tauri-drag-region
-              className={`h-1.5 w-1.5 rounded-full ${meta.dot}`}
+              className={`h-1.5 w-1.5 rounded-full ${
+                isLiveSession && !showControls
+                  ? "bg-sky-400 animate-live-dot"
+                  : meta.dot
+              }`}
             />
           </div>
 
@@ -355,22 +371,30 @@ export function PillWindow() {
           <input
             ref={inputRef}
             aria-label="Desktop task"
-            readOnly={showControls || isRecording || isTranscribing}
+            readOnly={showControls || isRecording || isTranscribing || isLiveSession}
             type="text"
-            value={command}
+            value={isLiveSession ? "" : command}
             onChange={(e) => setCommand(e.target.value)}
             onKeyDown={handleInputKeyDown}
             placeholder={
-              isRecording
-                ? "Listening..."
-                : isTranscribing
-                  ? "Transcribing..."
-                  : showControls
-                    ? status.last_action || meta.label
-                    : "Ask OpenFall"
+              isLiveSession
+                ? isTranscribing
+                  ? "Transcribing…"
+                  : voice.speaking
+                    ? "Hearing speech…"
+                    : showControls
+                      ? status.last_action || meta.label
+                      : voice.guidance || "Listening… Say a command"
+                  : isRecording
+                    ? "Listening..."
+                    : isTranscribing
+                      ? "Transcribing..."
+                      : showControls
+                        ? status.last_action || meta.label
+                        : "Ask OpenFall"
             }
             className={`min-w-0 flex-1 bg-transparent text-[13px] leading-5 tracking-[-0.005em] text-[#F5F5F7] placeholder-[#98989F] outline-none ${
-              showControls || isRecording || isTranscribing
+              showControls || isRecording || isTranscribing || isLiveSession
                 ? "cursor-grab active:cursor-grabbing"
                 : ""
             }`}
@@ -386,6 +410,35 @@ export function PillWindow() {
                 >
                   {stepCurrent}/{stepLimit}
                 </span>
+                {isLiveSession && (
+                  <button
+                    type="button"
+                    onClick={() => void handleVoiceToggle()}
+                    aria-pressed={true}
+                    aria-label="End live voice session"
+                    title="Mic is listening — click to end live voice session"
+                    className={`flex h-8 items-center justify-center gap-1 rounded-full bg-sky-400/20 px-2.5 text-[11px] font-medium text-sky-300 transition-[color,background-color,transform] duration-100 hover:bg-sky-400/30 ${FOCUS_RING}`}
+                  >
+                    <span className="flex h-3 items-center gap-[1.5px]" aria-label="Live mic active">
+                      {WAVE_WEIGHTS.map((weight, idx) => {
+                        const bandVal =
+                          Array.isArray(voice.bands) && voice.bands.length >= 7
+                            ? voice.bands[EQ_BAND_INDICES[idx]] ?? 0
+                            : clampedLevel * weight;
+                        return (
+                          <span
+                            key={idx}
+                            style={{
+                              height: `${Math.round(Math.max(4, Math.min(11, 4 + bandVal * 7)))}px`,
+                            }}
+                            className="w-[2px] rounded-full bg-sky-300 transition-[height] duration-75"
+                          />
+                        );
+                      })}
+                    </span>
+                    <span>Live</span>
+                  </button>
+                )}
                 <button
                   type="button"
                   disabled={phase === "confirming"}
@@ -430,23 +483,37 @@ export function PillWindow() {
                   </button>
                 </div>
 
-                {/* Listen / Stop white pill button matching Voice Glow */}
+                {/* Live Voice / Push-to-Talk white pill button */}
                 <button
                   type="button"
                   onClick={() => void handleVoiceToggle()}
-                  disabled={isTranscribing || starting}
+                  disabled={(isTranscribing && !isLiveSession) || starting}
                   aria-busy={isTranscribing}
-                  aria-pressed={isRecording}
-                  aria-label={isRecording ? "Stop recording" : isTranscribing ? "Transcribing audio" : "Voice input"}
+                  aria-pressed={isRecording || isLiveSession}
+                  aria-label={
+                    isLiveSession
+                      ? "End live voice session"
+                      : isRecording
+                        ? "Stop recording"
+                        : isTranscribing
+                          ? "Transcribing audio"
+                          : isLiveVoiceMode
+                            ? "Start live voice"
+                            : "Voice input"
+                  }
                   title={
-                    isRecording
-                      ? "Stop recording"
-                      : isTranscribing
-                        ? "Transcribing..."
-                        : `Voice input (${settings.ptt_hotkey || "Ctrl+Space"})`
+                    isLiveSession
+                      ? "End live voice session"
+                      : isRecording
+                        ? "Stop recording"
+                        : isTranscribing
+                          ? "Transcribing..."
+                          : isLiveVoiceMode
+                            ? `Start Live Voice (${settings.ptt_hotkey || "Ctrl+Space"})`
+                            : `Push to Talk (${settings.ptt_hotkey || "Ctrl+Space"})`
                   }
                   className={`flex h-8 items-center justify-center gap-1.5 rounded-full px-3 text-xs font-medium transition-[color,background-color,transform] duration-100 disabled:opacity-45 ${FOCUS_RING} ${
-                    isRecording
+                    isLiveSession || isRecording
                       ? "bg-[#F5F5F7] text-[#0E0E10] hover:bg-white"
                       : isTranscribing
                         ? "bg-white/[0.12] text-[#F5F5F7]"
@@ -455,7 +522,7 @@ export function PillWindow() {
                           : "bg-[#F5F5F7] text-[#0E0E10] hover:bg-white"
                   }`}
                 >
-                  {isRecording ? (
+                  {isLiveSession || isRecording ? (
                     <>
                       <span className="flex h-3.5 items-center gap-[2px]" aria-label="Recording audio">
                         {WAVE_WEIGHTS.map((weight, idx) => {
@@ -474,7 +541,7 @@ export function PillWindow() {
                           );
                         })}
                       </span>
-                      <span>Stop</span>
+                      <span>{isLiveSession ? "Live" : "Stop"}</span>
                     </>
                   ) : isTranscribing ? (
                     <HugeiconsIcon icon={Loading03Icon} className="h-3.5 w-3.5 animate-spin" strokeWidth={1.8} />
@@ -483,7 +550,7 @@ export function PillWindow() {
                   ) : (
                     <>
                       <HugeiconsIcon icon={Mic01Icon} className="h-3.5 w-3.5" strokeWidth={1.9} />
-                      <span>Listen</span>
+                      <span>{isLiveVoiceMode ? "Live" : "Listen"}</span>
                     </>
                   )}
                 </button>
@@ -526,6 +593,16 @@ export function PillWindow() {
             </button>
           </div>
         </form>
+
+      {isLiveSession && voice.transcript && (
+        <p
+          role="status"
+          className="openfall-scroll max-h-20 w-full max-w-[464px] overflow-y-auto rounded-2xl border border-white/[0.08] bg-[#151517] px-4 py-2 text-xs leading-relaxed text-[#F5F5F7] [overflow-wrap:anywhere]"
+        >
+          <span className="mr-2 text-sky-400">Heard</span>
+          {voice.transcript}
+        </p>
+      )}
       </VoiceGlow>
 
       {phase === "paused" && !running && !status.error_message && (

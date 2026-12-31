@@ -1030,11 +1030,83 @@ export function SettingsWindow() {
                       Voice
                     </h1>
                     <p className="mt-1 text-[13px] leading-[1.45] text-[#8E8E93]">
-                      Hands-free push-to-talk transcription for desktop commands.
+                      Choose hands-free Live Voice or classic Push to Talk.
                     </p>
                   </header>
 
                   <div className="divide-y divide-white/[0.06] overflow-hidden rounded-[14px] border border-white/[0.07] bg-[#151517]">
+                    <div className="space-y-2.5 px-4 py-3.5">
+                      <div>
+                        <div className="text-[13px] font-medium text-[#F5F5F7]">
+                          Voice mode
+                        </div>
+                        <p className="mt-0.5 text-xs text-[#8E8E93]">
+                          Controls what happens when you click the mic or press the voice shortcut
+                        </p>
+                      </div>
+                      <div role="radiogroup" aria-label="Voice mode" className="grid gap-2 sm:grid-cols-2">
+                        {(
+                          [
+                            {
+                              id: "live",
+                              label: "Live Voice",
+                              badge: "Default",
+                              desc: "Click once and speak naturally. Starts acting immediately and keeps listening for corrections or stop.",
+                            },
+                            {
+                              id: "push_to_talk",
+                              label: "Push to Talk",
+                              badge: "Optional",
+                              desc: "Record manually with the mic button or shortcut; transcribes into the command bar when stopped.",
+                            },
+                          ] as const
+                        ).map((opt) => {
+                          const selected = (settings.voice_mode ?? "live") === opt.id;
+                          return (
+                            <button
+                              key={opt.id}
+                              type="button"
+                              role="radio"
+                              aria-checked={selected}
+                              onClick={() => {
+                                setSettings((prev) => ({ ...prev, voice_mode: opt.id }));
+                                setDirty(true);
+                                setSaveFeedback(null);
+                              }}
+                              className={`flex flex-col items-start rounded-[10px] border px-3 py-2.5 text-left transition-colors ${FOCUS_RING} ${
+                                selected
+                                  ? "border-sky-400/45 bg-sky-400/[0.07]"
+                                  : "border-white/[0.08] bg-[#0E0E10] hover:border-white/[0.16]"
+                              }`}
+                            >
+                              <div className="flex w-full items-center justify-between gap-2">
+                                <span className="flex items-center gap-2 text-[13px] font-medium text-[#F5F5F7]">
+                                  <span
+                                    className={`h-2 w-2 rounded-full ${
+                                      selected ? "bg-sky-400" : "bg-white/20"
+                                    }`}
+                                  />
+                                  {opt.label}
+                                </span>
+                                <span
+                                  className={`rounded-md px-1.5 py-0.5 text-[10px] font-medium ${
+                                    selected
+                                      ? "bg-sky-400/15 text-sky-300"
+                                      : "bg-white/[0.06] text-[#8E8E93]"
+                                  }`}
+                                >
+                                  {opt.badge}
+                                </span>
+                              </div>
+                              <p className="mt-1.5 text-[11px] leading-relaxed text-[#8E8E93]">
+                                {opt.desc}
+                              </p>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+
                     <div className="flex flex-wrap items-center justify-between gap-4 px-4 py-3.5">
                       <div className="min-w-0">
                         <label
@@ -1044,7 +1116,7 @@ export function SettingsWindow() {
                           Speech-to-text provider
                         </label>
                         <p className="mt-0.5 text-xs text-[#8E8E93]">
-                          Transcribes push-to-talk audio
+                          Transcribes spoken commands and live corrections
                         </p>
                       </div>
                       <div className="w-full sm:w-60">
@@ -1074,9 +1146,13 @@ export function SettingsWindow() {
                     <div className="flex items-center justify-between gap-4 px-4 py-3.5">
                       <div>
                         <div className="text-[13px] font-medium text-[#F5F5F7]">
-                          Push-to-talk shortcut
+                          Voice shortcut
                         </div>
-                        <p className="mt-0.5 text-xs text-[#8E8E93]">Global toggle</p>
+                        <p className="mt-0.5 text-xs text-[#8E8E93]">
+                          {(settings.voice_mode ?? "live") === "live"
+                            ? "Starts or ends Live Voice session"
+                            : "Push-to-talk global toggle"}
+                        </p>
                       </div>
                       <div className="flex shrink-0 items-center gap-1.5">
                         {hotkeyParts.map((part, idx) => (

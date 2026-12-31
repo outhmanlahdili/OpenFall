@@ -37,10 +37,13 @@ export interface AgentStatus {
   error_message?: string | null;
 }
 
+export type VoiceMode = "live" | "push_to_talk";
+
 export interface AppSettings {
   active_provider_id: string;
   active_model: string;
   stt_provider_id: string;
+  voice_mode: VoiceMode;
   custom_base_url: string | null;
   confirm_high_risk: boolean;
   mouse_speed_percent: number;
@@ -83,6 +86,10 @@ export interface VoiceStatePayload {
   level: number;
   bands?: number[];
   transcript?: string | null;
+  speaking?: boolean;
+  live_session?: boolean;
+  mode?: VoiceMode;
+  guidance?: string | null;
 }
 
 export interface OverlayActivePayload {

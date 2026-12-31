@@ -105,9 +105,10 @@ export const useAgentStore = create<AgentStoreState>((set, get) => ({
       const nextTranscript = voice.transcript?.trim() ?? "";
       const prevTranscript = state.voice.transcript?.trim() ?? "";
       const isNewTranscript =
-        voice.state === "idle" &&
-        nextTranscript.length > 0 &&
-        (state.voice.state !== "idle" || nextTranscript !== prevTranscript);
+      !voice.live_session &&
+      voice.state === "idle" &&
+      nextTranscript.length > 0 &&
+      (state.voice.state !== "idle" || nextTranscript !== prevTranscript);
       return {
         voice,
         voiceTranscriptSeq: isNewTranscript
@@ -191,6 +192,14 @@ export const useAgentStore = create<AgentStoreState>((set, get) => ({
     register(
       onEvent("voice:state", (payload) => {
         get().setVoice(payload);
+      })
+    );
+    register(
+      onEvent("voice:meter", ({ level, bands, speaking }) => {
+        // Meter ticks must never overwrite transcription, guidance or an ended session.
+        set(({ voice }) => voice.state === "idle" ? {} : {
+          voice: { ...voice, level, bands, speaking },
+        });
       })
     );
     register(onEvent("voice:error", onVoiceError));

@@ -96,6 +96,39 @@ test("voice events publish each completed dictation once", async (t) => {
   assert.equal(store.getState().voice.level, 0.42);
   sendVoice("idle", null);
   assert.equal(store.getState().voice.bands, undefined);
+
+  // Live Voice defaults cleanly and never populates input transcripts on live_session events.
+  assert.equal(store.getState().settings.voice_mode, "live");
+  const prevSeq = store.getState().voiceTranscriptSeq;
+  listeners.get("voice:state")({
+    payload: {
+      state: "recording",
+      level: 0.35,
+      bands,
+      live_session: true,
+      mode: "live",
+      guidance: "Live — speak naturally",
+      transcript: "Open Notepad",
+    },
+  });
+  assert.equal(store.getState().voice.live_session, true);
+  assert.equal(store.getState().voice.mode, "live");
+  const meter = () => listeners.get("voice:meter")({ payload: { level: 0.12, bands, speaking: true } });
+  meter();
+  assert.equal(store.getState().voice.guidance, "Live — speak naturally");
+  assert.equal(store.getState().voice.speaking, true);
+  sendVoice("transcribing");
+  meter();
+  assert.equal(store.getState().voice.state, "transcribing");
+  const transcript = "Open Paint and draw a person";
+  listeners.get("voice:state")({ payload: { state: "recording", live_session: true, transcript } });
+  meter();
+  assert.equal(store.getState().voice.transcript, transcript);
+  sendVoice("idle");
+  meter();
+  assert.equal(store.getState().voice.state, "idle");
+  assert.equal(store.getState().voice.level, 0);
+  assert.equal(store.getState().voiceTranscriptSeq, prevSeq);
 });
 
 test("step records preserve optional verification metadata and legacy records", async (t) => {

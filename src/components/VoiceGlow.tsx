@@ -189,6 +189,7 @@ export function VoiceGlow({
         const hasBands = Array.isArray(rawBands) && rawBands.length >= LOBE_COUNT;
 
         let fallbackGated = 0;
+        let peakBand = 0;
         if (hasBands) {
           // Light neighbor blending keeps waves liquid while preserving Hz separation.
           for (let i = 0; i < LOBE_COUNT; i++) {
@@ -196,7 +197,9 @@ export function VoiceGlow({
             const left = i > 0 ? clamp(Number(rawBands[i - 1]) || 0, 0, 1) : cur;
             const right =
               i + 1 < LOBE_COUNT ? clamp(Number(rawBands[i + 1]) || 0, 0, 1) : cur;
-            smoothedBands[i] = cur * 0.78 + left * 0.11 + right * 0.11;
+            const blended = cur * 0.78 + left * 0.11 + right * 0.11;
+            smoothedBands[i] = blended;
+            if (blended > peakBand) peakBand = blended;
           }
         } else {
           const rawLevel =
@@ -208,8 +211,13 @@ export function VoiceGlow({
               : clamp((gained - cfg.threshold) / (1 - cfg.threshold), 0, 1);
         }
 
-        const targetProc = cfg.processing ? 1 : 0;
-        const procAlpha = 1 - Math.exp(-dt / 0.22);
+        // Let real spoken voice temporarily override the sweeping beam while acting.
+        const voiceOverride =
+          hasBands && peakBand * cfg.sensitivity > cfg.threshold
+            ? clamp((peakBand * cfg.sensitivity - cfg.threshold) * 1.6, 0, 1)
+            : 0;
+        const targetProc = cfg.processing ? 1 - voiceOverride : 0;
+        const procAlpha = 1 - Math.exp(-dt / (voiceOverride > 0.1 ? 0.08 : 0.22));
         procBlend += (targetProc - procBlend) * procAlpha;
 
         const { w } = sizeRef.current;

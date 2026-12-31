@@ -86,6 +86,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   active_provider_id: "gemini-live",
   active_model: "gemini-live-1",
   stt_provider_id: "groq-whisper",
+  voice_mode: "live",
   custom_base_url: null,
   confirm_high_risk: true,
   mouse_speed_percent: 70,
@@ -115,6 +116,7 @@ export interface OpenFallEventMap {
   "overlay:active": OverlayActivePayload;
   "overlay:ripple": OverlayRipplePayload;
   "voice:state": VoiceStatePayload;
+  "voice:meter": { level: number; bands: number[]; speaking: boolean };
   "voice:error": string;
   "settings:updated": AppSettings;
 }
