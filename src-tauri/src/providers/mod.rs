@@ -13,7 +13,7 @@ use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -46,6 +46,96 @@ pub struct ModelOption {
     pub supports_vision: bool,
 }
 
+/// Token usage and prompt-cache statistics reported by providers.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsageStats {
+    pub input_tokens: Option<u32>,
+    pub output_tokens: Option<u32>,
+    pub cached_tokens: Option<u32>,
+}
+
+/// Process-wide pooled HTTP client with redirects disabled and keepalive enabled.
+///
+/// Individual requests supply their own timeout via [`request_timeout_for`] so
+/// local inference endpoints (e.g. Ollama) can take longer than cloud calls.
+pub fn shared_http_client() -> &'static reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(10))
+            .pool_idle_timeout(Duration::from_secs(120))
+            .tcp_keepalive(Duration::from_secs(60))
+            .build()
+            .expect("failed to build shared reqwest client")
+    })
+}
+
+/// Returns true if `url` targets a local host (`localhost`, `127.0.0.1`, `[::1]`, `0.0.0.0`,
+/// or any loopback IP address). Accepts full URLs or bare `host[:port]` strings.
+pub fn is_local_host(url: &str) -> bool {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let candidate = if trimmed.contains("://") {
+        trimmed.to_string()
+    } else {
+        format!("http://{trimmed}")
+    };
+    let Ok(parsed) = reqwest::Url::parse(&candidate) else {
+        return false;
+    };
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let host_lower = host.to_ascii_lowercase();
+    if host_lower == "localhost" || host_lower == "0.0.0.0" {
+        return true;
+    }
+    let bare = host_lower.trim_matches(['[', ']']);
+    bare.parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback() || ip.is_unspecified())
+}
+
+/// Returns the per-request timeout appropriate for `base_url`:
+/// 180s for local inference servers (CPU/small-GPU vision prefill), 60s for cloud APIs.
+pub fn request_timeout_for(base_url: &str) -> Duration {
+    if is_local_host(base_url) {
+        Duration::from_secs(180)
+    } else {
+        Duration::from_secs(60)
+    }
+}
+
+/// Computes a deterministic, opaque, PII-free hex cache key (prefixed `of-`)
+/// using two independent 64-bit FNV-1a passes over `seed`.
+pub fn prompt_cache_key(seed: &str) -> String {
+    fn fnv1a_64(mut hash: u64, bytes: &[u8]) -> u64 {
+        const PRIME: u64 = 0x0000_0100_0000_01b3;
+        for &b in bytes {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(PRIME);
+        }
+        hash
+    }
+    let bytes = seed.as_bytes();
+    let len_bytes = (bytes.len() as u64).to_le_bytes();
+    let h1 = fnv1a_64(0xcbf2_9ce4_8422_2325, &len_bytes);
+    let h1 = fnv1a_64(h1, bytes);
+    let h2 = fnv1a_64(0x9e37_79b9_7f4a_7c15, bytes);
+    let h2 = fnv1a_64(h2, &len_bytes);
+    format!("of-{h1:016x}{h2:016x}")
+}
+
+pub(crate) fn redact_secret(text: &str, secret: &str) -> String {
+    let trimmed = secret.trim();
+    if trimmed.is_empty() {
+        return text.to_string();
+    }
+    text.replace(trimmed, "<REDACTED>")
+}
+
 pub struct ModelRequest<'a> {
     pub goal: &'a str,
     pub screenshot_base64: &'a str,
@@ -69,6 +159,11 @@ pub trait VisionProvider: Send + Sync {
     /// providers can discard pending tool calls or stale buffered frames.
     fn end_task<'a>(&'a self, _aborted: bool) -> BoxFuture<'a, ()> {
         Box::pin(async {})
+    }
+
+    /// Returns token usage statistics from the most recent successful model call, if reported.
+    fn last_usage(&self) -> Option<UsageStats> {
+        None
     }
 }
 
@@ -283,9 +378,9 @@ pub(crate) fn strip_v1beta_suffix(base_url: &str) -> String {
         .to_string()
 }
 
-pub(crate) fn is_local_host(url: &reqwest::Url) -> bool {
+pub(crate) fn is_local_url(url: &reqwest::Url) -> bool {
     url.host_str().is_some_and(|host| {
-        host == "localhost"
+        host.eq_ignore_ascii_case("localhost")
             || host
                 .trim_matches(['[', ']'])
                 .parse::<std::net::IpAddr>()
@@ -466,12 +561,8 @@ pub async fn fetch_provider_models(
         ]);
     }
 
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(8))
-        .timeout(Duration::from_secs(12))
-        .build()
-        .map_err(|e| format!("Failed to build HTTP client: {e}"))?;
+    let client = shared_http_client();
+    let list_timeout = Duration::from_secs(12);
 
     if preset.kind == ProviderKind::GeminiNative {
         let Some(key) = api_key.map(|k| k.trim().to_string()).filter(|k| !k.is_empty()) else {
@@ -487,18 +578,19 @@ pub async fn fetch_provider_models(
         let url = format!("{base_url}/v1beta/models");
         let resp = client
             .get(&url)
+            .timeout(list_timeout)
             .header("x-goog-api-key", header_key)
             .send()
             .await
-            .map_err(|e| format!("Could not load Gemini models: {}", e.without_url()))?;
+            .map_err(|e| redact_secret(&format!("Could not load Gemini models: {}", e.without_url()), &key))?;
         if !resp.status().is_success() {
             let (msg, _) = http_failure(resp, 0).await;
-            return Err(msg);
+            return Err(redact_secret(&msg, &key));
         }
         let body: serde_json::Value = resp
             .json()
             .await
-            .map_err(|e| format!("Failed to decode model list: {}", e.without_url()))?;
+            .map_err(|e| redact_secret(&format!("Failed to decode model list: {}", e.without_url()), &key))?;
         return Ok(parse_gemini_models(&body));
     }
 
@@ -509,6 +601,7 @@ pub async fn fetch_provider_models(
         let url = format!("{root}/api/tags");
         let resp = client
             .get(&url)
+            .timeout(list_timeout)
             .send()
             .await
             .map_err(|e| format!("Could not reach Ollama: {}", e.without_url()))?;
@@ -527,7 +620,7 @@ pub async fn fetch_provider_models(
     openai_compat::validate_endpoint(&base_url, key.is_some())?;
     let validated = openai_compat::validate_base_url(&base_url)?;
     let url = format!("{}/models", validated.as_str().trim_end_matches('/'));
-    let mut req = client.get(&url);
+    let mut req = client.get(&url).timeout(list_timeout);
     if let Some(ref key) = key {
         let auth = sensitive_header_value(&format!("Bearer {key}"), "provider API key")?;
         req = req.header(reqwest::header::AUTHORIZATION, auth);
@@ -535,15 +628,21 @@ pub async fn fetch_provider_models(
     let resp = req
         .send()
         .await
-        .map_err(|e| format!("Could not load models: {}", e.without_url()))?;
+        .map_err(|e| {
+            let msg = format!("Could not load models: {}", e.without_url());
+            key.as_deref().map_or(msg.clone(), |k| redact_secret(&msg, k))
+        })?;
     if !resp.status().is_success() {
         let (msg, _) = http_failure(resp, 0).await;
-        return Err(msg);
+        return Err(key.as_deref().map_or(msg.clone(), |k| redact_secret(&msg, k)));
     }
     let body: serde_json::Value = resp
         .json()
         .await
-        .map_err(|e| format!("Failed to decode model list: {}", e.without_url()))?;
+        .map_err(|e| {
+            let msg = format!("Failed to decode model list: {}", e.without_url());
+            key.as_deref().map_or(msg.clone(), |k| redact_secret(&msg, k))
+        })?;
 
     if preset.id == "openrouter-free" || base_url.contains("openrouter.ai") {
         Ok(parse_openrouter_models(&body))
@@ -705,5 +804,48 @@ mod model_picker_tests {
         );
         assert!(is_zero_price(Some("0.00")));
         assert!(!is_zero_price(Some("0.001")));
+    }
+
+    #[test]
+    fn detects_local_hosts_and_assigns_timeouts() {
+        for local in [
+            "http://localhost:11434/v1",
+            "http://LOCALHOST:8080",
+            "http://127.0.0.1:11434/v1",
+            "http://[::1]:11434/v1",
+            "http://0.0.0.0:11434/v1",
+            "localhost:11434",
+            "127.0.0.1",
+            "[::1]",
+            "0.0.0.0",
+        ] {
+            assert!(is_local_host(local), "expected local host for {local}");
+            assert_eq!(request_timeout_for(local), Duration::from_secs(180));
+        }
+        for remote in [
+            "https://openrouter.ai/api/v1",
+            "https://generativelanguage.googleapis.com",
+            "https://api.openai.com/v1",
+            "http://example.org:11434/v1",
+            "",
+        ] {
+            assert!(!is_local_host(remote), "expected remote host for {remote}");
+            assert_eq!(request_timeout_for(remote), Duration::from_secs(60));
+        }
+    }
+
+    #[test]
+    fn prompt_cache_key_is_deterministic_and_opaque() {
+        let secret_goal = "Send email to alice@example.com with secret token";
+        let k1 = prompt_cache_key(secret_goal);
+        let k2 = prompt_cache_key(secret_goal);
+        let k3 = prompt_cache_key("Different goal");
+        assert_eq!(k1, k2);
+        assert_ne!(k1, k3);
+        assert!(k1.starts_with("of-"));
+        assert_eq!(k1.len(), 35);
+        assert!(!k1.contains("alice"));
+        assert!(!k1.contains("secret"));
+        assert!(std::ptr::eq(shared_http_client(), shared_http_client()));
     }
 }

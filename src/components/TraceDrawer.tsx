@@ -1,10 +1,42 @@
 import { useEffect, useRef, useState } from "react";
-import type { StepRecord } from "../lib/types";
+import type { StepRecord, VerificationStatus } from "../lib/types";
 
 interface TraceDrawerProps {
   running: boolean;
   steps: StepRecord[];
   onClear: () => void;
+}
+
+const VERIFICATION_META: Record<
+  Exclude<VerificationStatus, "NotApplicable">,
+  { label: string; className: string }
+> = {
+  Verified: {
+    label: "Verified",
+    className: "border-emerald-400/20 bg-emerald-400/10 text-emerald-300",
+  },
+  Unverified: {
+    label: "Unverified",
+    className: "border-amber-400/20 bg-amber-400/10 text-amber-300",
+  },
+  Contradicted: {
+    label: "Contradicted",
+    className: "border-rose-400/20 bg-rose-400/10 text-rose-300",
+  },
+};
+
+function getVerificationMeta(status: StepRecord["verification"]) {
+  if (!status || status === "NotApplicable") return null;
+  return Object.hasOwn(VERIFICATION_META, status) ? VERIFICATION_META[status] : null;
+}
+
+function formatDuration(durationMs: StepRecord["duration_ms"]): string | null {
+  if (typeof durationMs !== "number" || !Number.isFinite(durationMs) || durationMs < 0) {
+    return null;
+  }
+  const ms = Math.round(durationMs);
+  if (ms < 1000) return `${ms} ms`;
+  return `${(ms / 1000).toFixed(1)} s`;
 }
 
 function formatRelativeTime(timestampMs: number, nowMs: number): string {
@@ -109,37 +141,62 @@ export function TraceDrawer({ running, steps, onClear }: TraceDrawerProps) {
           }}
           className="openfall-scroll max-h-48 divide-y divide-white/[0.05] overflow-y-auto focus-visible:outline focus-visible:outline-1 focus-visible:outline-inset focus-visible:outline-white/20"
         >
-          {steps.map((item, idx) => (
-            <li
-              key={`${item.step}-${item.timestamp_ms}-${idx}`}
-              className="flex items-start gap-3 px-4 py-2.5 transition-colors hover:bg-white/[0.03]"
-            >
-              <span className="w-5 shrink-0 pt-0.5 text-right text-[11px] tabular-nums text-[#8E8E93]">
-                {String(item.step).padStart(2, "0")}
-              </span>
-              <div className="min-w-0 flex-1">
-                <div className="flex items-baseline justify-between gap-2">
-                  <span className="truncate text-xs font-medium text-[#F5F5F7]">
-                    {item.action_label}
-                  </span>
-                  <span
-                    className="shrink-0 text-[11px] tabular-nums text-[#8E8E93]"
-                    title={new Date(item.timestamp_ms).toLocaleTimeString()}
-                  >
-                    {formatRelativeTime(item.timestamp_ms, nowMs)}
-                  </span>
+          {steps.map((item, idx) => {
+            const verificationMeta = getVerificationMeta(item.verification);
+            const durationLabel = formatDuration(item.duration_ms);
+            return (
+              <li
+                key={`${item.step}-${item.timestamp_ms}-${idx}`}
+                className="flex items-start gap-3 px-4 py-2.5 transition-colors hover:bg-white/[0.03]"
+              >
+                <span className="w-5 shrink-0 pt-0.5 text-right text-[11px] tabular-nums text-[#8E8E93]">
+                  {String(item.step).padStart(2, "0")}
+                </span>
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="min-w-0 truncate text-xs font-medium text-[#F5F5F7]">
+                      {item.action_label}
+                    </span>
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      {durationLabel && (
+                        <>
+                          <span className="text-[11px] tabular-nums text-[#8E8E93]">
+                            {durationLabel}
+                          </span>
+                          <span aria-hidden="true" className="text-[11px] text-[#52525B]">
+                            ·
+                          </span>
+                        </>
+                      )}
+                      <span
+                        className="text-[11px] tabular-nums text-[#8E8E93]"
+                        title={new Date(item.timestamp_ms).toLocaleTimeString()}
+                      >
+                        {formatRelativeTime(item.timestamp_ms, nowMs)}
+                      </span>
+                    </div>
+                  </div>
+                  {item.detail && (
+                    <p
+                      className="mt-0.5 text-[11.5px] leading-relaxed text-[#A1A1A6] [overflow-wrap:anywhere]"
+                      title={item.detail}
+                    >
+                      {item.detail}
+                    </p>
+                  )}
+                  {verificationMeta && (
+                    <div className="mt-1.5 flex items-center gap-1.5">
+                      <span
+                        className={`inline-flex items-center rounded-md border px-1.5 py-0.5 text-[10.5px] font-medium leading-none ${verificationMeta.className}`}
+                      >
+                        {verificationMeta.label}
+                      </span>
+                    </div>
+                  )}
                 </div>
-                {item.detail && (
-                  <p
-                    className="mt-0.5 text-[11.5px] leading-relaxed text-[#A1A1A6] [overflow-wrap:anywhere]"
-                    title={item.detail}
-                  >
-                    {item.detail}
-                  </p>
-                )}
-              </div>
-            </li>
-          ))}
+              </li>
+            );
+          })}
         </ol>
       )}
     </div>

@@ -9,7 +9,7 @@ use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine;
 use reqwest::multipart::{Form, Part};
 use reqwest::StatusCode;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::json;
 use tracing::{debug, warn};
 
@@ -28,8 +28,8 @@ const GEMINI_TRANSCRIPTION_PROMPT: &str =
     "Transcribe this audio verbatim. Return only the spoken words with no commentary, markdown, or extra formatting.";
 
 /// Supported speech-to-text providers.
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(tag = "provider", rename_all = "snake_case")]
+/// Intentionally does not derive `Serialize`/`Deserialize` so `api_key` cannot be serialized.
+#[derive(Clone)]
 pub enum SttProvider {
     GroqWhisper {
         api_key: String,

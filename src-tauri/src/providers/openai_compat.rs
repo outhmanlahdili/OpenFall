@@ -1,23 +1,25 @@
 use crate::agent::AgentAction;
-use crate::providers::prompts::{build_user_prompt, parse_action_json, SYSTEM_PROMPT};
+use crate::providers::prompts::{build_rest_system_prompt, build_user_prompt, parse_action_json};
 use crate::providers::{
-    backoff_delay, failure_advice, http_failure, is_local_host, sensitive_header_value, BoxFuture,
-    ModelRequest, VisionProvider,
+    backoff_delay, failure_advice, http_failure, is_local_host, is_local_url, prompt_cache_key,
+    redact_secret, request_timeout_for, sensitive_header_value, shared_http_client, BoxFuture,
+    ModelRequest, UsageStats, VisionProvider,
 };
 use reqwest::StatusCode;
 use serde_json::{json, Value};
 use std::fmt;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 const MAX_ATTEMPTS: u32 = 3;
-const REQUEST_TIMEOUT_SECS: u64 = 60;
 
 pub struct OpenAiCompatProvider {
     base_url: String,
     api_key: Option<String>,
     auth_header: Option<reqwest::header::HeaderValue>,
     model: String,
-    client: reqwest::Client,
+    timeout: Duration,
+    last_usage: Mutex<Option<UsageStats>>,
 }
 
 impl fmt::Debug for OpenAiCompatProvider {
@@ -49,11 +51,107 @@ pub(crate) fn validate_base_url(base_url: &str) -> Result<reqwest::Url, String> 
 
 pub(crate) fn validate_endpoint(base_url: &str, has_key: bool) -> Result<(), String> {
     let url = validate_base_url(base_url)?;
-    let local = is_local_host(&url);
+    let local = is_local_url(&url);
     if url.scheme() != "https" && !(url.scheme() == "http" && (local || !has_key)) {
         return Err("Use HTTPS for remote providers with API keys. HTTP with a key is limited to localhost.".into());
     }
     Ok(())
+}
+
+fn is_ollama_endpoint(base_url: &str) -> bool {
+    is_local_host(base_url) || base_url.to_ascii_lowercase().contains("ollama")
+}
+
+fn is_openrouter_endpoint(base_url: &str) -> bool {
+    base_url.to_ascii_lowercase().contains("openrouter.ai")
+}
+
+fn is_kimi_model(model: &str) -> bool {
+    let lower = model.to_ascii_lowercase();
+    lower.contains("kimi") || lower.contains("k2")
+}
+
+fn supports_prompt_cache_key(base_url: &str) -> bool {
+    let lower = base_url.to_ascii_lowercase();
+    lower.contains("openai.com") || lower.contains("openrouter.ai")
+}
+
+/// Adjusts or strips optional reasoning/thinking/cache fields on HTTP 400.
+/// Returns `true` when the payload was changed and should be retried once.
+pub(crate) fn maybe_adjust_payload_on_400(
+    payload: &mut Value,
+    status: StatusCode,
+    error_body: &str,
+) -> bool {
+    if status != StatusCode::BAD_REQUEST {
+        return false;
+    }
+    let Some(obj) = payload.as_object_mut() else {
+        return false;
+    };
+    let lower = error_body.to_ascii_lowercase();
+    let generic_unknown = lower.contains("unknown field")
+        || lower.contains("unrecognized")
+        || lower.contains("not permitted")
+        || lower.contains("extra_forbidden")
+        || lower.contains("additional properties");
+    let mut changed = false;
+
+    if obj.contains_key("reasoning") {
+        if lower.contains("reasoning is mandatory")
+            || (lower.contains("reasoning") && lower.contains("mandatory"))
+        {
+            obj.insert(
+                "reasoning".into(),
+                json!({ "effort": "low", "exclude": true }),
+            );
+            let current_max = obj
+                .get("max_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(2048);
+            obj.insert("max_tokens".into(), json!(current_max.max(4096)));
+            changed = true;
+        } else if lower.contains("reasoning") || generic_unknown {
+            obj.remove("reasoning");
+            changed = true;
+        }
+    }
+
+    if obj.contains_key("think") && (lower.contains("think") || generic_unknown) {
+        obj.remove("think");
+        changed = true;
+    }
+
+    if obj.contains_key("prompt_cache_key")
+        && (lower.contains("prompt_cache_key") || generic_unknown)
+    {
+        obj.remove("prompt_cache_key");
+        changed = true;
+    }
+
+    changed
+}
+
+/// Parses OpenAI-compatible `usage` metadata into [`UsageStats`].
+pub(crate) fn extract_openai_usage(body: &Value) -> Option<UsageStats> {
+    let usage = body.get("usage")?;
+    let input_tokens = usage["prompt_tokens"]
+        .as_u64()
+        .and_then(|v| u32::try_from(v).ok());
+    let output_tokens = usage["completion_tokens"]
+        .as_u64()
+        .and_then(|v| u32::try_from(v).ok());
+    let cached_tokens = usage["prompt_tokens_details"]["cached_tokens"]
+        .as_u64()
+        .and_then(|v| u32::try_from(v).ok());
+    if input_tokens.is_none() && output_tokens.is_none() && cached_tokens.is_none() {
+        return None;
+    }
+    Some(UsageStats {
+        input_tokens,
+        output_tokens,
+        cached_tokens,
+    })
 }
 
 impl OpenAiCompatProvider {
@@ -80,20 +178,15 @@ impl OpenAiCompatProvider {
             Some(key) => Some(sensitive_header_value(&format!("Bearer {key}"), "provider API key")?),
             None => None,
         };
-
-        let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(REQUEST_TIMEOUT_SECS))
-            .build()
-            .map_err(|e| format!("Failed to build HTTP client: {e}"))?;
+        let timeout = request_timeout_for(&base_url);
 
         Ok(Self {
             base_url,
             api_key,
             auth_header,
             model,
-            client,
+            timeout,
+            last_usage: Mutex::new(None),
         })
     }
 
@@ -109,12 +202,64 @@ impl OpenAiCompatProvider {
         format!("{}/chat/completions", self.base_url)
     }
 
-    async fn post_chat_completions_json(&self, payload: &Value) -> Result<Value, String> {
-        let url = self.endpoint();
-        let mut last_error = String::new();
+    fn redact(&self, text: &str) -> String {
+        match self.api_key.as_deref() {
+            Some(key) => redact_secret(text, key),
+            None => text.to_string(),
+        }
+    }
 
-        for attempt in 0..MAX_ATTEMPTS {
-            let mut req = self.client.post(&url).json(payload);
+    pub(crate) fn build_action_payload(&self, req: &ModelRequest<'_>) -> Value {
+        let user_prompt = build_user_prompt(req);
+        let system_prompt = build_rest_system_prompt(req.goal, req.foreground_title);
+        let data_url = format!("data:image/jpeg;base64,{}", req.screenshot_base64);
+        let temperature = if is_kimi_model(&self.model) { 1.0 } else { 0.1 };
+
+        let mut payload = json!({
+            "model": self.model,
+            "temperature": temperature,
+            "max_tokens": 2048,
+            "messages": [
+                {
+                    "role": "system",
+                    "content": system_prompt
+                },
+                {
+                    "role": "user",
+                    "content": [
+                        { "type": "text", "text": user_prompt },
+                        {
+                            "type": "image_url",
+                            "image_url": { "url": data_url }
+                        }
+                    ]
+                }
+            ]
+        });
+
+        if is_ollama_endpoint(&self.base_url) {
+            payload["think"] = json!(false);
+        }
+        if is_openrouter_endpoint(&self.base_url) {
+            payload["reasoning"] = json!({ "enabled": false });
+        }
+        if supports_prompt_cache_key(&self.base_url) {
+            payload["prompt_cache_key"] =
+                json!(prompt_cache_key(&format!("{}|{}", self.model, req.goal)));
+        }
+        payload
+    }
+
+    async fn post_chat_completions_json(&self, initial_payload: &Value) -> Result<Value, String> {
+        let url = self.endpoint();
+        let client = shared_http_client();
+        let mut payload = initial_payload.clone();
+        let mut adjusted_on_400 = false;
+        let mut last_error = String::new();
+        let mut attempt = 0u32;
+
+        while attempt < MAX_ATTEMPTS {
+            let mut req = client.post(&url).timeout(self.timeout).json(&payload);
             if let Some(ref auth) = self.auth_header {
                 req = req.header(reqwest::header::AUTHORIZATION, auth);
             }
@@ -124,12 +269,16 @@ impl OpenAiCompatProvider {
                 Err(err) => {
                     let transient = !err.is_timeout() && !err.is_builder();
                     last_error = if err.is_timeout() {
-                        format!("Provider request timed out after {REQUEST_TIMEOUT_SECS}s.")
+                        format!(
+                            "Provider request timed out after {}s.",
+                            self.timeout.as_secs()
+                        )
                     } else {
-                        format!("Provider request failed: {}", err.without_url())
+                        self.redact(&format!("Provider request failed: {}", err.without_url()))
                     };
                     if transient && attempt + 1 < MAX_ATTEMPTS {
                         tokio::time::sleep(backoff_delay(attempt)).await;
+                        attempt += 1;
                         continue;
                     }
                     return Err(last_error);
@@ -139,18 +288,37 @@ impl OpenAiCompatProvider {
             let status = response.status();
             if status.is_success() {
                 let body: Value = response.json().await.map_err(|e| {
-                    format!("Failed to decode provider JSON response: {}", e.without_url())
+                    self.redact(&format!(
+                        "Failed to decode provider JSON response: {}",
+                        e.without_url()
+                    ))
                 })?;
                 if let Some(err_msg) = extract_inline_error(&body) {
-                    return Err(err_msg);
+                    return Err(self.redact(&err_msg));
+                }
+                if let Some(usage) = extract_openai_usage(&body) {
+                    if let Ok(mut guard) = self.last_usage.lock() {
+                        *guard = Some(usage);
+                    }
                 }
                 return Ok(body);
             }
 
+            if status == StatusCode::BAD_REQUEST && !adjusted_on_400 {
+                let raw_body = response.text().await.unwrap_or_default();
+                if maybe_adjust_payload_on_400(&mut payload, status, &raw_body) {
+                    adjusted_on_400 = true;
+                    continue;
+                }
+                let advice = failure_advice(status, &raw_body);
+                return Err(self.redact(&format!("Provider HTTP {status}. {advice}")));
+            }
+
             let (message, delay) = http_failure(response, attempt).await;
-            last_error = message;
+            last_error = self.redact(&message);
             if let Some(delay) = delay.filter(|_| attempt + 1 < MAX_ATTEMPTS) {
                 tokio::time::sleep(delay).await;
+                attempt += 1;
                 continue;
             }
             return Err(last_error);
@@ -320,31 +488,7 @@ const TEST_PIXEL_PNG_BASE64: &str =
 impl VisionProvider for OpenAiCompatProvider {
     fn next_action<'a>(&'a self, req: &'a ModelRequest<'a>) -> BoxFuture<'a, Result<AgentAction, String>> {
         Box::pin(async move {
-            let user_prompt = build_user_prompt(req);
-            let data_url = format!("data:image/jpeg;base64,{}", req.screenshot_base64);
-
-            let payload = json!({
-                "model": self.model,
-                "temperature": 0.1,
-                "max_tokens": 2048,
-                "messages": [
-                    {
-                        "role": "system",
-                        "content": SYSTEM_PROMPT
-                    },
-                    {
-                        "role": "user",
-                        "content": [
-                            { "type": "text", "text": user_prompt },
-                            {
-                                "type": "image_url",
-                                "image_url": { "url": data_url }
-                            }
-                        ]
-                    }
-                ]
-            });
-
+            let payload = self.build_action_payload(req);
             let raw = self.post_chat_completions(&payload).await?;
             parse_action_json(&raw)
         })
@@ -355,9 +499,10 @@ impl VisionProvider for OpenAiCompatProvider {
             // Send a tiny 1x1 PNG so text-only models fail Test Connection immediately
             // instead of passing and failing later with HTTP 404 during desktop runs.
             let data_url = format!("data:image/png;base64,{TEST_PIXEL_PNG_BASE64}");
-            let payload = json!({
+            let temperature = if is_kimi_model(&self.model) { 1.0 } else { 0.0 };
+            let mut payload = json!({
                 "model": self.model,
-                "temperature": 0.0,
+                "temperature": temperature,
                 "max_tokens": 256,
                 "messages": [
                     {
@@ -372,6 +517,12 @@ impl VisionProvider for OpenAiCompatProvider {
                     }
                 ]
             });
+            if is_ollama_endpoint(&self.base_url) {
+                payload["think"] = json!(false);
+            }
+            if is_openrouter_endpoint(&self.base_url) {
+                payload["reasoning"] = json!({ "enabled": false });
+            }
 
             let started = Instant::now();
             let body = self.post_chat_completions_json(&payload).await?;
@@ -379,5 +530,102 @@ impl VisionProvider for OpenAiCompatProvider {
             let elapsed_ms = started.elapsed().as_millis();
             Ok(format!("Connected (vision OK) to {} in {elapsed_ms}ms", self.model))
         })
+    }
+
+    fn last_usage(&self) -> Option<UsageStats> {
+        self.last_usage.lock().ok().and_then(|g| g.clone())
+    }
+}
+
+#[cfg(test)]
+mod usage_and_quirk_tests {
+    use super::*;
+
+    #[test]
+    fn parses_openai_usage_and_cached_tokens() {
+        let body = json!({
+            "usage": {
+                "prompt_tokens": 1200,
+                "completion_tokens": 35,
+                "prompt_tokens_details": { "cached_tokens": 768 }
+            }
+        });
+        assert_eq!(
+            extract_openai_usage(&body),
+            Some(UsageStats {
+                input_tokens: Some(1200),
+                output_tokens: Some(35),
+                cached_tokens: Some(768),
+            })
+        );
+        assert_eq!(extract_openai_usage(&json!({})), None);
+    }
+
+    #[test]
+    fn adjusts_openrouter_mandatory_reasoning_and_strips_ollama_think() {
+        let mut or_payload = json!({
+            "model": "x",
+            "max_tokens": 2048,
+            "reasoning": { "enabled": false },
+            "prompt_cache_key": "of-123"
+        });
+        assert!(maybe_adjust_payload_on_400(
+            &mut or_payload,
+            StatusCode::BAD_REQUEST,
+            "Reasoning is mandatory for this endpoint"
+        ));
+        assert_eq!(or_payload["reasoning"]["effort"], "low");
+        assert_eq!(or_payload["reasoning"]["exclude"], true);
+        assert_eq!(or_payload["max_tokens"], 4096);
+
+        let mut ollama_payload = json!({
+            "model": "qwen2.5vl:7b",
+            "think": false
+        });
+        assert!(maybe_adjust_payload_on_400(
+            &mut ollama_payload,
+            StatusCode::BAD_REQUEST,
+            "unknown field: think"
+        ));
+        assert!(ollama_payload.get("think").is_none());
+    }
+
+    #[test]
+    fn applies_kimi_temperature_and_cache_key_rules() {
+        let kimi = OpenAiCompatProvider::new(
+            "https://openrouter.ai/api/v1",
+            Some("sk-test".into()),
+            "moonshotai/kimi-k2-vl",
+        )
+        .unwrap();
+        let req = ModelRequest {
+            goal: "Open Notepad",
+            screenshot_base64: "abc",
+            screen_width: 1920,
+            screen_height: 1080,
+            foreground_title: "Desktop",
+            elements: &[],
+            history: &[],
+            stuck_hint: None,
+        };
+        let payload = kimi.build_action_payload(&req);
+        assert_eq!(payload["temperature"], 1.0);
+        assert_eq!(payload["reasoning"]["enabled"], false);
+        assert!(payload["prompt_cache_key"]
+            .as_str()
+            .is_some_and(|k| k.starts_with("of-")));
+        assert!(payload.get("think").is_none());
+
+        let ollama = OpenAiCompatProvider::new(
+            "http://localhost:11434/v1",
+            None,
+            "qwen2.5vl:7b",
+        )
+        .unwrap();
+        let local_payload = ollama.build_action_payload(&req);
+        assert_eq!(local_payload["temperature"], 0.1);
+        assert_eq!(local_payload["think"], false);
+        assert!(local_payload.get("reasoning").is_none());
+        assert!(local_payload.get("prompt_cache_key").is_none());
     }
 }

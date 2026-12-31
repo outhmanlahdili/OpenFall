@@ -142,7 +142,7 @@ fn main() {
     println!(
         "foreground_title:           {:?}",
         capture_raw_screen(None, 1024, 0.02)
-            .map(|r| r.foreground_title)
+            .map(|r| r.foreground_title.clone())
             .unwrap_or_default()
     );
 }

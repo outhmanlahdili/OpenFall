@@ -124,6 +124,14 @@ pub(crate) fn capture_raw_screen(
     capture_agent_screen(prev_sample, max_width, diff_threshold, HWND::default())
 }
 
+struct SensitiveBuf(Vec<u8>);
+
+impl Drop for SensitiveBuf {
+    fn drop(&mut self) {
+        zero_sensitive_bytes(&mut self.0);
+    }
+}
+
 pub(crate) fn capture_agent_screen(
     prev_sample: Option<&[u8]>,
     max_width: u32,
@@ -146,7 +154,7 @@ pub(crate) fn capture_agent_screen(
         .checked_mul(dst_h as usize)
         .and_then(|n| n.checked_mul(4))
         .ok_or_else(|| "Screen capture buffer size overflow".to_string())?;
-    let mut bgra = vec![0u8; buffer_len];
+    let mut bgra = SensitiveBuf(vec![0u8; buffer_len]);
 
     unsafe {
         let screen_dc_raw = GetDC(None);
@@ -245,7 +253,7 @@ pub(crate) fn capture_agent_screen(
             bitmap.0,
             0,
             dst_h,
-            Some(bgra.as_mut_ptr().cast()),
+            Some(bgra.0.as_mut_ptr().cast()),
             &mut bmi,
             DIB_RGB_COLORS,
         );
@@ -261,8 +269,8 @@ pub(crate) fn capture_agent_screen(
 
     let foreground_title = foreground_window_title();
     let timestamp_ms = current_timestamp_ms();
-    let raw = build_raw_capture_prescaled(
-        &bgra,
+    build_raw_capture_prescaled(
+        &bgra.0,
         width,
         height,
         dst_w,
@@ -271,9 +279,7 @@ pub(crate) fn capture_agent_screen(
         diff_threshold,
         foreground_title,
         timestamp_ms,
-    );
-    zero_sensitive_bytes(&mut bgra);
-    raw
+    )
 }
 
 pub(crate) fn capture_screen(

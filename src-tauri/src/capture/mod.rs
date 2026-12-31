@@ -6,6 +6,8 @@ use serde::{Deserialize, Serialize};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub mod annotate;
+pub mod gate;
+pub mod settle;
 #[cfg(windows)]
 mod win32;
 #[cfg(windows)]
@@ -118,6 +120,13 @@ pub struct RawScreenCapture {
     pub foreground_title: String,
 }
 
+impl Drop for RawScreenCapture {
+    fn drop(&mut self) {
+        zero_sensitive_bytes(self.resized.as_mut());
+        zero_sensitive_bytes(&mut self.sample_hash_bytes);
+    }
+}
+
 impl RawScreenCapture {
     /// Zeroes raw pixel and hash buffers immediately (used for blocked sensitive windows).
     pub fn clear_sensitive(&mut self) {
@@ -140,27 +149,47 @@ impl RawScreenCapture {
         let mut jpeg_bytes = Vec::new();
         let quality = if self.resized.width() > 1024 { 74 } else { JPEG_QUALITY };
         let mut encoder = JpegEncoder::new_with_quality(&mut jpeg_bytes, quality);
-        encoder
-            .encode(
-                self.resized.as_raw(),
-                self.resized.width(),
-                self.resized.height(),
-                ExtendedColorType::Rgb8,
-            )
-            .map_err(|e| format!("JPEG encoding failed: {e}"))?;
+        let encode_res = encoder.encode(
+            self.resized.as_raw(),
+            self.resized.width(),
+            self.resized.height(),
+            ExtendedColorType::Rgb8,
+        );
+        // Zero raw RGB pixels immediately once encoding finishes (or fails).
+        zero_sensitive_bytes(self.resized.as_mut());
+        if let Err(e) = encode_res {
+            zero_sensitive_bytes(&mut jpeg_bytes);
+            return Err(format!("JPEG encoding failed: {e}"));
+        }
 
         let jpeg_base64 = BASE64_STANDARD.encode(&jpeg_bytes);
+        let sample_hash_bytes = std::mem::take(&mut self.sample_hash_bytes);
 
         Ok(CapturedFrame {
             width: self.width,
             height: self.height,
             jpeg_bytes,
             jpeg_base64,
-            sample_hash_bytes: self.sample_hash_bytes,
+            sample_hash_bytes,
             timestamp_ms: self.timestamp_ms,
             changed: self.changed,
-            foreground_title: self.foreground_title,
+            foreground_title: std::mem::take(&mut self.foreground_title),
         })
+    }
+}
+
+impl CapturedFrame {
+    /// Zeroes encoded JPEG bytes and sample hash in place.
+    pub fn clear_sensitive(&mut self) {
+        zero_sensitive_bytes(&mut self.jpeg_bytes);
+        self.jpeg_bytes.clear();
+        zero_sensitive_bytes(&mut self.sample_hash_bytes);
+        self.sample_hash_bytes.clear();
+    }
+
+    /// Moves the sample hash out without cloning the 8 KB buffer.
+    pub fn take_sample_hash(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.sample_hash_bytes)
     }
 }
 
@@ -475,6 +504,19 @@ mod tests {
         raw.clear_sensitive();
         assert!(raw.resized.as_raw().iter().all(|&b| b == 0));
         assert!(raw.sample_hash_bytes.is_empty());
+    }
+
+    #[test]
+    fn captured_frame_clear_sensitive_and_take_sample_hash_work() {
+        let bgra = vec![0x55u8; 8 * 8 * 4];
+        let mut frame =
+            build_captured_frame(&bgra, 8, 8, None, 1024, 0.01, "Test".into(), 42).unwrap();
+        let taken = frame.take_sample_hash();
+        assert!(!taken.is_empty());
+        assert!(frame.sample_hash_bytes.is_empty());
+        assert!(!frame.jpeg_bytes.is_empty());
+        frame.clear_sensitive();
+        assert!(frame.jpeg_bytes.is_empty());
     }
 
     #[test]

@@ -1,12 +1,18 @@
+pub mod done_gate;
 pub mod loop_detector;
 pub mod orchestrator;
+pub mod readback;
 mod site_search;
+pub mod types;
 
+pub use done_gate::{evaluate_done, DoneGate, DoneGateInput, DoneVerdict};
 pub use loop_detector::LoopDetector;
 pub use orchestrator::{
     AgentEnvironment, AgentOrchestrator, ConfirmDecision, ConfirmRequest, ObservedScreen,
     StepRecord,
 };
+pub use readback::{ReadbackPollConfig, ReadbackResult, ReadbackVerifier};
+pub use types::*;
 
 use serde::{Deserialize, Serialize};
 

@@ -50,11 +50,21 @@ export interface AppSettings {
   blocked_window_keywords: string[];
 }
 
+export type VerificationStatus =
+  | "Verified"
+  | "Unverified"
+  | "Contradicted"
+  | "NotApplicable";
+
 export interface StepRecord {
   step: number;
   action_label: string;
   detail: string;
   timestamp_ms: number;
+  verification?: VerificationStatus | null;
+  target_runtime_id?: number[] | null;
+  changed?: boolean | null;
+  duration_ms?: number | null;
 }
 
 export type ConfirmDecision = "allow_once" | "allow_task" | "cancel";

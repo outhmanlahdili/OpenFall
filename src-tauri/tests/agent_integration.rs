@@ -128,6 +128,7 @@ impl AgentEnvironment for TestEnv {
                     name: "New File".to_string(),
                     value: None,
                     bounds: [10, 10, 120, 50],
+                    ..Default::default()
                 },
                 UiElement {
                     focused_text_input: false,
@@ -136,6 +137,7 @@ impl AgentEnvironment for TestEnv {
                     name: "Delete Folder".to_string(),
                     value: None,
                     bounds: [200, 10, 320, 50],
+                    ..Default::default()
                 },
                 UiElement {
                     focused_text_input: false,
@@ -144,6 +146,7 @@ impl AgentEnvironment for TestEnv {
                     name: "Remove Cache".to_string(),
                     value: None,
                     bounds: [340, 10, 460, 50],
+                    ..Default::default()
                 },
             ],
         })
@@ -308,6 +311,7 @@ async fn stuck_loop_detection_injects_hint_for_repeated_actions_and_unchanged_fr
         r#"{"type":"click_xy","x":250,"y":250}"#,
         r#"{"type":"press_key","key":"enter"}"#,
         r#"{"type":"done","summary":"Recovered from stuck loop"}"#,
+        r#"{"type":"done","summary":"Recovered from stuck loop after recheck"}"#,
     ]));
     let env = Arc::new(TestEnv::new(
         vec![
@@ -338,7 +342,7 @@ async fn stuck_loop_detection_injects_hint_for_repeated_actions_and_unchanged_fr
 
     assert_eq!(status.phase, AgentPhase::Done);
     let hints = provider.seen_hints();
-    assert_eq!(hints.len(), 7);
+    assert_eq!(hints.len(), 8);
     assert!(hints[0].is_none());
     assert!(hints[1].is_none());
     assert!(hints[2].as_deref().unwrap().contains("Stop guessing"));
@@ -355,6 +359,13 @@ async fn stuck_loop_detection_injects_hint_for_repeated_actions_and_unchanged_fr
             .is_some_and(|h| h.contains("did not visibly change")),
         "expected unchanged-frame hint after varied actions, got {:?}",
         hints[6]
+    );
+    assert!(
+        hints[7]
+            .as_deref()
+            .is_some_and(|h| h.contains("Done rejected")),
+        "expected DoneGate recheck hint after unverified action, got {:?}",
+        hints[7]
     );
 }
 
@@ -650,8 +661,8 @@ async fn workflow_open_advanced_display_and_bluetooth_read_only() {
     let display_screen = screen(
         "Settings",
         vec![
-            UiElement { focused_text_input: false, id: 1, role: "heading".into(), name: "Advanced display".into(), value: None, bounds: [220, 40, 560, 90] },
-            UiElement { focused_text_input: false, id: 2, role: "combo_box".into(), name: "Choose a refresh rate".into(), value: Some("120 Hz".into()), bounds: [220, 260, 560, 310] },
+            UiElement { focused_text_input: false, id: 1, role: "heading".into(), name: "Advanced display".into(), value: None, bounds: [220, 40, 560, 90], ..Default::default() },
+            UiElement { focused_text_input: false, id: 2, role: "combo_box".into(), name: "Choose a refresh rate".into(), value: Some("120 Hz".into()), bounds: [220, 260, 560, 310], ..Default::default() },
         ],
     );
     let orch = AgentOrchestrator::new();
@@ -676,8 +687,8 @@ async fn workflow_open_advanced_display_and_bluetooth_read_only() {
     let bt_screen = screen(
         "Settings",
         vec![
-            UiElement { focused_text_input: false, id: 1, role: "heading".into(), name: "Bluetooth & devices".into(), value: None, bounds: [220, 40, 560, 90] },
-            UiElement { focused_text_input: false, id: 2, role: "checkbox".into(), name: "Bluetooth".into(), value: Some("On".into()), bounds: [220, 140, 560, 200] },
+            UiElement { focused_text_input: false, id: 1, role: "heading".into(), name: "Bluetooth & devices".into(), value: None, bounds: [220, 40, 560, 90], ..Default::default() },
+            UiElement { focused_text_input: false, id: 2, role: "checkbox".into(), name: "Bluetooth".into(), value: Some("On".into()), bounds: [220, 140, 560, 200], ..Default::default() },
         ],
     );
     let provider2 = Arc::new(TrackingProvider::new(
@@ -705,11 +716,11 @@ async fn workflow_notepad_types_sentence_exactly_once_and_explorer_navigates() {
     // 3. Notepad: second identical TypeText is blocked and recovered into Done
     let notepad = screen(
         "Untitled - Notepad",
-        vec![UiElement { focused_text_input: false, id: 1, role: "edit".into(), name: "Text editor".into(), value: Some("".into()), bounds: [50, 100, 900, 900] }],
+        vec![UiElement { focused_text_input: false, id: 1, role: "edit".into(), name: "Text editor".into(), value: Some("".into()), bounds: [50, 100, 900, 900], ..Default::default() }],
     );
     let notepad_typed = screen(
         "Untitled - Notepad",
-        vec![UiElement { focused_text_input: false, id: 1, role: "edit".into(), name: "Text editor".into(), value: Some("Hello OpenFall".into()), bounds: [50, 100, 900, 900] }],
+        vec![UiElement { focused_text_input: false, id: 1, role: "edit".into(), name: "Text editor".into(), value: Some("Hello OpenFall".into()), bounds: [50, 100, 900, 900], ..Default::default() }],
     );
     let orch = AgentOrchestrator::new();
     let provider = Arc::new(TrackingProvider::new(
@@ -717,6 +728,7 @@ async fn workflow_notepad_types_sentence_exactly_once_and_explorer_navigates() {
             AgentAction::TypeText { text: "Hello OpenFall".into(), press_enter: false },
             AgentAction::TypeText { text: "Hello OpenFall".into(), press_enter: false },
             AgentAction::Done { summary: "Typed once.".into() },
+            AgentAction::Done { summary: "Verified typed once after recheck.".into() },
         ],
         0,
     ));
@@ -737,11 +749,11 @@ async fn workflow_notepad_types_sentence_exactly_once_and_explorer_navigates() {
     // 4. File Explorer navigation to Downloads
     let explorer_home = screen(
         "Home - File Explorer",
-        vec![UiElement { focused_text_input: false, id: 1, role: "tree_item".into(), name: "Downloads".into(), value: None, bounds: [20, 180, 180, 220] }],
+        vec![UiElement { focused_text_input: false, id: 1, role: "tree_item".into(), name: "Downloads".into(), value: None, bounds: [20, 180, 180, 220], ..Default::default() }],
     );
     let explorer_downloads = screen(
         "Downloads - File Explorer",
-        vec![UiElement { focused_text_input: false, id: 1, role: "list_item".into(), name: "notes.txt".into(), value: None, bounds: [220, 180, 600, 220] }],
+        vec![UiElement { focused_text_input: false, id: 1, role: "list_item".into(), name: "notes.txt".into(), value: None, bounds: [220, 180, 600, 220], ..Default::default() }],
     );
     let provider2 = Arc::new(TrackingProvider::new(
         vec![AgentAction::ClickElement { id: 1 }],
@@ -771,7 +783,7 @@ async fn workflow_cancel_during_inference_calls_end_task_aborted_and_executes_no
         400,
     ));
     let env = Arc::new(RichTestEnv::new(
-        vec![screen("Desktop", vec![UiElement { focused_text_input: false, id: 1, role: "button".into(), name: "Run".into(), value: None, bounds: [100, 100, 200, 140] }])],
+        vec![screen("Desktop", vec![UiElement { focused_text_input: false, id: 1, role: "button".into(), name: "Run".into(), value: None, bounds: [100, 100, 200, 140], ..Default::default() }])],
         watchdog,
     ));
 
@@ -914,6 +926,7 @@ async fn workflow_chrome_profile_gemini_recovers_error_and_labels_clicks() {
                     name: "Outhman Lahdili".into(),
                     value: None,
                     bounds: [300, 300, 500, 480],
+                    ..Default::default()
                 }],
             ),
             screen("New Tab - Google Chrome", vec![]),

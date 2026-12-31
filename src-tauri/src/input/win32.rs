@@ -1,7 +1,8 @@
 use super::{
     has_shell_metachar, is_extended_vk, is_window_eligible_for_maximize, lerp_cursor_path,
     parse_virtual_key, physical_to_absolute_mouse, plan_type_text_events, resolve_app_target,
-    speed_to_motion_params, validate_open_url, MouseButton, TextKeyEvent,
+    send_input_uipi_error, speed_to_motion_params, validate_open_url, MouseButton, TextKeyEvent,
+    OPENFALL_EVENT_TAG,
 };
 use std::env;
 use std::fs;
@@ -11,13 +12,13 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::thread;
 use std::time::Duration;
-use windows::Win32::Foundation::POINT;
+use windows::Win32::Foundation::{GetLastError, POINT};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYBD_EVENT_FLAGS,
-    KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MOUSEEVENTF_ABSOLUTE,
-    MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP,
-    MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL, MOUSEINPUT,
-    MOUSE_EVENT_FLAGS, VIRTUAL_KEY,
+    GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
+    KEYBD_EVENT_FLAGS, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE,
+    MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN,
+    MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
+    MOUSEEVENTF_WHEEL, MOUSEINPUT, MOUSE_EVENT_FLAGS, VIRTUAL_KEY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetCursorPos, GetForegroundWindow, GetSystemMetrics, GetWindowLongW, GetWindowTextLengthW,
@@ -34,12 +35,23 @@ fn send_inputs(inputs: &[INPUT]) -> Result<(), String> {
     }
     let sent = unsafe { SendInput(inputs, size_of::<INPUT>() as i32) };
     if sent as usize != inputs.len() {
-        return Err(format!(
-            "SendInput injected {sent}/{} events",
-            inputs.len()
-        ));
+        let last_err = unsafe { GetLastError().0 };
+        return Err(send_input_uipi_error(sent, inputs.len(), last_err));
     }
     Ok(())
+}
+
+pub(crate) fn is_user_modifier_held() -> bool {
+    // Check generic + left/right Ctrl, Alt, Shift, and Win keys.
+    const MOD_VKS: [i32; 11] = [
+        0x11, 0xA2, 0xA3, // Ctrl, LCtrl, RCtrl
+        0x12, 0xA4, 0xA5, // Alt, LAlt, RAlt
+        0x10, 0xA0, 0xA1, // Shift, LShift, RShift
+        0x5B, 0x5C,       // LWin, RWin
+    ];
+    MOD_VKS
+        .iter()
+        .any(|&vk| unsafe { GetAsyncKeyState(vk) } < 0)
 }
 
 fn mouse_input(flags: MOUSE_EVENT_FLAGS, mouse_data: u32) -> INPUT {
@@ -52,7 +64,7 @@ fn mouse_input(flags: MOUSE_EVENT_FLAGS, mouse_data: u32) -> INPUT {
                 mouseData: mouse_data,
                 dwFlags: flags,
                 time: 0,
-                dwExtraInfo: 0,
+                dwExtraInfo: OPENFALL_EVENT_TAG,
             },
         },
     }
@@ -67,7 +79,7 @@ fn key_input(vk: u16, scan: u16, flags: KEYBD_EVENT_FLAGS) -> INPUT {
                 wScan: scan,
                 dwFlags: flags,
                 time: 0,
-                dwExtraInfo: 0,
+                dwExtraInfo: OPENFALL_EVENT_TAG,
             },
         },
     }
@@ -109,7 +121,7 @@ fn mouse_move_absolute(x: i32, y: i32, screen_w: u32, screen_h: u32) -> INPUT {
                 mouseData: 0,
                 dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE,
                 time: 0,
-                dwExtraInfo: 0,
+                dwExtraInfo: OPENFALL_EVENT_TAG,
             },
         },
     }
@@ -284,12 +296,15 @@ pub(crate) fn scroll(delta_y: i32) -> Result<(), String> {
     send_inputs(&[mouse_input(MOUSEEVENTF_WHEEL, delta_y as u32)])
 }
 
-pub(crate) fn type_text(text: &str) -> Result<(), String> {
-    if text.is_empty() {
+/// Sends all key events for a single grapheme cluster atomically (falling back
+/// to event-boundary batches only if an unusually long combining sequence exceeds
+/// `UNICODE_BATCH_EVENTS`).
+pub(crate) fn send_text_cluster(cluster: &str) -> Result<(), String> {
+    if cluster.is_empty() {
         return Ok(());
     }
     let mut batch = Vec::with_capacity(UNICODE_BATCH_EVENTS);
-    for event in plan_type_text_events(text) {
+    for event in plan_type_text_events(cluster) {
         let needed = event.input_event_count();
         if !batch.is_empty() && batch.len() + needed > UNICODE_BATCH_EVENTS {
             send_inputs(&batch)?;
@@ -312,6 +327,10 @@ pub(crate) fn type_text(text: &str) -> Result<(), String> {
         send_inputs(&batch)?;
     }
     Ok(())
+}
+
+pub(crate) fn type_text(text: &str) -> Result<(), String> {
+    send_text_cluster(text)
 }
 
 pub(crate) fn press_key(key_name: &str) -> Result<(), String> {

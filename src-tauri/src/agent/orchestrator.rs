@@ -1,14 +1,19 @@
-use crate::agent::{AgentAction, AgentPhase, AgentStatus, LoopDetector};
+use crate::agent::{
+    AgentAction, AgentPhase, AgentStatus, DoneGate, DoneGateInput, DoneVerdict, LoopDetector,
+    NotRunReason, ReadbackVerifier, VerificationStatus,
+};
 use crate::providers::{ModelRequest, VisionProvider};
+use crate::safety::{is_hard_denied_action, RiskClass, TypedSecretScrubber};
 use crate::uia::UiElement;
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::{oneshot, Notify};
 use tracing::{info, warn};
 
-const CONTROL_POLL_INTERVAL_MS: u64 = 50;
+const CONTROL_FALLBACK_POLL_MS: u64 = 500;
 const DEFAULT_MAX_STEPS: u32 = 25;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -25,6 +30,14 @@ pub struct StepRecord {
     pub action_label: String,
     pub detail: String,
     pub timestamp_ms: u64,
+    #[serde(default)]
+    pub verification: Option<crate::agent::VerificationStatus>,
+    #[serde(default)]
+    pub target_runtime_id: Option<Vec<i32>>,
+    #[serde(default)]
+    pub changed: Option<bool>,
+    #[serde(default)]
+    pub duration_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -59,6 +72,7 @@ impl ObservedScreen {
 /// Only infer a contradiction from two complete values on the same visibly
 /// focused control. Missing UIA values are not empty strings; unsupported
 /// contenteditable controls and submitted messages need different evidence.
+#[cfg(test)]
 fn draft_value_unchanged(action: &AgentAction, before: &ObservedScreen, after: &ObservedScreen) -> bool {
     let AgentAction::TypeText { text, press_enter: false } = action else { return false };
     let intended = text.trim();
@@ -89,7 +103,52 @@ pub trait AgentEnvironment: Send + Sync {
         elements: &[UiElement],
         speed_percent: u8,
     ) -> Result<Option<(i32, i32)>, String>;
+    /// Optional structured execution hook returning [`ActionOutcome`].
+    /// Implementations that override this gain typed `NotRun`/`Refused`/`Stopped`
+    /// and embedded `VerificationStatus` routing.
+    fn execute_outcome(
+        &self,
+        action: &AgentAction,
+        elements: &[UiElement],
+        speed_percent: u8,
+    ) -> Result<crate::agent::ActionOutcome, String> {
+        match self.execute(action, elements, speed_percent) {
+            Ok(cursor) => Ok(crate::agent::ActionOutcome::Ran {
+                cursor,
+                verification: VerificationStatus::NotApplicable,
+                evidence: String::new(),
+                draft_before: None,
+                draft_after: None,
+                doubled_text: false,
+            }),
+            Err(err) if is_recoverable_execution_error(&err) => {
+                Ok(crate::agent::ActionOutcome::NotRun {
+                    reason: NotRunReason::ValidationError,
+                    message: err,
+                })
+            }
+            Err(err) => Err(err),
+        }
+    }
+    /// Optional lightweight foreground window check `(hwnd, title)` used while
+    /// waiting for browser launches without triggering full screen/UIA captures.
+    fn lightweight_foreground(&self) -> Option<(usize, String)> {
+        None
+    }
     fn check_risk(&self, action: &AgentAction, target_label: Option<&str>) -> Option<String>;
+    /// Optional typed risk classification returning `(RiskClass, reason)`.
+    /// Defaults to classifying via `safety::classify_risk` or falling back to `RiskClass::Delete`.
+    fn check_risk_class(
+        &self,
+        action: &AgentAction,
+        target_label: Option<&str>,
+    ) -> Option<(RiskClass, String)> {
+        let reason = self.check_risk(action, target_label)?;
+        let class = crate::safety::classify_risk(action, target_label, None)
+            .map(|(c, _)| c)
+            .unwrap_or(RiskClass::Delete);
+        Some((class, reason))
+    }
     fn is_aborted(&self) -> bool;
     fn abort_reason(&self) -> Option<String>;
     fn set_active(&self, active: bool);
@@ -127,8 +186,11 @@ pub struct AgentOrchestrator {
     needs_refresh: Arc<AtomicBool>,
     stop_requested: Arc<AtomicBool>,
     resume_notify: Notify,
+    control_notify: Notify,
     pending_confirm: Mutex<Option<(String, oneshot::Sender<ConfirmDecision>)>>,
     confirm_counter: AtomicU64,
+    secret_scrubber: Arc<TypedSecretScrubber>,
+    steering_notes: Mutex<VecDeque<String>>,
 }
 
 impl Default for AgentOrchestrator {
@@ -147,9 +209,44 @@ impl AgentOrchestrator {
             needs_refresh: Arc::new(AtomicBool::new(false)),
             stop_requested: Arc::new(AtomicBool::new(false)),
             resume_notify: Notify::new(),
+            control_notify: Notify::new(),
             pending_confirm: Mutex::new(None),
             confirm_counter: AtomicU64::new(1),
+            secret_scrubber: Arc::new(TypedSecretScrubber::new()),
+            steering_notes: Mutex::new(VecDeque::new()),
         }
+    }
+
+    pub fn secret_scrubber(&self) -> Arc<TypedSecretScrubber> {
+        Arc::clone(&self.secret_scrubber)
+    }
+
+    /// Queues a user voice-steering note to be delivered into the next planning step.
+    pub fn enqueue_steering(&self, note: String) {
+        let trimmed = note.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let mut guard = self
+            .steering_notes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if guard.len() >= 8 {
+            guard.pop_front();
+        }
+        guard.push_back(trimmed.to_string());
+    }
+
+    fn drain_steering(&self) -> Option<String> {
+        let mut guard = self
+            .steering_notes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if guard.is_empty() {
+            return None;
+        }
+        let notes: Vec<String> = guard.drain(..).collect();
+        Some(format!("User guidance while running: {}", notes.join(" | ")))
     }
 
     pub fn is_running(&self) -> bool {
@@ -186,6 +283,7 @@ impl AgentOrchestrator {
     pub fn pause(&self) {
         self.paused.store(true, Ordering::SeqCst);
         self.needs_refresh.store(true, Ordering::SeqCst);
+        self.control_notify.notify_waiters();
         let mut st = self.status.lock().unwrap_or_else(|e| e.into_inner());
         if matches!(
             st.phase,
@@ -198,12 +296,14 @@ impl AgentOrchestrator {
     pub fn resume(&self) {
         self.paused.store(false, Ordering::SeqCst);
         self.resume_notify.notify_waiters();
+        self.control_notify.notify_waiters();
     }
 
     pub fn stop(&self) {
         self.stop_requested.store(true, Ordering::SeqCst);
         self.paused.store(false, Ordering::SeqCst);
         self.resume_notify.notify_waiters();
+        self.control_notify.notify_waiters();
 
         let pending = self
             .pending_confirm
@@ -271,6 +371,10 @@ impl AgentOrchestrator {
         self.needs_refresh.store(false, Ordering::SeqCst);
         self.stop_requested.store(false, Ordering::SeqCst);
         self.paused.store(false, Ordering::SeqCst);
+        self.steering_notes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         self.pending_confirm
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -336,13 +440,18 @@ impl AgentOrchestrator {
         };
 
         let mut loop_detector = LoopDetector::new();
+        let mut done_gate = DoneGate::new();
         let goal_lower = prompt.to_lowercase();
         let search = super::site_search::SiteSearch::parse(&prompt);
         let mut pending_web_launch: Option<std::time::Instant> = None;
         let mut stuck_hint: Option<String> = None;
-        let mut allow_task_risk = false;
+        let mut allow_task_risks: BTreeSet<RiskClass> = BTreeSet::new();
         let mut executed_actions: u32 = 0;
         let mut consecutive_recoverable_errors: u32 = 0;
+        let mut last_action_verification: Option<VerificationStatus> = None;
+        let mut last_action_doubled = false;
+        let mut duplicate_submission_seen = false;
+        let safety_abort = crate::safety::abort_notify();
 
         // Only executed actions consume the budget. Allow a final completion check.
         loop {
@@ -360,18 +469,41 @@ impl AgentOrchestrator {
                 pending_web_launch = None;
             }
             // Do not hand a folder or a browser profile picker to the model
-            // as the next interactive page after a web launch.
+            // as the next interactive page after a web launch. Use lightweight
+            // HWND/title polling first so we skip full GDI/UIA captures while loading.
             if let Some(started) = pending_web_launch {
-                if super::site_search::has_browser_tab(&observed) {
+                let lw = env.lightweight_foreground();
+                let browser_ready = match &lw {
+                    Some((_, title)) => super::site_search::browser_title_brand(title).is_some(),
+                    None => super::site_search::has_browser_tab(&observed),
+                };
+                if browser_ready {
                     pending_web_launch = None;
+                    if lw.is_some() {
+                        observed = observe_blocking(&env).await
+                            .map_err(|e| self.finish_error(env.as_ref(), e))?;
+                    }
                 } else if started.elapsed() < Duration::from_secs(5) {
-                    tokio::time::sleep(Duration::from_millis(200)).await;
-                    if !self.should_abort(env.as_ref()) && !self.needs_refresh.load(Ordering::SeqCst) {
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_millis(200)) => {}
+                        _ = safety_abort.notified() => continue,
+                        _ = self.control_notify.notified() => continue,
+                    }
+                    if lw.is_none()
+                        && !self.should_abort(env.as_ref())
+                        && !self.needs_refresh.load(Ordering::SeqCst)
+                    {
                         observed = observe_blocking(&env).await
                             .map_err(|e| self.finish_error(env.as_ref(), e))?;
                     }
                     continue;
                 }
+            }
+            if let Some(steering) = self.drain_steering() {
+                stuck_hint = Some(match stuck_hint.take() {
+                    Some(existing) => format!("{existing} {steering}"),
+                    None => steering,
+                });
             }
             self.update_status(env.as_ref(), |st| {
                 st.phase = AgentPhase::Thinking;
@@ -416,13 +548,23 @@ impl AgentOrchestrator {
                 }
                 provider.next_action(&req).await
             };
+            let abort_wait = async {
+                loop {
+                    let abort_fut = safety_abort.notified();
+                    let ctrl_fut = self.control_notify.notified();
+                    if self.should_abort(env.as_ref()) || self.needs_refresh.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    tokio::select! {
+                        _ = abort_fut => {}
+                        _ = ctrl_fut => {}
+                        _ = tokio::time::sleep(Duration::from_millis(CONTROL_FALLBACK_POLL_MS)) => {}
+                    }
+                }
+            };
             let response = tokio::select! {
                 result = decide => result,
-                _ = async {
-                    while !self.should_abort(env.as_ref()) && !self.needs_refresh.load(Ordering::SeqCst) {
-                        tokio::time::sleep(Duration::from_millis(CONTROL_POLL_INTERVAL_MS)).await;
-                    }
-                } => continue,
+                _ = abort_wait => continue,
             };
             if self.needs_refresh.load(Ordering::SeqCst) {
                 continue;
@@ -455,10 +597,37 @@ impl AgentOrchestrator {
                 elapsed_ms = step_started.elapsed().as_millis() as u64, "Agent decision");
             match &action {
                 AgentAction::Done { summary } => {
-                    self.record_step(env.as_ref(), step, &action);
+                    let clean_summary = self.secret_scrubber.scrub(summary);
+                    let gate_input = DoneGateInput {
+                        goal: &prompt,
+                        summary: &clean_summary,
+                        last_action_verification,
+                        last_action_doubled,
+                        retyped_duplicate_detected: duplicate_submission_seen,
+                        screen: &observed,
+                        already_rechecked: false,
+                    };
+                    if let DoneVerdict::Reject(reason) = done_gate.check(&gate_input) {
+                        info!(step, reason = %reason, "DoneGate rejected premature done");
+                        stuck_hint = Some(reason);
+                        continue;
+                    }
+                    let scrubbed_done = AgentAction::Done {
+                        summary: clean_summary.clone(),
+                    };
+                    self.record_step_full(
+                        env.as_ref(),
+                        step,
+                        &scrubbed_done,
+                        true,
+                        None,
+                        Some(VerificationStatus::Verified),
+                        None,
+                        Some(step_started.elapsed().as_millis() as u64),
+                    );
                     let final_status = self.update_status(env.as_ref(), |st| {
                         st.phase = AgentPhase::Done;
-                        st.last_action = summary.clone();
+                        st.last_action = clean_summary.clone();
                         st.steps_completed = executed_actions;
                         st.error_message = None;
                     });
@@ -466,21 +635,47 @@ impl AgentOrchestrator {
                     return Ok(final_status);
                 }
                 AgentAction::Fail { reason } => {
-                    self.record_step(env.as_ref(), step, &action);
+                    let clean_reason = self.secret_scrubber.scrub(reason);
+                    let scrubbed_fail = AgentAction::Fail {
+                        reason: clean_reason.clone(),
+                    };
+                    self.record_step_full(
+                        env.as_ref(),
+                        step,
+                        &scrubbed_fail,
+                        true,
+                        None,
+                        Some(VerificationStatus::Contradicted),
+                        None,
+                        Some(step_started.elapsed().as_millis() as u64),
+                    );
                     let final_status = self.update_status(env.as_ref(), |st| {
                         st.phase = AgentPhase::Error;
-                        st.last_action = reason.clone();
+                        st.last_action = clean_reason.clone();
                         st.steps_completed = executed_actions;
-                        st.error_message = Some(reason.clone());
+                        st.error_message = Some(clean_reason.clone());
                     });
-                    warn!("Agent task reported failure: {reason}");
+                    warn!("Agent task reported failure: {clean_reason}");
                     return Ok(final_status);
                 }
                 AgentAction::AskUser { question } => {
-                    self.record_step(env.as_ref(), step, &action);
+                    let clean_question = self.secret_scrubber.scrub(question);
+                    let scrubbed_ask = AgentAction::AskUser {
+                        question: clean_question.clone(),
+                    };
+                    self.record_step_full(
+                        env.as_ref(),
+                        step,
+                        &scrubbed_ask,
+                        true,
+                        None,
+                        Some(VerificationStatus::NotApplicable),
+                        None,
+                        Some(step_started.elapsed().as_millis() as u64),
+                    );
                     let final_status = self.update_status(env.as_ref(), |st| {
                         st.phase = AgentPhase::Paused;
-                        st.last_action = question.clone();
+                        st.last_action = clean_question.clone();
                         st.steps_completed = executed_actions;
                         st.error_message = None;
                     });
@@ -541,50 +736,73 @@ impl AgentOrchestrator {
                 ));
             }
 
-            if loop_detector.would_duplicate_submission(&action, &observed.foreground_title) {
+            let target_runtime_id = resolve_target_runtime_id(&action, &observed.elements);
+            if loop_detector.would_duplicate_submission_in_field(
+                &action,
+                &observed.foreground_title,
+                target_runtime_id.as_deref(),
+            ) {
+                duplicate_submission_seen = true;
                 if consecutive_recoverable_errors < 2 {
                     consecutive_recoverable_errors += 1;
                     stuck_hint = Some(
-                        "That exact text was already attempted in this window. Do NOT type it again — verify the screen and call done if satisfied, or advance to the next step."
+                        "That exact text was already attempted in this field. Do NOT type it again — verify the screen and call done if satisfied, or advance to the next step."
                             .to_string(),
                     );
                     continue;
                 }
                 return Err(self.finish_error(
                     env.as_ref(),
-                    "Stopped to avoid duplicating the same text submission in the active window."
+                    "Stopped to avoid duplicating a repeated text submission in the active window."
                         .into(),
                 ));
             }
 
+            if let Some(deny_reason) = is_hard_denied_action(&action) {
+                let scrubbed = self.secret_scrubber.scrub(&deny_reason);
+                self.record_step_full(
+                    env.as_ref(),
+                    step,
+                    &AgentAction::Fail { reason: scrubbed.clone() },
+                    false,
+                    None,
+                    Some(VerificationStatus::Contradicted),
+                    target_runtime_id.clone(),
+                    Some(step_started.elapsed().as_millis() as u64),
+                );
+                return Err(self.finish_error(env.as_ref(), scrubbed));
+            }
+
             let target_label = resolve_target_label(&action, &observed.elements);
 
-            if confirm_high_risk && !allow_task_risk {
-                if let Some(reason) = env.check_risk(&action, target_label.as_deref()) {
-                    let decision = self
-                        .await_confirmation(
-                            env.as_ref(),
-                            &action,
-                            target_label.as_deref(),
-                            reason,
-                        )
-                        .await;
-                    match decision {
-                        Some(ConfirmDecision::AllowOnce) => {}
-                        Some(ConfirmDecision::AllowTask) => {
-                            allow_task_risk = true;
-                        }
-                        Some(ConfirmDecision::Cancel) => {
-                            let final_status = self.update_status(env.as_ref(), |st| {
-                                st.phase = AgentPhase::Idle;
-                                st.last_action = "Cancelled by user".to_string();
-                                st.steps_completed = executed_actions;
-                                st.error_message = None;
-                            });
-                            return Ok(final_status);
-                        }
-                        None => {
-                            return Ok(self.finish_aborted(env.as_ref()));
+            if confirm_high_risk {
+                if let Some((risk_class, reason)) = env.check_risk_class(&action, target_label.as_deref()) {
+                    if !allow_task_risks.contains(&risk_class) {
+                        let decision = self
+                            .await_confirmation(
+                                env.as_ref(),
+                                &action,
+                                target_label.as_deref(),
+                                reason,
+                            )
+                            .await;
+                        match decision {
+                            Some(ConfirmDecision::AllowOnce) => {}
+                            Some(ConfirmDecision::AllowTask) => {
+                                allow_task_risks.insert(risk_class);
+                            }
+                            Some(ConfirmDecision::Cancel) => {
+                                let final_status = self.update_status(env.as_ref(), |st| {
+                                    st.phase = AgentPhase::Idle;
+                                    st.last_action = "Cancelled by user".to_string();
+                                    st.steps_completed = executed_actions;
+                                    st.error_message = None;
+                                });
+                                return Ok(final_status);
+                            }
+                            None => {
+                                return Ok(self.finish_aborted(env.as_ref()));
+                            }
                         }
                     }
                 }
@@ -611,32 +829,58 @@ impl AgentOrchestrator {
             {
                 continue;
             }
-            if execution.is_err() && self.should_abort(env.as_ref()) {
+            if matches!(&execution, Ok(crate::agent::ActionOutcome::Stopped { .. }))
+                || (execution.is_err() && self.should_abort(env.as_ref()))
+            {
                 return Ok(self.finish_aborted(env.as_ref()));
             }
-            let ripple_coords = match execution {
-                Ok(coords) => coords,
-                Err(err)
-                    if is_recoverable_execution_error(&err)
-                        && consecutive_recoverable_errors < 2 =>
-                {
-                    consecutive_recoverable_errors += 1;
-                    warn!("Recoverable action error on step {step}: {err}");
-                    self.update_status(env.as_ref(), |st| {
-                        st.phase = AgentPhase::Observing;
-                        st.last_action = format!("Retrying: {err}");
-                    });
-                    observed = observe_blocking(&env)
-                        .await
-                        .map_err(|e| self.finish_error(env.as_ref(), e))?;
-                    stuck_hint = Some(format!(
-                        "Your previous action failed: {err}. Check for completion first and fix the argument (for Chrome/Edge profiles use open_app with --profile-directory=\"<Name>\" or open plain \"chrome\" and click the profile card; for websites inside an active browser use Ctrl+L + type_text). Never bypass a failed target check with a guessed coordinate."
-                    ));
-                    continue;
+            let (ripple_coords, exec_verification, exec_doubled) = match execution {
+                Ok(crate::agent::ActionOutcome::Ran {
+                    cursor,
+                    verification,
+                    doubled_text,
+                    ..
+                }) => (cursor, verification, doubled_text),
+                Ok(crate::agent::ActionOutcome::Refused { message, .. }) => {
+                    let clean = self.secret_scrubber.scrub(&message);
+                    return Err(self.finish_error(env.as_ref(), clean));
                 }
-                Err(err) => return Err(self.finish_error(env.as_ref(), err)),
+                Ok(crate::agent::ActionOutcome::Stopped { .. }) => {
+                    return Ok(self.finish_aborted(env.as_ref()));
+                }
+                Ok(crate::agent::ActionOutcome::NotRun { reason, message }) => {
+                    let recoverable = !matches!(
+                        reason,
+                        NotRunReason::UserModifierHeld | NotRunReason::UipiBlocked
+                    );
+                    if recoverable && consecutive_recoverable_errors < 2 {
+                        consecutive_recoverable_errors += 1;
+                        let clean = self.secret_scrubber.scrub(&message);
+                        warn!("Recoverable action error on step {step}: {clean}");
+                        self.update_status(env.as_ref(), |st| {
+                            st.phase = AgentPhase::Observing;
+                            st.last_action = format!("Retrying: {clean}");
+                        });
+                        observed = observe_blocking(&env)
+                            .await
+                            .map_err(|e| self.finish_error(env.as_ref(), e))?;
+                        stuck_hint = Some(format!(
+                            "Your previous action failed: {clean}. Check for completion first and fix the argument (for Chrome/Edge profiles use open_app with --profile-directory=\"<Name>\" or open plain \"chrome\" and click the profile card; for websites inside an active browser use Ctrl+L + type_text). Never bypass a failed target check with a guessed coordinate."
+                        ));
+                        continue;
+                    }
+                    let clean = self.secret_scrubber.scrub(&message);
+                    return Err(self.finish_error(env.as_ref(), clean));
+                }
+                Err(err) => {
+                    let clean = self.secret_scrubber.scrub(&err);
+                    return Err(self.finish_error(env.as_ref(), clean));
+                }
             };
 
+            if let AgentAction::TypeText { text, .. } = &action {
+                self.secret_scrubber.record(text);
+            }
             consecutive_recoverable_errors = 0;
 
             if let Some((x, y)) = ripple_coords {
@@ -655,12 +899,15 @@ impl AgentOrchestrator {
             });
 
             if self.should_abort(env.as_ref()) {
-                self.record_step_with_change(
+                self.record_step_full(
                     env.as_ref(),
                     step,
                     &action,
                     true,
                     target_label.as_deref(),
+                    Some(exec_verification),
+                    target_runtime_id.clone(),
+                    Some(step_started.elapsed().as_millis() as u64),
                 );
                 return Ok(self.finish_aborted(env.as_ref()));
             }
@@ -669,45 +916,84 @@ impl AgentOrchestrator {
                 st.phase = AgentPhase::Observing;
             });
 
-            info!(step, elapsed_ms = step_started.elapsed().as_millis() as u64, "Agent step complete");
+            let step_duration_ms = step_started.elapsed().as_millis() as u64;
+            info!(step, elapsed_ms = step_duration_ms, "Agent step complete");
             step_started = std::time::Instant::now();
-            let mut next_observed = match observe_blocking(&env).await {
+            let initial_after = match observe_blocking(&env).await {
                 Ok(screen) => screen,
                 Err(err) => {
-                    self.record_step_with_change(
+                    self.record_step_full(
                         env.as_ref(),
                         step,
                         &action,
                         true,
                         target_label.as_deref(),
+                        Some(exec_verification),
+                        target_runtime_id.clone(),
+                        Some(step_duration_ms),
                     );
                     return Err(self.finish_error(env.as_ref(), err));
                 }
             };
 
-            // One local resample accommodates a delayed accessibility update.
-            // Never replay the keystrokes or pay for a model call to guess.
-            let mut draft_unverified = false;
-            if draft_value_unchanged(&action, &observed, &next_observed) {
-                if self.should_abort(env.as_ref()) {
-                    return Ok(self.finish_aborted(env.as_ref()));
+            // Bounded deterministic readback polling accommodates delayed accessibility
+            // updates without ever resending keystrokes or pressing Enter.
+            let poll_env = Arc::clone(&env);
+            let poll_stop = Arc::clone(&self.stop_requested);
+            let poll_action = action.clone();
+            let poll_before = observed.clone();
+            let readback = tokio::task::spawn_blocking(move || {
+                ReadbackVerifier::default().poll_with(
+                    &poll_action,
+                    &poll_before,
+                    initial_after,
+                    || poll_stop.load(Ordering::SeqCst) || poll_env.is_aborted(),
+                    || poll_env.observe().ok(),
+                    std::thread::sleep,
+                )
+            })
+            .await
+            .map_err(|e| self.finish_error(env.as_ref(), format!("Readback worker failed: {e}")))?;
+
+            let next_observed = readback.screen.unwrap_or_else(|| observed.clone());
+            let effective_verification = match (exec_verification, readback.status) {
+                (VerificationStatus::Contradicted, _) => VerificationStatus::Contradicted,
+                (VerificationStatus::Verified, VerificationStatus::NotApplicable) => {
+                    VerificationStatus::Verified
                 }
-                next_observed = observe_blocking(&env).await
-                    .map_err(|e| self.finish_error(env.as_ref(), e))?;
-                draft_unverified = draft_value_unchanged(&action, &observed, &next_observed);
-            }
-            self.record_step_with_change(
+                (_, s) => s,
+            };
+            let effective_doubled = exec_doubled || readback.doubled_text;
+            let draft_unverified = matches!(
+                action,
+                AgentAction::TypeText {
+                    press_enter: false,
+                    ..
+                }
+            ) && effective_verification == VerificationStatus::Contradicted;
+
+            let step_changed = next_observed.changed || next_observed.gained_text_focus(&observed);
+            last_action_verification = Some(effective_verification);
+            last_action_doubled = effective_doubled;
+            self.record_step_full(
                 env.as_ref(),
                 step,
                 &action,
-                next_observed.changed || next_observed.gained_text_focus(&observed),
+                step_changed,
                 target_label.as_deref(),
+                Some(effective_verification),
+                target_runtime_id,
+                Some(step_duration_ms),
             );
             if draft_unverified {
                 if self.should_abort(env.as_ref()) {
                     return Ok(self.finish_aborted(env.as_ref()));
                 }
-                let question = "I tried typing, but the focused field still shows its previous value. Check the draft before continuing; I did not retry or press Enter.";
+                let question = if effective_doubled {
+                    "I detected duplicated text in the focused field after typing. Check the draft before continuing; I did not retry or press Enter."
+                } else {
+                    "I tried typing, but the focused field still shows its previous value. Check the draft before continuing; I did not retry or press Enter."
+                };
                 self.record_step(env.as_ref(), step.saturating_add(1), &AgentAction::AskUser { question: question.into() });
                 return Ok(self.update_status(env.as_ref(), |st| {
                     st.phase = AgentPhase::Paused;
@@ -765,6 +1051,7 @@ impl AgentOrchestrator {
         });
         env.on_confirm_request(&req);
 
+        let safety_abort = crate::safety::abort_notify();
         loop {
             if self.should_abort(env) {
                 self.pending_confirm
@@ -778,12 +1065,15 @@ impl AgentOrchestrator {
                 res = &mut rx => {
                     return res.ok();
                 }
-                _ = tokio::time::sleep(Duration::from_millis(CONTROL_POLL_INTERVAL_MS)) => {}
+                _ = safety_abort.notified() => {}
+                _ = self.control_notify.notified() => {}
+                _ = tokio::time::sleep(Duration::from_millis(CONTROL_FALLBACK_POLL_MS)) => {}
             }
         }
     }
 
     async fn wait_if_paused(&self, env: &dyn AgentEnvironment) -> bool {
+        let safety_abort = crate::safety::abort_notify();
         let mut emitted_paused = false;
         while self.paused.load(Ordering::SeqCst) {
             if self.should_abort(env) {
@@ -797,7 +1087,9 @@ impl AgentOrchestrator {
             }
             tokio::select! {
                 _ = self.resume_notify.notified() => {}
-                _ = tokio::time::sleep(Duration::from_millis(CONTROL_POLL_INTERVAL_MS)) => {}
+                _ = safety_abort.notified() => {}
+                _ = self.control_notify.notified() => {}
+                _ = tokio::time::sleep(Duration::from_millis(CONTROL_FALLBACK_POLL_MS)) => {}
             }
         }
         !self.should_abort(env)
@@ -808,18 +1100,24 @@ impl AgentOrchestrator {
     }
 
     fn record_step(&self, env: &dyn AgentEnvironment, step: u32, action: &AgentAction) {
-        self.record_step_with_change(env, step, action, true, None);
+        self.record_step_full(env, step, action, true, None, None, None, None);
     }
 
-    fn record_step_with_change(
+    #[allow(clippy::too_many_arguments)]
+    fn record_step_full(
         &self,
         env: &dyn AgentEnvironment,
         step: u32,
         action: &AgentAction,
         screen_changed: bool,
         target_label: Option<&str>,
+        verification: Option<VerificationStatus>,
+        target_runtime_id: Option<Vec<i32>>,
+        duration_ms: Option<u64>,
     ) {
-        let mut detail = trace_action_detail(action, target_label);
+        let mut detail = self
+            .secret_scrubber
+            .scrub(&trace_action_detail(action, target_label));
         if !screen_changed
             && !matches!(
                 action,
@@ -836,6 +1134,10 @@ impl AgentOrchestrator {
             action_label: action.label().to_string(),
             detail,
             timestamp_ms: now_ms(),
+            verification,
+            target_runtime_id,
+            changed: Some(screen_changed),
+            duration_ms,
         };
         self.history
             .lock()
@@ -870,12 +1172,13 @@ impl AgentOrchestrator {
     }
 
     fn finish_error(&self, env: &dyn AgentEnvironment, err: String) -> String {
+        let clean = self.secret_scrubber.scrub(&err);
         self.update_status(env, |st| {
             st.phase = AgentPhase::Error;
-            st.last_action = err.clone();
-            st.error_message = Some(err.clone());
+            st.last_action = clean.clone();
+            st.error_message = Some(clean.clone());
         });
-        err
+        clean
     }
 }
 
@@ -894,7 +1197,7 @@ async fn execute_blocking(
     action: &AgentAction,
     elements: &[UiElement],
     speed_percent: u8,
-) -> Result<Option<(i32, i32)>, String> {
+) -> Result<crate::agent::ActionOutcome, String> {
     let env = Arc::clone(env);
     let action = action.clone();
     let elements = match &action {
@@ -908,7 +1211,7 @@ async fn execute_blocking(
         if stopped.load(Ordering::SeqCst) || env.is_aborted() || refresh.load(Ordering::SeqCst) {
             return Err(DISPATCH_CANCELLED.into());
         }
-        env.execute(&action, &elements, speed_percent)
+        env.execute_outcome(&action, &elements, speed_percent)
     })
         .await
         .map_err(|e| format!("Execution worker failed: {e}"))?
@@ -1165,6 +1468,22 @@ fn format_action_detail(action: &AgentAction, target_label: Option<&str>) -> Str
     }
 }
 
+fn resolve_target_runtime_id(action: &AgentAction, elements: &[UiElement]) -> Option<Vec<i32>> {
+    match action {
+        AgentAction::ClickElement { id } => elements
+            .iter()
+            .find(|el| el.id == *id)
+            .and_then(|el| el.runtime_id.clone())
+            .filter(|r| !r.is_empty()),
+        AgentAction::TypeText { .. } => elements
+            .iter()
+            .find(|el| el.focused_text_input)
+            .and_then(|el| el.runtime_id.clone())
+            .filter(|r| !r.is_empty()),
+        _ => None,
+    }
+}
+
 fn resolve_target_label(action: &AgentAction, elements: &[UiElement]) -> Option<String> {
     match action {
         AgentAction::ClickElement { id } => elements
@@ -1243,6 +1562,7 @@ mod tests {
     struct MockEnv {
         changed_sequence: Mutex<VecDeque<bool>>,
         draft_values: Mutex<VecDeque<String>>,
+        last_draft: Mutex<Option<String>>,
         dispatched_focus: Mutex<Vec<bool>>,
         executed: Mutex<Vec<AgentAction>>,
         ripples: Mutex<Vec<(i32, i32, Option<String>)>>,
@@ -1262,6 +1582,7 @@ mod tests {
             Self {
                 changed_sequence: Mutex::new(VecDeque::new()),
                 draft_values: Mutex::new(VecDeque::new()),
+                last_draft: Mutex::new(None),
                 dispatched_focus: Mutex::new(Vec::new()),
                 executed: Mutex::new(Vec::new()),
                 ripples: Mutex::new(Vec::new()),
@@ -1311,12 +1632,22 @@ mod tests {
                 jpeg_base64: "fakejpeg".into(),
                 changed,
                 foreground_title: "Test Window".into(),
-                elements: if let Some(value) = self.draft_values.lock().unwrap().pop_front() {
-                    vec![UiElement {
-                        focused_text_input: true, id: 1, role: "edit".into(), name: "Draft".into(),
-                        value: Some(value), bounds: [10, 10, 300, 70],
-                    }]
-                } else { vec![
+                elements: {
+                    let popped = self.draft_values.lock().unwrap().pop_front();
+                    let draft_val = match popped {
+                        Some(v) => {
+                            *self.last_draft.lock().unwrap() = Some(v.clone());
+                            Some(v)
+                        }
+                        None => self.last_draft.lock().unwrap().clone(),
+                    };
+                    if let Some(value) = draft_val {
+                        vec![UiElement {
+                            focused_text_input: true, id: 1, role: "edit".into(), name: "Draft".into(),
+                            value: Some(value), bounds: [10, 10, 300, 70],
+                            ..Default::default()
+                        }]
+                    } else { vec![
                     UiElement {
                         focused_text_input: false,
                         id: 1,
@@ -1324,6 +1655,7 @@ mod tests {
                         name: "Open".into(),
                         value: None,
                         bounds: [10, 10, 50, 50],
+                        ..Default::default()
                     },
                     UiElement {
                         focused_text_input: false,
@@ -1332,8 +1664,10 @@ mod tests {
                         name: "Delete All".into(),
                         value: None,
                         bounds: [100, 10, 200, 50],
+                        ..Default::default()
                     },
-                ] },
+                ] }
+                },
             })
         }
 
@@ -1672,6 +2006,9 @@ mod tests {
             AgentAction::Done {
                 summary: "Recovered".into(),
             },
+            AgentAction::Done {
+                summary: "Recovered after recheck".into(),
+            },
         ]));
         let env = Arc::new(MockEnv::new().with_changed_seq(vec![true, false, false, false]));
 
@@ -1691,11 +2028,12 @@ mod tests {
 
         assert_eq!(result.phase, AgentPhase::Done);
         let hints = provider.seen_hints();
-        assert_eq!(hints.len(), 4);
+        assert_eq!(hints.len(), 5);
         assert!(hints[0].is_none());
         assert!(hints[1].is_none());
         assert!(hints[2].as_deref().unwrap().contains("Stop guessing"));
         assert!(hints[3].as_deref().unwrap().contains("click_element:1"));
+        assert!(hints[4].as_deref().unwrap().contains("Done rejected"));
     }
 
     #[tokio::test]
@@ -2148,7 +2486,138 @@ mod tests {
             .await
             .expect_err("repeated duplicate submission should stop with error");
 
-        assert!(err.contains("duplicating the same text submission"));
+        assert!(err.contains("duplicating a repeated text submission"));
         assert_eq!(env.executed.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn allow_task_is_scoped_to_risk_class() {
+        struct MultiRiskEnv {
+            inner: MockEnv,
+        }
+        impl AgentEnvironment for MultiRiskEnv {
+            fn observe(&self) -> Result<ObservedScreen, String> {
+                self.inner.observe()
+            }
+            fn execute(&self, action: &AgentAction, elements: &[UiElement], speed: u8) -> Result<Option<(i32, i32)>, String> {
+                self.inner.execute(action, elements, speed)
+            }
+            fn check_risk(&self, _: &AgentAction, _: Option<&str>) -> Option<String> {
+                unreachable!()
+            }
+            fn check_risk_class(&self, action: &AgentAction, _: Option<&str>) -> Option<(RiskClass, String)> {
+                match action {
+                    AgentAction::ClickElement { id: 1 } => Some((RiskClass::Delete, "Delete action".into())),
+                    AgentAction::ClickElement { id: 2 } => Some((RiskClass::Send, "Send action".into())),
+                    _ => None,
+                }
+            }
+            fn is_aborted(&self) -> bool { self.inner.is_aborted() }
+            fn abort_reason(&self) -> Option<String> { self.inner.abort_reason() }
+            fn set_active(&self, active: bool) { self.inner.set_active(active) }
+            fn on_status(&self, st: &AgentStatus) { self.inner.on_status(st) }
+            fn on_step(&self, s: &StepRecord) { self.inner.on_step(s) }
+            fn on_confirm_request(&self, req: &ConfirmRequest) { self.inner.on_confirm_request(req) }
+            fn on_ripple(&self, x: i32, y: i32, label: Option<&str>) { self.inner.on_ripple(x, y, label) }
+        }
+
+        let orch = Arc::new(AgentOrchestrator::new());
+        let env = Arc::new(MultiRiskEnv { inner: MockEnv::new() });
+        let provider = Arc::new(MockProvider::new(vec![
+            AgentAction::ClickElement { id: 1 }, // Delete -> AllowTask
+            AgentAction::ClickElement { id: 1 }, // Delete -> auto-allowed
+            AgentAction::ClickElement { id: 2 }, // Send -> MUST prompt again!
+            AgentAction::Done { summary: "Finished".into() },
+        ]));
+
+        let orch_r = orch.clone();
+        let env_r = env.clone();
+        let responder = tokio::spawn(async move {
+            let mut seen = 0usize;
+            for decision in [ConfirmDecision::AllowTask, ConfirmDecision::AllowOnce] {
+                loop {
+                    let req = env_r.inner.confirm_requests.lock().unwrap().get(seen).cloned();
+                    if let Some(req) = req {
+                        orch_r.respond_confirmation(&req.request_id, decision).unwrap();
+                        seen += 1;
+                        break;
+                    }
+                    tokio::select! {
+                        _ = env_r.inner.confirm_notify.notified() => {}
+                        _ = tokio::time::sleep(Duration::from_millis(10)) => {}
+                    }
+                }
+            }
+        });
+
+        let status = orch
+            .run_task("multi risk".into(), provider, env.clone(), "mock".into(), "mock".into(), true, 70, 5)
+            .await
+            .unwrap();
+        responder.await.unwrap();
+        assert_eq!(status.phase, AgentPhase::Done);
+        assert_eq!(env.inner.confirm_requests.lock().unwrap().len(), 2);
+        assert_eq!(env.inner.executed.lock().unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn hard_denied_action_is_refused_even_when_confirm_high_risk_is_false() {
+        let orch = AgentOrchestrator::new();
+        let env = Arc::new(MockEnv::new());
+        let provider = Arc::new(MockProvider::new(vec![AgentAction::TypeText {
+            text: "d^i^s^k^p^a^r^t".into(),
+            press_enter: true,
+        }]));
+        let err = orch
+            .run_task("clean".into(), provider, env.clone(), "mock".into(), "mock".into(), false, 70, 5)
+            .await
+            .expect_err("hard-denied obfuscated command must be refused");
+        assert!(err.to_ascii_lowercase().contains("hard-denied"));
+        assert!(env.executed.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn done_gate_rejects_premature_done_once_and_delivers_steering_note() {
+        struct SteeringProvider {
+            orch: Arc<AgentOrchestrator>,
+            step: Mutex<usize>,
+            hints: Mutex<Vec<Option<String>>>,
+        }
+        impl VisionProvider for SteeringProvider {
+            fn next_action<'a>(&'a self, req: &'a ModelRequest<'a>) -> BoxFuture<'a, Result<AgentAction, String>> {
+                self.hints.lock().unwrap().push(req.stuck_hint.map(str::to_string));
+                let mut s = self.step.lock().unwrap();
+                *s += 1;
+                let action = if *s == 1 {
+                    self.orch.enqueue_steering("Focus the main window first.".into());
+                    AgentAction::Done { summary: "Unable to complete the task.".into() }
+                } else {
+                    AgentAction::Done { summary: "Reported honestly after recheck.".into() }
+                };
+                Box::pin(async move { Ok(action) })
+            }
+            fn test_connection<'a>(&'a self) -> BoxFuture<'a, Result<String, String>> {
+                Box::pin(async { Ok("ok".into()) })
+            }
+        }
+
+        let orch = Arc::new(AgentOrchestrator::new());
+        let env = Arc::new(MockEnv::new());
+        let provider = Arc::new(SteeringProvider {
+            orch: orch.clone(),
+            step: Mutex::new(0),
+            hints: Mutex::new(Vec::new()),
+        });
+        let status = orch
+            .run_task("Do work".into(), provider.clone(), env, "mock".into(), "mock".into(), false, 70, 5)
+            .await
+            .unwrap();
+        assert_eq!(status.phase, AgentPhase::Done);
+        let hints = provider.hints.lock().unwrap().clone();
+        assert_eq!(hints.len(), 2);
+        assert!(hints[0].is_none());
+        let second = hints[1].as_deref().unwrap_or("");
+        assert!(second.contains("Focus the main window first."));
+        assert!(second.contains("Done rejected"));
     }
 }

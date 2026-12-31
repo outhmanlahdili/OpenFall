@@ -1,6 +1,156 @@
 #[cfg(windows)]
 mod win32;
 
+/// Unique marker stamped into `SendInput` `dwExtraInfo` on every event injected
+/// by OpenFall so low-level hooks can tell OpenFall input apart from third-party
+/// injected input or human takeover.
+pub const OPENFALL_EVENT_TAG: usize = 0x4F46_414C;
+
+/// Adaptive inter-cluster typing delay for RichEdit / Document / long drafts.
+pub const TYPE_GAP_MS: u64 = 15;
+pub const DEFAULT_TYPE_CHUNK_CLUSTERS: usize = 8;
+pub const LONG_DRAFT_PACING_THRESHOLD: usize = 40;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TypePacing {
+    pub gap_ms: u64,
+    pub chunk_size: usize,
+}
+
+impl Default for TypePacing {
+    fn default() -> Self {
+        Self {
+            gap_ms: 0,
+            chunk_size: DEFAULT_TYPE_CHUNK_CLUSTERS,
+        }
+    }
+}
+
+impl TypePacing {
+    /// Chooses adaptive pacing: `15ms` gap for `Document`/RichEdit targets or
+    /// drafts longer than 40 clusters, with chunks capped at `<= 8` clusters.
+    pub fn for_target(is_rich_or_document: bool, cluster_count: usize) -> Self {
+        let gap_ms = if is_rich_or_document || cluster_count > LONG_DRAFT_PACING_THRESHOLD {
+            TYPE_GAP_MS
+        } else {
+            0
+        };
+        Self {
+            gap_ms,
+            chunk_size: DEFAULT_TYPE_CHUNK_CLUSTERS,
+        }
+    }
+
+    pub fn normalized(self) -> Self {
+        Self {
+            gap_ms: self.gap_ms,
+            chunk_size: self.chunk_size.clamp(1, DEFAULT_TYPE_CHUNK_CLUSTERS),
+        }
+    }
+}
+
+/// Returns `true` when any user modifier key (Ctrl/Alt/Shift/Win) is currently pressed.
+pub fn is_user_modifier_held() -> bool {
+    #[cfg(windows)]
+    {
+        win32::is_user_modifier_held()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Returns `true` if `text` contains a line break that could accidentally submit
+/// single-line chat composers when `press_enter` is `false`.
+pub fn has_embedded_newline(text: &str) -> bool {
+    text.contains('\n') || text.contains('\r')
+}
+
+/// Formats a clear diagnostic error when `SendInput` injects fewer events than requested.
+pub fn send_input_uipi_error(sent: u32, expected: usize, last_error: u32) -> String {
+    if sent == 0 || last_error == 5 {
+        format!(
+            "SendInput injected {sent}/{expected} events: blocked by UIPI / elevation mismatch (Win32 error {last_error}). Focus a non-elevated window or run OpenFall at matching elevation."
+        )
+    } else {
+        format!(
+            "SendInput injected {sent}/{expected} events (partial delivery, possible UIPI / elevation mismatch, Win32 error {last_error})."
+        )
+    }
+}
+
+/// Verifies that the current foreground window matches the observed `WindowIdentity`.
+pub fn check_foreground_identity(expected: &crate::uia::WindowIdentity) -> Result<(), String> {
+    let current = crate::uia::current_window_identity();
+    if current != *expected {
+        return Err(format!(
+            "Foreground window changed during input (expected hwnd={} pid={}, got hwnd={} pid={}).",
+            expected.hwnd, expected.pid, current.hwnd, current.pid
+        ));
+    }
+    Ok(())
+}
+
+/// Types `text` as grapheme-atomic clusters with adaptive pacing, chunking (`<= 8`
+/// clusters per chunk), modifier checks, foreground-identity verification, and
+/// abort checks between chunks.
+pub fn type_text_paced(
+    text: &str,
+    pacing: TypePacing,
+    expected_window: Option<&crate::uia::WindowIdentity>,
+    should_abort: impl Fn() -> bool,
+) -> Result<(), String> {
+    if text.is_empty() {
+        return Ok(());
+    }
+    let pacing = pacing.normalized();
+    let clusters = plan_type_text_clusters(text);
+    if clusters.is_empty() {
+        return Ok(());
+    }
+
+    let check_guards = || -> Result<(), String> {
+        if should_abort() {
+            return Err("Typing aborted before completion.".into());
+        }
+        if is_user_modifier_held() {
+            return Err("User modifier key is held; typing aborted to prevent unintended shortcuts.".into());
+        }
+        if let Some(expected) = expected_window {
+            check_foreground_identity(expected)?;
+        }
+        Ok(())
+    };
+
+    check_guards()?;
+
+    let mut sent_clusters = 0usize;
+    for chunk in clusters.chunks(pacing.chunk_size) {
+        check_guards()?;
+        for cluster in chunk {
+            if should_abort() {
+                return Err("Typing aborted before completion.".into());
+            }
+            if pacing.gap_ms > 0 && sent_clusters > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(pacing.gap_ms));
+                check_guards()?;
+            }
+            #[cfg(windows)]
+            {
+                win32::send_text_cluster(cluster)?;
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = cluster;
+                return Err("Input automation is only supported on Windows".into());
+            }
+            sent_clusters += 1;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(windows)]
 pub(crate) use win32::click_at_cursor;
 #[cfg(not(windows))]
@@ -233,6 +383,103 @@ impl TextKeyEvent {
             Self::UnicodeUnits(_, len) => len * 2,
         }
     }
+}
+
+fn is_regional_indicator(ch: char) -> bool {
+    matches!(ch as u32, 0x1F1E6..=0x1F1FF)
+}
+
+fn is_skin_tone_modifier(ch: char) -> bool {
+    matches!(ch as u32, 0x1F3FB..=0x1F3FF)
+}
+
+fn is_combining_or_extend(ch: char) -> bool {
+    let cp = ch as u32;
+    matches!(
+        cp,
+        0x0300..=0x036F   // Combining Diacritical Marks
+            | 0x0483..=0x0489 // Cyrillic combining
+            | 0x0591..=0x05BD // Hebrew marks
+            | 0x05BF
+            | 0x05C1..=0x05C2
+            | 0x05C4..=0x05C5
+            | 0x05C7
+            | 0x0610..=0x061A // Arabic marks
+            | 0x064B..=0x065F
+            | 0x0670
+            | 0x06D6..=0x06DC
+            | 0x06DF..=0x06E4
+            | 0x06E7..=0x06E8
+            | 0x06EA..=0x06ED
+            | 0x0711
+            | 0x0730..=0x074A // Syriac
+            | 0x07A6..=0x07B0 // Thaana
+            | 0x0900..=0x0903 // Devanagari
+            | 0x093A..=0x094F
+            | 0x0951..=0x0957
+            | 0x0962..=0x0963
+            | 0x0E31 | 0x0E34..=0x0E3A | 0x0E47..=0x0E4E // Thai
+            | 0x1AB0..=0x1AFF // Combining Diacritical Marks Extended
+            | 0x1DC0..=0x1DFF // Combining Diacritical Marks Supplement
+            | 0x20D0..=0x20FF // Combining Diacritical Marks for Symbols (incl. 20E3 keycap)
+            | 0xFE00..=0xFE0F // Variation Selectors (incl. VS16 U+FE0F)
+            | 0xFE20..=0xFE2F // Combining Half Marks
+            | 0x1F3FB..=0x1F3FF // Emoji Fitzpatrick skin tone modifiers
+            | 0xE0020..=0xE007F // Emoji tag sequences (e.g. subdivisions)
+            | 0xE0100..=0xE01EF // Variation Selectors Supplement
+    )
+}
+
+/// Splits `text` into grapheme-cluster-atomic strings so surrogate pairs, ZWJ
+/// emoji sequences, paired regional-indicator flags, keycaps, CRLF pairs, and
+/// combining marks are never split across `SendInput` calls.
+pub fn plan_type_text_clusters(text: &str) -> Vec<String> {
+    let mut clusters = Vec::new();
+    let mut chars = text.chars().peekable();
+    while let Some(first) = chars.next() {
+        let mut cluster = String::new();
+        cluster.push(first);
+
+        if first == '\r' {
+            if chars.peek() == Some(&'\n') {
+                cluster.push(chars.next().unwrap());
+            }
+            clusters.push(cluster);
+            continue;
+        }
+
+        if is_regional_indicator(first) {
+            if let Some(&next) = chars.peek() {
+                if is_regional_indicator(next) {
+                    cluster.push(chars.next().unwrap());
+                }
+            }
+            clusters.push(cluster);
+            continue;
+        }
+
+        // Consume trailing combining marks, variation selectors, skin tones, and ZWJ chains.
+        loop {
+            match chars.peek().copied() {
+                Some('\u{200D}') => {
+                    cluster.push(chars.next().unwrap());
+                    // Join the following base character of the ZWJ sequence (if present).
+                    if let Some(joined) = chars.next() {
+                        cluster.push(joined);
+                    } else {
+                        break;
+                    }
+                }
+                Some(next) if is_combining_or_extend(next) || is_skin_tone_modifier(next) => {
+                    cluster.push(chars.next().unwrap());
+                }
+                _ => break,
+            }
+        }
+
+        clusters.push(cluster);
+    }
+    clusters
 }
 
 /// Plans keyboard events for `type_text`, normalizing CRLF/CR/LF to `VK_RETURN`,
@@ -920,5 +1167,47 @@ mod tests {
         assert!(!is_window_eligible_for_maximize(200, 100, false, true, false, false, false));
         assert!(!is_window_eligible_for_maximize(200, 100, false, true, true, true, false));
         assert!(!is_window_eligible_for_maximize(200, 100, false, true, true, false, true));
+    }
+
+    #[test]
+    fn plans_grapheme_atomic_clusters_for_emoji_flags_zwj_and_combining() {
+        // Basic ASCII + CRLF + surrogate pair emoji
+        assert_eq!(plan_type_text_clusters("a\r\nb😀"), vec!["a", "\r\n", "b", "😀"]);
+        // ZWJ family sequence stays one atomic cluster
+        assert_eq!(plan_type_text_clusters("👨‍👩‍👧‍👦!"), vec!["👨‍👩‍👧‍👦", "!"]);
+        // Skin tone modifier stays attached
+        assert_eq!(plan_type_text_clusters("👍🏽ok"), vec!["👍🏽", "o", "k"]);
+        // Paired regional indicator flags split cleanly into pairs
+        assert_eq!(plan_type_text_clusters("🇺🇸🇫🇷"), vec!["🇺🇸", "🇫🇷"]);
+        // Combining acute accent stays attached to base character
+        assert_eq!(plan_type_text_clusters("e\u{0301}x"), vec!["e\u{0301}", "x"]);
+        // Arabic diacritic stays attached
+        assert_eq!(plan_type_text_clusters("م\u{064E}ر"), vec!["م\u{064E}", "ر"]);
+        // Keycap sequence with VS16 + combining enclosing keycap
+        assert_eq!(plan_type_text_clusters("1\u{FE0F}\u{20E3}a"), vec!["1\u{FE0F}\u{20E3}", "a"]);
+    }
+
+    #[test]
+    fn pacing_adapts_to_rich_targets_and_long_drafts() {
+        assert_eq!(TypePacing::for_target(false, 10), TypePacing { gap_ms: 0, chunk_size: 8 });
+        assert_eq!(TypePacing::for_target(true, 10), TypePacing { gap_ms: 15, chunk_size: 8 });
+        assert_eq!(TypePacing::for_target(false, 41), TypePacing { gap_ms: 15, chunk_size: 8 });
+        assert_eq!(TypePacing { gap_ms: 15, chunk_size: 99 }.normalized().chunk_size, 8);
+        assert_eq!(TypePacing { gap_ms: 15, chunk_size: 0 }.normalized().chunk_size, 1);
+    }
+
+    #[test]
+    fn uipi_error_message_mentions_uipi_and_elevation() {
+        let zero = send_input_uipi_error(0, 2, 5);
+        assert!(zero.contains("UIPI") && zero.contains("elevation"));
+        let partial = send_input_uipi_error(1, 4, 0);
+        assert!(partial.contains("UIPI") && partial.contains("elevation"));
+    }
+
+    #[test]
+    fn detects_embedded_newlines_for_single_line_guard() {
+        assert!(!has_embedded_newline("hello world"));
+        assert!(has_embedded_newline("hello\nworld"));
+        assert!(has_embedded_newline("hello\rworld"));
     }
 }

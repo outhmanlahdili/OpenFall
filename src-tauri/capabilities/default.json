@@ -1,16 +1,10 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Default OpenFall window permissions",
-  "windows": ["pill", "overlay", "settings"],
+  "description": "Minimal shared OpenFall event listener capability (excludes overlay)",
+  "windows": ["pill", "settings"],
   "permissions": [
-    "core:default",
-    "core:event:default",
-    "core:window:allow-start-dragging",
-    "core:window:allow-set-ignore-cursor-events",
-    "core:window:allow-set-content-protected",
-    "core:window:allow-show",
-    "core:window:allow-hide",
-    "global-shortcut:default"
+    "core:event:allow-listen",
+    "core:event:allow-unlisten"
   ]
 }

@@ -1,5 +1,5 @@
 use crate::agent::{AgentAction, ObservedScreen};
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 const DEFAULT_HISTORY_CAP: usize = 12;
 const VISITED_PAGES_CAP: usize = 24;
@@ -10,6 +10,7 @@ const SETTINGS_STEP_LIMIT: usize = 8;
 const UNRELATED_NAV_WARN: usize = 3;
 const UNRELATED_NAV_LIMIT: usize = 6;
 const REVISITED_NAV_WARN: usize = 2;
+const DEAD_ACTION_THRESHOLD: usize = 2;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Page {
@@ -114,7 +115,9 @@ pub struct LoopDetector {
     unrelated_navs: usize,
     revisited_navs: usize,
     launched_targets: Vec<(String, u32)>,
-    submitted_texts: BTreeSet<(String, String)>,
+    submitted_texts: BTreeSet<(String, Option<Vec<i32>>, String)>,
+    dead_actions: BTreeMap<String, usize>,
+    last_page: Option<Page>,
 }
 
 impl Default for LoopDetector {
@@ -139,6 +142,8 @@ impl LoopDetector {
             revisited_navs: 0,
             launched_targets: Vec::new(),
             submitted_texts: BTreeSet::new(),
+            dead_actions: BTreeMap::new(),
+            last_page: None,
             history: VecDeque::with_capacity(cap.max(REPEAT_THRESHOLD)),
             cap: cap.max(REPEAT_THRESHOLD),
         }
@@ -155,6 +160,8 @@ impl LoopDetector {
         self.revisited_navs = 0;
         self.launched_targets.clear();
         self.submitted_texts.clear();
+        self.dead_actions.clear();
+        self.last_page = None;
     }
 
     pub fn len(&self) -> usize {
@@ -203,20 +210,83 @@ impl LoopDetector {
     }
 
     pub fn would_duplicate_submission(&self, action: &AgentAction, foreground_title: &str) -> bool {
+        self.would_duplicate_submission_in_field(action, foreground_title, None)
+    }
+
+    /// Checks whether `action` would repeat an identical text submission in the
+    /// same window and field (`runtime_id`). Distinct non-empty `runtime_id`s in
+    /// the same window are tracked independently so filling a second input field
+    /// is never falsely blocked.
+    pub fn would_duplicate_submission_in_field(
+        &self,
+        action: &AgentAction,
+        foreground_title: &str,
+        runtime_id: Option<&[i32]>,
+    ) -> bool {
         match action {
             AgentAction::TypeText { text, .. } => {
                 let normalized = text.trim();
                 if normalized.is_empty() {
                     return false;
                 }
+                let rid = runtime_id
+                    .filter(|r| !r.is_empty())
+                    .map(|r| r.to_vec());
                 let key = (
                     foreground_title.trim().to_ascii_lowercase(),
+                    rid,
                     normalized.to_string(),
                 );
                 self.submitted_texts.contains(&key)
             }
             _ => false,
         }
+    }
+
+    /// Returns `true` after an action signature fails to produce progress on
+    /// `DEAD_ACTION_THRESHOLD` (2) consecutive attempts on the current view.
+    pub fn is_dead_action(&self, action: &AgentAction) -> bool {
+        if matches!(action, AgentAction::Wait { .. }) {
+            return false;
+        }
+        let sig = action_bucket_signature(action);
+        self.dead_actions
+            .get(&sig)
+            .is_some_and(|&count| count >= DEAD_ACTION_THRESHOLD)
+    }
+
+    /// Returns a tailored recovery hint explaining why an action is blocked as dead.
+    pub fn why_text(&self, action: &AgentAction) -> Option<String> {
+        let sig = action_bucket_signature(action);
+        let count = self.dead_actions.get(&sig).copied().unwrap_or(0);
+        if count < DEAD_ACTION_THRESHOLD {
+            return None;
+        }
+        let label = if matches!(action, AgentAction::TypeText { .. }) {
+            action.label().to_string()
+        } else {
+            sig
+        };
+        let advice = match action {
+            AgentAction::ClickElement { .. } => {
+                "That element did not respond twice. Try a different control, scroll it into view, use keyboard navigation (Tab/Enter), or verify focus."
+            }
+            AgentAction::ClickXy { .. }
+            | AgentAction::DoubleClickXy { .. }
+            | AgentAction::RightClickXy { .. } => {
+                "That coordinate region produced no progress twice. Use a numbered UI element ID, direct navigation (open_app/open_url), or ask_user/fail."
+            }
+            AgentAction::TypeText { .. } => {
+                "Typing produced no confirmed progress twice. Check that the intended field is focused and writable before retrying."
+            }
+            AgentAction::Scroll { .. } => {
+                "Scrolling that direction produced no change twice. You may be at the end of the pane or need to focus the scrollable region first."
+            }
+            _ => {
+                "That action produced no progress twice. Choose a different strategy or call ask_user/fail."
+            }
+        };
+        Some(format!("Action '{label}' marked dead after {count} no-progress attempts. {advice}"))
     }
 
     pub(super) fn stall_reason(&self) -> Option<&'static str> {
@@ -238,13 +308,16 @@ impl LoopDetector {
         before: &ObservedScreen,
         after: &ObservedScreen,
     ) -> Option<String> {
+        let before_page = match self.last_page.take() {
+            Some(cached) if cached.title == before.foreground_title => cached,
+            _ => Page::from_screen(before),
+        };
         if self.pages.is_empty() {
-            let initial = Page::from_screen(before);
-            self.pages.push_back(initial.clone());
-            self.visited_pages.push_back(initial);
+            self.pages.push_back(before_page.clone());
+            self.visited_pages.push_back(before_page.clone());
         }
 
-        // Record launches and exact text entries so duplicate submissions/launches are blocked.
+        // Record launches and exact text entries scoped by (window, runtime_id, text).
         match action {
             AgentAction::OpenApp { name } => {
                 let key = canonical_app_launch_key(name);
@@ -263,8 +336,15 @@ impl LoopDetector {
                 }
             }
             AgentAction::TypeText { text, .. } if !text.trim().is_empty() => {
+                let rid = before
+                    .elements
+                    .iter()
+                    .find(|e| e.focused_text_input)
+                    .and_then(|e| e.runtime_id.clone())
+                    .filter(|r| !r.is_empty());
                 self.submitted_texts.insert((
                     before.foreground_title.trim().to_ascii_lowercase(),
+                    rid,
                     text.trim().to_string(),
                 ));
             }
@@ -272,7 +352,6 @@ impl LoopDetector {
         }
 
         let page = Page::from_screen(after);
-        let before_page = Page::from_screen(before);
         if !self.visited_pages.iter().any(|old| old.resembles(&before_page)) {
             if self.visited_pages.len() >= VISITED_PAGES_CAP {
                 self.visited_pages.pop_front();
@@ -338,7 +417,15 @@ impl LoopDetector {
             if self.visited_pages.len() >= VISITED_PAGES_CAP {
                 self.visited_pages.pop_front();
             }
-            self.visited_pages.push_back(page);
+            self.visited_pages.push_back(page.clone());
+        }
+        self.last_page = Some(page);
+
+        let sig = action_bucket_signature(action);
+        if progress {
+            self.dead_actions.clear();
+        } else if !matches!(action, AgentAction::Wait { .. }) {
+            *self.dead_actions.entry(sig).or_insert(0) += 1;
         }
 
         if settings && !progress {
@@ -397,6 +484,7 @@ impl LoopDetector {
         } else {
             self.stalled_clicks >= 3
         };
+        let why = self.why_text(action);
         if self.revisited_navs >= REVISITED_NAV_WARN
             || self.unrelated_navs >= UNRELATED_NAV_WARN
             || click_warn
@@ -407,9 +495,20 @@ impl LoopDetector {
             } else {
                 "No progress toward the target confirmed. Stop guessing clicks. Compare the page heading with the goal. If satisfied return done. Otherwise use Settings search, Ctrl+F where supported, Tab or scroll in the relevant pane. If unsure ask_user or fail."
             };
-            return Some(match hint {
+            let mut combined = match hint {
                 Some(h) => format!("{h} {recovery}"),
                 None => recovery.into(),
+            };
+            if let Some(why) = why {
+                combined.push(' ');
+                combined.push_str(&why);
+            }
+            return Some(combined);
+        }
+        if let Some(why) = why {
+            return Some(match hint {
+                Some(h) => format!("{h} {why}"),
+                None => why,
             });
         }
         hint
@@ -509,6 +608,7 @@ mod tests {
                 focused_text_input: false,
                 id, name: label.into(), role: "hyperlink".into(), value: None,
                 bounds: [10, 10, 200, 50],
+                ..Default::default()
             }],
         };
         let mut before = screen(1, "Home");
@@ -635,6 +735,7 @@ mod tests {
                 name: name.into(),
                 value: None,
                 bounds: [200, 100, 400, 150],
+                ..Default::default()
             }],
         };
 
@@ -683,6 +784,7 @@ mod tests {
                 name: "Message input".into(),
                 value: None,
                 bounds: [350, 893, 795, 933],
+                ..Default::default()
             }],
         };
         let before = chat.clone();
@@ -710,6 +812,7 @@ mod tests {
                 name: "Sound".into(),
                 value: None,
                 bounds: [200, 100, 400, 150],
+                ..Default::default()
             }],
         };
         let xy1 = AgentAction::ClickXy { x: 100, y: 100 };
@@ -738,6 +841,7 @@ mod tests {
                 name: "Home".into(),
                 value: None,
                 bounds: [200, 100, 400, 150],
+                ..Default::default()
             }],
         };
         let goal = "open bluetooth in settings";
@@ -751,6 +855,7 @@ mod tests {
                     name: label.into(),
                     value: None,
                     bounds: [200, 100, 400, 150],
+                    ..Default::default()
                 }],
                 ..current.clone()
             };
@@ -773,6 +878,7 @@ mod tests {
                     name: format!("Tab {i}"),
                     value: None,
                     bounds: [i * 80, 10, i * 80 + 60, 40],
+                    ..Default::default()
                 });
             }
             if let Some(name) = extra {
@@ -783,6 +889,7 @@ mod tests {
                     name: name.into(),
                     value: None,
                     bounds: [400, 100, 520, 140],
+                    ..Default::default()
                 });
             }
             ObservedScreen {
@@ -827,6 +934,7 @@ mod tests {
                     name: "Rectangle".into(),
                     value: None,
                     bounds: [500, 140, 520, 165],
+                    ..Default::default()
                 },
                 crate::uia::UiElement {
                     focused_text_input: false,
@@ -835,6 +943,7 @@ mod tests {
                     name: "Triangle".into(),
                     value: None,
                     bounds: [525, 140, 545, 165],
+                    ..Default::default()
                 },
             ],
         };
@@ -893,6 +1002,7 @@ mod tests {
                 name: "Brush".into(),
                 value: None,
                 bounds: [400, 120, 440, 160],
+                ..Default::default()
             }],
         };
         detector.observe_transition(
@@ -983,5 +1093,75 @@ mod tests {
             &after,
         );
         assert_eq!(detector.stalled_clicks, 0);
+    }
+
+    #[test]
+    fn duplicate_submission_is_scoped_by_runtime_id_per_field() {
+        let mut detector = LoopDetector::new();
+        let make_field_screen = |rid: Vec<i32>| ObservedScreen {
+            width: 1920,
+            height: 1080,
+            jpeg_base64: String::new(),
+            changed: true,
+            foreground_title: "Compose - Mail".into(),
+            elements: vec![crate::uia::UiElement {
+                focused_text_input: true,
+                id: 1,
+                role: "edit".into(),
+                name: "Input".into(),
+                value: None,
+                bounds: [100, 100, 500, 140],
+                runtime_id: Some(rid),
+                ..Default::default()
+            }],
+        };
+
+        let field_a = make_field_screen(vec![42, 1]);
+        let field_b = make_field_screen(vec![42, 2]);
+        let type_hi = AgentAction::TypeText { text: "hello".into(), press_enter: false };
+
+        detector.observe_transition(&type_hi, "fill two fields", &field_a, &field_a);
+        assert!(detector.would_duplicate_submission_in_field(&type_hi, "Compose - Mail", Some(&[42, 1])));
+        assert!(!detector.would_duplicate_submission_in_field(&type_hi, "Compose - Mail", Some(&[42, 2])));
+        // Unknown runtime_id stays distinct from a known field runtime_id
+        assert!(!detector.would_duplicate_submission_in_field(&type_hi, "Compose - Mail", None));
+        let _ = field_b;
+    }
+
+    #[test]
+    fn dead_actions_track_two_no_progress_attempts_with_tailored_why_text() {
+        let mut detector = LoopDetector::new();
+        let screen = ObservedScreen {
+            width: 1920,
+            height: 1080,
+            jpeg_base64: String::new(),
+            changed: false,
+            foreground_title: "App".into(),
+            elements: vec![crate::uia::UiElement {
+                id: 5,
+                role: "button".into(),
+                name: "Stubborn".into(),
+                bounds: [100, 100, 200, 140],
+                ..Default::default()
+            }],
+        };
+        let click = AgentAction::ClickElement { id: 5 };
+        detector.observe_transition(&click, "click stubborn", &screen, &screen);
+        assert!(!detector.is_dead_action(&click));
+        assert!(detector.why_text(&click).is_none());
+
+        let hint = detector
+            .observe_transition(&click, "click stubborn", &screen, &screen)
+            .expect("second no-progress attempt should produce why_text");
+        assert!(detector.is_dead_action(&click));
+        assert!(hint.contains("marked dead"));
+        assert!(detector.why_text(&click).unwrap().contains("did not respond twice"));
+
+        // Progress clears dead actions
+        let mut progressed = screen.clone();
+        progressed.foreground_title = "New Dialog".into();
+        progressed.changed = true;
+        detector.observe_transition(&AgentAction::ClickElement { id: 6 }, "open dialog", &screen, &progressed);
+        assert!(!detector.is_dead_action(&click));
     }
 }

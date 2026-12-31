@@ -3,15 +3,20 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use tracing::warn;
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+pub const CURRENT_SETTINGS_SCHEMA_VERSION: u32 = 1;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
+    pub schema_version: u32,
     pub active_provider_id: String,
     pub active_model: String,
+    pub fallback_provider_id: Option<String>,
     pub stt_provider_id: String,
     pub custom_base_url: Option<String>,
     pub confirm_high_risk: bool,
@@ -22,11 +27,22 @@ pub struct AppSettings {
     pub blocked_window_keywords: Vec<String>,
 }
 
+impl AppSettings {
+    /// Clamps numeric settings to safe operational bounds on load and save.
+    pub fn clamp_numeric_fields(&mut self) {
+        self.mouse_speed_percent = self.mouse_speed_percent.clamp(10, 100);
+        self.double_esc_window_ms = self.double_esc_window_ms.clamp(200, 2000);
+        self.max_steps = self.max_steps.clamp(1, 200);
+    }
+}
+
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
+            schema_version: CURRENT_SETTINGS_SCHEMA_VERSION,
             active_provider_id: "gemini-live".into(),
             active_model: "gemini-live-1".into(),
+            fallback_provider_id: None,
             stt_provider_id: "groq-whisper".into(),
             custom_base_url: None,
             confirm_high_risk: true,
@@ -42,6 +58,7 @@ impl Default for AppSettings {
 #[derive(Debug, Clone)]
 pub struct SettingsStore {
     path: PathBuf,
+    corrupt_backup_warning: Arc<Mutex<Option<String>>>,
 }
 
 impl SettingsStore {
@@ -50,18 +67,44 @@ impl SettingsStore {
             .ok_or_else(|| "Unable to resolve OS config directory".to_string())?;
         Ok(Self {
             path: base_dir.join("OpenFall").join("settings.json"),
+            corrupt_backup_warning: Arc::new(Mutex::new(None)),
         })
     }
 
     pub fn with_path(path: PathBuf) -> Self {
-        Self { path }
+        Self {
+            path,
+            corrupt_backup_warning: Arc::new(Mutex::new(None)),
+        }
     }
 
     pub fn path(&self) -> &Path {
         &self.path
     }
 
+    /// Returns a startup warning if the last `load()` encountered a corrupt
+    /// `settings.json`, backed it up to `settings.json.bak`, and reset
+    /// `blocked_window_keywords` to defaults.
+    pub fn last_corrupt_backup_warning(&self) -> Option<String> {
+        self.corrupt_backup_warning
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+    }
+
+    fn backup_path(&self) -> PathBuf {
+        let file_name = self
+            .path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("settings.json");
+        self.path.with_file_name(format!("{file_name}.bak"))
+    }
+
     pub fn load(&self) -> AppSettings {
+        if let Ok(mut w) = self.corrupt_backup_warning.lock() {
+            *w = None;
+        }
         if !self.path.exists() {
             return AppSettings::default();
         }
@@ -69,9 +112,26 @@ impl SettingsStore {
         match fs::read_to_string(&self.path) {
             Ok(raw) => match serde_json::from_str::<AppSettings>(raw.trim_start_matches('\u{feff}'))
             {
-                Ok(settings) => settings,
+                Ok(mut settings) => {
+                    settings.clamp_numeric_fields();
+                    settings
+                }
                 Err(err) => {
-                    warn!("Failed to parse settings JSON at {:?}: {err}; using defaults", self.path);
+                    let bak_path = self.backup_path();
+                    let backup_note = match fs::copy(&self.path, &bak_path) {
+                        Ok(_) => format!("Backed up corrupt file to {:?}.", bak_path),
+                        Err(copy_err) => {
+                            format!("Could not create backup {:?}: {copy_err}.", bak_path)
+                        }
+                    };
+                    let warning = format!(
+                        "Settings file {:?} was corrupt ({err}); blocked_window_keywords was reset to defaults. {backup_note}",
+                        self.path
+                    );
+                    warn!("{warning}");
+                    if let Ok(mut w) = self.corrupt_backup_warning.lock() {
+                        *w = Some(warning);
+                    }
                     AppSettings::default()
                 }
             },
@@ -83,6 +143,9 @@ impl SettingsStore {
     }
 
     pub fn save(&self, settings: &AppSettings) -> Result<(), String> {
+        let mut normalized = settings.clone();
+        normalized.clamp_numeric_fields();
+
         if let Some(parent) = self.path.parent() {
             if !parent.as_os_str().is_empty() {
                 fs::create_dir_all(parent).map_err(|e| {
@@ -91,7 +154,7 @@ impl SettingsStore {
             }
         }
 
-        let json = serde_json::to_string_pretty(settings)
+        let json = serde_json::to_string_pretty(&normalized)
             .map_err(|e| format!("Failed to serialize settings: {e}"))?;
 
         let tmp_path = self.unique_tmp_path();
@@ -236,8 +299,10 @@ mod tests {
         let store = SettingsStore::with_path(path.clone());
 
         let settings = AppSettings {
+            schema_version: CURRENT_SETTINGS_SCHEMA_VERSION,
             active_provider_id: "openrouter-free".into(),
             active_model: "meta-llama/llama-3.2-11b-vision-instruct:free".into(),
+            fallback_provider_id: Some("gemini-flash".into()),
             stt_provider_id: "groq-whisper".into(),
             custom_base_url: Some("https://example.local/v1".into()),
             confirm_high_risk: false,
@@ -251,8 +316,10 @@ mod tests {
         store.save(&settings).expect("save should succeed");
         let loaded = store.load();
 
+        assert_eq!(loaded.schema_version, CURRENT_SETTINGS_SCHEMA_VERSION);
         assert_eq!(loaded.active_provider_id, settings.active_provider_id);
         assert_eq!(loaded.active_model, settings.active_model);
+        assert_eq!(loaded.fallback_provider_id, settings.fallback_provider_id);
         assert_eq!(loaded.stt_provider_id, settings.stt_provider_id);
         assert_eq!(loaded.custom_base_url, settings.custom_base_url);
         assert_eq!(loaded.confirm_high_risk, settings.confirm_high_risk);
@@ -293,15 +360,54 @@ mod tests {
     }
 
     #[test]
-    fn settings_store_corrupt_json_returns_defaults() {
+    fn settings_store_corrupt_json_backs_up_and_warns() {
         let path = unique_temp_settings_path("corrupt");
         fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(&path, "{ not valid json").unwrap();
+        let corrupt_contents = "{ not valid json";
+        fs::write(&path, corrupt_contents).unwrap();
 
         let store = SettingsStore::with_path(path.clone());
         let loaded = store.load();
         assert_eq!(loaded.active_provider_id, "gemini-live");
         assert_eq!(loaded.mouse_speed_percent, 70);
+
+        let bak_path = path.with_file_name("settings.json.bak");
+        assert!(bak_path.exists(), "expected corrupt backup at {bak_path:?}");
+        assert_eq!(fs::read_to_string(&bak_path).unwrap(), corrupt_contents);
+        let warning = store
+            .last_corrupt_backup_warning()
+            .expect("expected startup warning for corrupt settings");
+        assert!(warning.contains("blocked_window_keywords"));
+
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn settings_store_clamps_numeric_fields_on_load_and_save() {
+        let path = unique_temp_settings_path("clamp");
+        let store = SettingsStore::with_path(path.clone());
+        let extreme = AppSettings {
+            mouse_speed_percent: 250,
+            double_esc_window_ms: 5,
+            max_steps: 9999,
+            ..Default::default()
+        };
+        store.save(&extreme).expect("save should clamp and succeed");
+        let loaded = store.load();
+        assert_eq!(loaded.mouse_speed_percent, 100);
+        assert_eq!(loaded.double_esc_window_ms, 200);
+        assert_eq!(loaded.max_steps, 200);
+
+        fs::write(
+            &path,
+            r#"{"mouse_speed_percent": 0, "double_esc_window_ms": 999999, "max_steps": 0}"#,
+        )
+        .unwrap();
+        let clamped_load = store.load();
+        assert_eq!(clamped_load.mouse_speed_percent, 10);
+        assert_eq!(clamped_load.double_esc_window_ms, 2000);
+        assert_eq!(clamped_load.max_steps, 1);
+        assert!(store.last_corrupt_backup_warning().is_none());
 
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }

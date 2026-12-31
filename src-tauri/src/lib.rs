@@ -11,17 +11,22 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use agent::{
-    AgentAction, AgentEnvironment, AgentOrchestrator, AgentPhase, AgentStatus, ConfirmDecision,
-    ConfirmRequest, ObservedScreen, StepRecord,
+    ActionOutcome, AgentAction, AgentEnvironment, AgentOrchestrator, AgentPhase, AgentStatus,
+    ConfirmDecision, ConfirmRequest, NotRunReason, ObservedScreen, StepRecord, VerificationStatus,
 };
 use audio::{
     classify_voice_intent, SttProvider, VoiceController, VoiceIntent, VoiceState,
     DEFAULT_GEMINI_BASE_URL, DEFAULT_GROQ_MODEL,
 };
+use capture::gate::ChangeGate;
+use capture::settle::{wait_until_settled_with, ChurnTracker, SettleConfig};
 use capture::{normalized_to_physical, physical_to_normalized};
 use input::MouseButton;
 use providers::{build_provider, default_presets, GeminiLiveProvider, ProviderPreset, VisionProvider};
-use safety::{is_high_risk_action, SafetyWatchdog};
+use safety::{
+    check_visible_sensitive_windows, classify_risk, is_hard_denied_action, RiskClass,
+    SafetyWatchdog, TypedSecretScrubber,
+};
 use serde::Serialize;
 use storage::{AppSettings, KeyVault, SettingsStore};
 use tauri::menu::{Menu, MenuItem};
@@ -56,6 +61,7 @@ pub struct AppState {
     watchdog: SafetyWatchdog,
     voice: VoiceController,
     prev_sample: Arc<Mutex<Option<Vec<u8>>>>,
+    change_gate: Arc<Mutex<ChangeGate>>,
     /// Shared persistent Gemini Live session reused across tasks and Test Connection
     /// to avoid burning the strict free-tier daily session handshake quota.
     live_provider: Mutex<Option<(String, String, Arc<GeminiLiveProvider>)>>,
@@ -68,6 +74,9 @@ struct WindowsAgentEnv {
     settings_store: SettingsStore,
     watchdog: SafetyWatchdog,
     prev_sample: Arc<Mutex<Option<Vec<u8>>>>,
+    change_gate: Arc<Mutex<ChangeGate>>,
+    churn_tracker: Mutex<ChurnTracker>,
+    secret_scrubber: Arc<TypedSecretScrubber>,
 }
 
 /// Computes a safe physical position for the floating pill so it does not
@@ -137,8 +146,28 @@ impl WindowsAgentEnv {
         }
     }
 
+    fn format_blocked_window_error(matches: &[safety::BlockedWindowMatch]) -> String {
+        let first = &matches[0];
+        let who = first.exe_name.as_deref().unwrap_or("sensitive window");
+        format!(
+            "Paused for privacy: visible sensitive window '{who}' (\"{}\") is on screen.",
+            first.title
+        )
+    }
+
     fn observe_once(&self) -> Result<Option<ObservedScreen>, String> {
         let total_started = Instant::now();
+        let settings = self.settings_store.load();
+
+        // Pre-capture privacy check across ALL visible windows (blocks side-by-side vaults).
+        let pre_blocked = check_visible_sensitive_windows(&settings.blocked_window_keywords);
+        if !pre_blocked.is_empty() {
+            if let Ok(mut gate) = self.change_gate.lock() {
+                gate.clear_sensitive();
+            }
+            return Err(Self::format_blocked_window_error(&pre_blocked));
+        }
+
         let prev = self
             .prev_sample
             .lock()
@@ -174,12 +203,25 @@ impl WindowsAgentEnv {
         });
 
         let mut raw = raw_res?;
-        let settings = self.settings_store.load();
+
+        // Post-capture privacy check across ALL visible windows AND foreground title.
+        let post_blocked = check_visible_sensitive_windows(&settings.blocked_window_keywords);
+        if !post_blocked.is_empty() {
+            raw.clear_sensitive();
+            if let Ok(mut gate) = self.change_gate.lock() {
+                gate.clear_sensitive();
+            }
+            drop(raw);
+            return Err(Self::format_blocked_window_error(&post_blocked));
+        }
         if let Some(kw) =
             safety::check_sensitive_window(&raw.foreground_title, &settings.blocked_window_keywords)
         {
             let title = raw.foreground_title.clone();
             raw.clear_sensitive();
+            if let Ok(mut gate) = self.change_gate.lock() {
+                gate.clear_sensitive();
+            }
             drop(raw);
             return Err(format!(
                 "Paused for privacy: blocked sensitive window matching '{kw}' (\"{title}\")"
@@ -198,13 +240,21 @@ impl WindowsAgentEnv {
         *self.observed_view.lock().unwrap_or_else(|e| e.into_inner()) =
             (foreground, raw.width, raw.height);
 
+        // Run 3-stage ChangeGate (includes caret-blink suppression).
+        let verdict = self
+            .change_gate
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .check_rgb(&raw.resized);
+        raw.changed = verdict.changed;
+
         let cursor_norm = input::get_cursor_pos()
             .ok()
             .filter(|&(x, y)| (x as u32) < raw.width && (y as u32) < raw.height)
             .map(|(cx, cy)| physical_to_normalized(cx, cy, raw.width, raw.height));
 
         let jpeg_started = Instant::now();
-        let frame = raw.finalize_jpeg(&elements, cursor_norm)?;
+        let mut frame = raw.finalize_jpeg(&elements, cursor_norm)?;
         let jpeg_ms = jpeg_started.elapsed().as_millis() as u64;
 
         tracing::info!(
@@ -214,11 +264,14 @@ impl WindowsAgentEnv {
             total_observe_ms = total_started.elapsed().as_millis() as u64,
             elements = elements.len(),
             jpeg_bytes = frame.jpeg_bytes.len(),
+            changed = frame.changed,
+            diff_score = verdict.score,
             "Observed desktop"
         );
 
+        let sample_hash = frame.take_sample_hash();
         if let Ok(mut guard) = self.prev_sample.lock() {
-            *guard = Some(frame.sample_hash_bytes.clone());
+            *guard = Some(sample_hash);
         }
 
         Ok(Some(ObservedScreen {
@@ -231,26 +284,43 @@ impl WindowsAgentEnv {
         }))
     }
 
-    fn settle(&self, foreground: usize, timeout_ms: u64, stable_ms: u64) {
-        let started = Instant::now();
-        let mut last = foreground;
-        let mut last_title = capture::foreground_title();
-        let mut changed_at = None;
-        while !self.is_aborted() {
-            let current = capture::foreground_id();
-            let title = capture::foreground_title();
-            if current != last || title != last_title {
-                changed_at = Some(Instant::now());
-                last = current;
-                last_title = title;
-            }
-            if started.elapsed() >= Duration::from_millis(timeout_ms)
-                || changed_at.is_some_and(|t| t.elapsed() >= Duration::from_millis(stable_ms))
-            {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(16));
-        }
+    fn settle_adaptive(&self, quiet_ms: u64, max_ms: u64, poll_ms: u64) {
+        let initial_fg = capture::foreground_id();
+        let initial_title = capture::foreground_title();
+        let mut last_fg = initial_fg;
+        let mut last_title = initial_title;
+        let mut tracker = self
+            .churn_tracker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let (w, h) = capture::get_screen_dimensions();
+        let cfg = SettleConfig {
+            quiet_ms,
+            max_ms,
+            poll_ms,
+        };
+        let _ = wait_until_settled_with(
+            cfg,
+            w,
+            h,
+            &mut tracker,
+            || self.is_aborted(),
+            || {
+                let fg = capture::foreground_id();
+                let title = capture::foreground_title();
+                let changed = fg != last_fg || title != last_title;
+                if changed {
+                    last_fg = fg;
+                    last_title = title;
+                }
+                capture::gate::ChangeVerdict {
+                    changed,
+                    score: if changed { 1.0 } else { 0.0 },
+                    changed_rect: changed.then_some((0, 0, w, h)),
+                }
+            },
+        );
     }
 
     fn ensure_pill_clear_of(&self, x: i32, y: i32, screen_w: u32, screen_h: u32) -> Result<(), String> {
@@ -310,12 +380,44 @@ impl AgentEnvironment for WindowsAgentEnv {
         })
     }
 
+    fn lightweight_foreground(&self) -> Option<(usize, String)> {
+        Some((capture::foreground_id(), capture::foreground_title()))
+    }
+
     fn execute(
         &self,
         action: &AgentAction,
         elements: &[UiElement],
         speed_percent: u8,
     ) -> Result<Option<(i32, i32)>, String> {
+        match self.execute_outcome(action, elements, speed_percent)? {
+            ActionOutcome::Ran { cursor, .. } => Ok(cursor),
+            ActionOutcome::NotRun { message, .. } => Err(message),
+            ActionOutcome::Refused { message, .. } => Err(message),
+            ActionOutcome::Stopped { abort_reason } => Err(abort_reason),
+        }
+    }
+
+    fn execute_outcome(
+        &self,
+        action: &AgentAction,
+        elements: &[UiElement],
+        speed_percent: u8,
+    ) -> Result<ActionOutcome, String> {
+        if let Some(reason) = is_hard_denied_action(action) {
+            return Ok(ActionOutcome::Refused {
+                risk_class: RiskClass::Shell,
+                message: self.secret_scrubber.scrub(&reason),
+            });
+        }
+        if self.is_aborted() {
+            return Ok(ActionOutcome::Stopped {
+                abort_reason: self
+                    .abort_reason()
+                    .unwrap_or_else(|| "Stopped by user".into()),
+            });
+        }
+
         let (w, h) = capture::get_screen_dimensions();
         let view = *self.observed_view.lock().unwrap_or_else(|e| e.into_inner());
         let requires_same_view = !matches!(
@@ -323,29 +425,63 @@ impl AgentEnvironment for WindowsAgentEnv {
             AgentAction::OpenApp { .. } | AgentAction::OpenUrl { .. } | AgentAction::Wait { .. }
         );
         if requires_same_view && view != (capture::foreground_id(), w, h) {
-            return Err("Observed window or display not found in current view".into());
+            return Ok(ActionOutcome::NotRun {
+                reason: NotRunReason::ForegroundChanged,
+                message: "Observed window or display not found in current view".into(),
+            });
         }
         match action {
             AgentAction::ClickElement { .. }
             | AgentAction::ClickXy { .. }
             | AgentAction::DoubleClickXy { .. }
             | AgentAction::RightClickXy { .. } => {
-                let (x, y) = self
-                    .resolve_target(action, elements, w, h)?
-                    .ok_or_else(|| "Missing click coordinates".to_string())?;
+                let (x, y) = match self.resolve_target(action, elements, w, h) {
+                    Ok(Some(coords)) => coords,
+                    Ok(None) => {
+                        return Ok(ActionOutcome::NotRun {
+                            reason: NotRunReason::ValidationError,
+                            message: "Missing click coordinates".into(),
+                        });
+                    }
+                    Err(message) => {
+                        return Ok(ActionOutcome::NotRun {
+                            reason: NotRunReason::StaleTarget,
+                            message,
+                        });
+                    }
+                };
                 self.ensure_pill_clear_of(x, y, w, h)?;
                 input::move_mouse_smooth(x, y, speed_percent)?;
-                if let AgentAction::ClickElement { id } = action {
-                    // Hover may change the UI. Never follow a recycled ID.
-                    if !elements.iter().any(|e| e.id == *id && e.matches_point(x, y, w, h)) {
-                        return Err(format!("UI element [{id}] not found in current view"));
+                let clicked_el = match action {
+                    AgentAction::ClickElement { id } => {
+                        let Some(el) = elements
+                            .iter()
+                            .find(|e| e.id == *id && e.matches_point(x, y, w, h))
+                        else {
+                            return Ok(ActionOutcome::NotRun {
+                                reason: NotRunReason::StaleTarget,
+                                message: format!("UI element [{id}] not found in current view"),
+                            });
+                        };
+                        Some(el)
                     }
+                    _ => None,
+                };
+                if self.is_aborted() {
+                    return Ok(ActionOutcome::Stopped {
+                        abort_reason: self
+                            .abort_reason()
+                            .unwrap_or_else(|| "Stopped by user".into()),
+                    });
                 }
-                if self.is_aborted() || capture::foreground_id() != view.0
+                if capture::foreground_id() != view.0
                     || capture::get_screen_dimensions() != (w, h)
                     || input::get_cursor_pos()? != (x, y)
                 {
-                    return Err("Click target not found in current view".into());
+                    return Ok(ActionOutcome::NotRun {
+                        reason: NotRunReason::StaleTarget,
+                        message: "Click target not found in current view".into(),
+                    });
                 }
                 let button = if matches!(action, AgentAction::RightClickXy { .. }) {
                     MouseButton::Right
@@ -355,60 +491,183 @@ impl AgentEnvironment for WindowsAgentEnv {
                 let double = matches!(action, AgentAction::DoubleClickXy { .. });
                 input::click_at_cursor(x, y, button, double)?;
                 tracing::info!(w, h, x, y, "Verified physical click");
-                self.settle(view.0, 90, 50);
-                Ok(Some((x, y)))
+
+                // Bounded foreground-only SetFocus fallback when clicking an editable
+                // wrapper control failed to leave focus inside a writable field.
+                #[cfg(windows)]
+                if let Some(el) = clicked_el {
+                    let is_editable = el.editable_kind != uia::EditableKind::None
+                        || matches!(el.role.as_str(), "edit" | "combo_box" | "document");
+                    if is_editable && capture::foreground_id() == view.0 && !self.is_aborted() {
+                        if let Some(binding) = uia::FocusBinding::bind(el, w, h) {
+                            let _ = binding.try_set_focus_fallback();
+                        }
+                    }
+                }
+                let _ = clicked_el;
+                self.settle_adaptive(50, 90, 20);
+                Ok(ActionOutcome::Ran {
+                    cursor: Some((x, y)),
+                    verification: VerificationStatus::NotApplicable,
+                    evidence: "click dispatched".into(),
+                    draft_before: None,
+                    draft_after: None,
+                    doubled_text: false,
+                })
             }
             AgentAction::TypeText { text, press_enter } => {
+                if input::is_user_modifier_held() {
+                    return Ok(ActionOutcome::NotRun {
+                        reason: NotRunReason::UserModifierHeld,
+                        message: "User modifier key is held; typing aborted to prevent unintended shortcuts.".into(),
+                    });
+                }
+                self.secret_scrubber.record(text);
                 #[cfg(windows)]
-                let binding = match elements.iter().find(|el| el.focused_text_input) {
-                    Some(field) => Some(uia::FocusBinding::bind(field, w, h)
-                        .ok_or("Focused text input not found in current view")?),
+                let (binding, is_rich_or_doc) = match elements.iter().find(|el| el.focused_text_input) {
+                    Some(field) => {
+                        let rich = field.editable_kind == uia::EditableKind::TextPattern
+                            || matches!(field.role.as_str(), "document" | "group" | "custom" | "pane");
+                        let Some(b) = uia::FocusBinding::bind(field, w, h) else {
+                            return Ok(ActionOutcome::NotRun {
+                                reason: NotRunReason::StaleTarget,
+                                message: "Focused text input not found in current view".into(),
+                            });
+                        };
+                        (Some(b), rich)
+                    }
                     None if *press_enter => {
-                        return Err("No verified writable field for a type-and-submit request. Nothing was typed or sent; focus the intended editor first.".into());
+                        return Ok(ActionOutcome::NotRun {
+                            reason: NotRunReason::NoVerifiedSubmitTarget,
+                            message: "No verified writable field for a type-and-submit request. Nothing was typed or sent; focus the intended editor first.".into(),
+                        });
                     }
                     None if uia::fallback_focus_is_unsafe() => {
-                        return Err("Typing was blocked: the focused control is protected, disabled, read-only, or not an editor.".into());
+                        return Ok(ActionOutcome::NotRun {
+                            reason: NotRunReason::UnsafeTarget,
+                            message: "Typing was blocked: the focused control is protected, disabled, read-only, or not an editor.".into(),
+                        });
                     }
-                    None => None,
+                    None => (None, false),
                 };
-                if capture::foreground_id() != view.0 || capture::get_screen_dimensions() != (w, h) || self.is_aborted() {
-                    return Err("Focused text input not found in current view".into());
+                #[cfg(not(windows))]
+                let is_rich_or_doc = false;
+
+                let expected_identity = uia::current_window_identity();
+                if capture::foreground_id() != view.0
+                    || capture::get_screen_dimensions() != (w, h)
+                {
+                    return Ok(ActionOutcome::NotRun {
+                        reason: NotRunReason::ForegroundChanged,
+                        message: "Focused text input not found in current view".into(),
+                    });
                 }
-                input::type_text(text)?;
+                if self.is_aborted() {
+                    return Ok(ActionOutcome::Stopped {
+                        abort_reason: self
+                            .abort_reason()
+                            .unwrap_or_else(|| "Stopped by user".into()),
+                    });
+                }
+                let cluster_count = input::plan_type_text_clusters(text).len();
+                let pacing = input::TypePacing::for_target(is_rich_or_doc, cluster_count);
+                if let Err(err) = input::type_text_paced(
+                    text,
+                    pacing,
+                    Some(&expected_identity),
+                    || self.is_aborted(),
+                ) {
+                    let clean = self.secret_scrubber.scrub(&err);
+                    if self.is_aborted() {
+                        return Ok(ActionOutcome::Stopped { abort_reason: clean });
+                    }
+                    if clean.contains("UIPI") || clean.contains("elevation mismatch") {
+                        return Ok(ActionOutcome::NotRun {
+                            reason: NotRunReason::UipiBlocked,
+                            message: clean,
+                        });
+                    }
+                    if clean.contains("User modifier key") {
+                        return Ok(ActionOutcome::NotRun {
+                            reason: NotRunReason::UserModifierHeld,
+                            message: clean,
+                        });
+                    }
+                    return Err(clean);
+                }
+
                 if *press_enter {
                     std::thread::sleep(Duration::from_millis(40));
                     #[cfg(windows)]
-                    let verified = binding.as_ref().is_some_and(|field| field.holds_draft(text, w, h));
+                    let verified = binding
+                        .as_ref()
+                        .is_some_and(|field| field.holds_draft(text, w, h));
                     #[cfg(not(windows))]
                     let verified = false;
-                    if !verified || self.is_aborted() || capture::foreground_id() != view.0
+                    if !verified
+                        || self.is_aborted()
+                        || capture::foreground_id() != view.0
                         || capture::get_screen_dimensions() != (w, h)
                     {
-                        // Typing may already have landed. Never classify this as
-                        // recoverable, replay it, or submit to an unverified field.
                         return Err("Typing was attempted, but the exact draft and focus could not be verified. Enter was not pressed. Check the draft before retrying.".into());
                     }
                     input::press_key("enter")?;
-                    self.settle(view.0, 180, 80);
+                    self.settle_adaptive(80, 180, 25);
+                    Ok(ActionOutcome::Ran {
+                        cursor: None,
+                        verification: VerificationStatus::Verified,
+                        evidence: "draft verified before Enter".into(),
+                        draft_before: None,
+                        draft_after: None,
+                        doubled_text: false,
+                    })
                 } else {
-                    self.settle(view.0, 80, 40);
+                    self.settle_adaptive(40, 80, 20);
+                    Ok(ActionOutcome::Ran {
+                        cursor: None,
+                        verification: VerificationStatus::Unverified,
+                        evidence: "typed without Enter; awaiting readback".into(),
+                        draft_before: None,
+                        draft_after: None,
+                        doubled_text: false,
+                    })
                 }
-                Ok(None)
             }
             AgentAction::PressKey { key } => {
                 input::press_key(key)?;
-                self.settle(view.0, 80, 40);
-                Ok(None)
+                self.settle_adaptive(40, 80, 20);
+                Ok(ActionOutcome::Ran {
+                    cursor: None,
+                    verification: VerificationStatus::NotApplicable,
+                    evidence: String::new(),
+                    draft_before: None,
+                    draft_after: None,
+                    doubled_text: false,
+                })
             }
             AgentAction::Hotkey { keys } => {
                 input::hotkey(keys)?;
-                self.settle(view.0, 80, 40);
-                Ok(None)
+                self.settle_adaptive(40, 80, 20);
+                Ok(ActionOutcome::Ran {
+                    cursor: None,
+                    verification: VerificationStatus::NotApplicable,
+                    evidence: String::new(),
+                    draft_before: None,
+                    draft_after: None,
+                    doubled_text: false,
+                })
             }
             AgentAction::Scroll { delta_y } => {
                 input::scroll(*delta_y)?;
-                self.settle(view.0, 80, 40);
-                Ok(None)
+                self.settle_adaptive(40, 80, 20);
+                Ok(ActionOutcome::Ran {
+                    cursor: None,
+                    verification: VerificationStatus::NotApplicable,
+                    evidence: String::new(),
+                    draft_before: None,
+                    draft_after: None,
+                    doubled_text: false,
+                })
             }
             AgentAction::Drag {
                 from_x,
@@ -427,23 +686,44 @@ impl AgentEnvironment for WindowsAgentEnv {
                     h,
                 )?;
                 input::drag(fx, fy, tx, ty, speed_percent)?;
-                self.settle(view.0, 120, 60);
-                Ok(Some((tx, ty)))
+                self.settle_adaptive(60, 120, 25);
+                Ok(ActionOutcome::Ran {
+                    cursor: Some((tx, ty)),
+                    verification: VerificationStatus::NotApplicable,
+                    evidence: String::new(),
+                    draft_before: None,
+                    draft_after: None,
+                    doubled_text: false,
+                })
             }
             AgentAction::OpenApp { name } => {
                 input::open_app(name)?;
                 uia::invalidate_taskbar_cache();
-                self.settle(view.0, 900, 140);
+                self.settle_adaptive(140, 900, 50);
                 if !self.is_aborted() && capture::foreground_id() != view.0 && input::maximize_foreground_if_resizable() {
-                    std::thread::sleep(Duration::from_millis(90));
+                    self.settle_adaptive(40, 120, 20);
                 }
-                Ok(None)
+                Ok(ActionOutcome::Ran {
+                    cursor: None,
+                    verification: VerificationStatus::NotApplicable,
+                    evidence: String::new(),
+                    draft_before: None,
+                    draft_after: None,
+                    doubled_text: false,
+                })
             }
             AgentAction::OpenUrl { url } => {
                 input::open_url(url)?;
                 uia::invalidate_taskbar_cache();
-                self.settle(view.0, 900, 140);
-                Ok(None)
+                self.settle_adaptive(140, 900, 50);
+                Ok(ActionOutcome::Ran {
+                    cursor: None,
+                    verification: VerificationStatus::NotApplicable,
+                    evidence: String::new(),
+                    draft_before: None,
+                    draft_after: None,
+                    doubled_text: false,
+                })
             }
             AgentAction::Wait { ms } => {
                 let mut remaining = (*ms).min(10_000);
@@ -452,20 +732,49 @@ impl AgentEnvironment for WindowsAgentEnv {
                     std::thread::sleep(Duration::from_millis(slice));
                     remaining -= slice;
                 }
-                Ok(None)
+                Ok(ActionOutcome::Ran {
+                    cursor: None,
+                    verification: VerificationStatus::NotApplicable,
+                    evidence: String::new(),
+                    draft_before: None,
+                    draft_after: None,
+                    doubled_text: false,
+                })
             }
             AgentAction::AskUser { .. } | AgentAction::Done { .. } | AgentAction::Fail { .. } => {
-                Ok(None)
+                Ok(ActionOutcome::Ran {
+                    cursor: None,
+                    verification: VerificationStatus::NotApplicable,
+                    evidence: String::new(),
+                    draft_before: None,
+                    draft_after: None,
+                    doubled_text: false,
+                })
             }
         }
     }
 
     fn check_risk(&self, action: &AgentAction, target_label: Option<&str>) -> Option<String> {
-        if is_high_risk_action(action, target_label) {
-            Some("This action matched a high-risk safety rule (delete, payment, send, or destructive command).".into())
-        } else {
-            None
+        self.check_risk_class(action, target_label)
+            .map(|(_, reason)| reason)
+    }
+
+    fn check_risk_class(
+        &self,
+        action: &AgentAction,
+        target_label: Option<&str>,
+    ) -> Option<(RiskClass, String)> {
+        if let AgentAction::ClickXy { x, y }
+        | AgentAction::DoubleClickXy { x, y }
+        | AgentAction::RightClickXy { x, y } = action
+        {
+            let (_, w, h) = *self.observed_view.lock().unwrap_or_else(|e| e.into_inner());
+            let (px, py) = normalized_to_physical(*x, *y, w, h);
+            let (_role, hit_name, dialog_text) = uia::hit_test_risk_context(px, py);
+            let label = hit_name.as_deref().or(target_label);
+            return classify_risk(action, label, dialog_text.as_deref());
         }
+        classify_risk(action, target_label, None)
     }
 
     #[cfg(windows)]
@@ -495,11 +804,19 @@ impl AgentEnvironment for WindowsAgentEnv {
     }
 
     fn on_status(&self, status: &AgentStatus) {
-        let _ = self.app.emit("agent:status", status);
+        let mut scrubbed = status.clone();
+        scrubbed.last_action = self.secret_scrubber.scrub(&scrubbed.last_action);
+        scrubbed.error_message = scrubbed
+            .error_message
+            .as_deref()
+            .map(|e| self.secret_scrubber.scrub(e));
+        let _ = self.app.emit("agent:status", &scrubbed);
     }
 
     fn on_step(&self, step: &StepRecord) {
-        let _ = self.app.emit("agent:step", step);
+        let mut scrubbed = step.clone();
+        scrubbed.detail = self.secret_scrubber.scrub(&scrubbed.detail);
+        let _ = self.app.emit("agent:step", &scrubbed);
     }
 
     fn on_confirm_request(&self, req: &ConfirmRequest) {
@@ -680,7 +997,10 @@ async fn finish_voice_recording_internal(app: &AppHandle) -> Result<String, Stri
         VoiceIntent::Resume => {
             state.orchestrator.resume();
         }
-        VoiceIntent::NewTask(_) | VoiceIntent::Steer(_) => {}
+        VoiceIntent::Steer(text) => {
+            state.orchestrator.enqueue_steering(text);
+        }
+        VoiceIntent::NewTask(_) => {}
     }
 
     let _ = app.emit(
@@ -867,6 +1187,9 @@ async fn start_task(
     if let Ok(mut guard) = state.prev_sample.lock() {
         *guard = None;
     }
+    if let Ok(mut gate) = state.change_gate.lock() {
+        gate.clear_sensitive();
+    }
 
     let env = Arc::new(WindowsAgentEnv {
         goal: trimmed.to_lowercase(),
@@ -875,8 +1198,12 @@ async fn start_task(
         settings_store: state.settings_store.clone(),
         watchdog: state.watchdog.clone(),
         prev_sample: state.prev_sample.clone(),
+        change_gate: state.change_gate.clone(),
+        churn_tracker: Mutex::new(ChurnTracker::new()),
+        secret_scrubber: state.orchestrator.secret_scrubber(),
     });
     let orchestrator = state.orchestrator.clone();
+    let scrubber = state.orchestrator.secret_scrubber();
     let provider_id = settings.active_provider_id.clone();
     let confirm_high_risk = settings.confirm_high_risk;
     let speed_percent = settings.mouse_speed_percent;
@@ -897,7 +1224,7 @@ async fn start_task(
             )
             .await
         {
-            tracing::error!("Agent task failed: {err}");
+            tracing::error!("Agent task failed: {}", scrubber.scrub(&err));
         }
     });
 
@@ -1044,6 +1371,97 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
     Ok(())
 }
 
+fn default_ptt_shortcut() -> Shortcut {
+    Shortcut::new(Some(Modifiers::CONTROL), Code::Space)
+}
+
+fn parse_ptt_shortcut(spec: &str) -> Shortcut {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return default_ptt_shortcut();
+    }
+    let mut mods = Modifiers::empty();
+    let mut key: Option<Code> = None;
+    for part in trimmed.split('+').map(str::trim).filter(|p| !p.is_empty()) {
+        match part.to_ascii_lowercase().as_str() {
+            "ctrl" | "control" => mods |= Modifiers::CONTROL,
+            "alt" | "option" => mods |= Modifiers::ALT,
+            "shift" => mods |= Modifiers::SHIFT,
+            "super" | "meta" | "win" | "windows" | "cmd" => mods |= Modifiers::SUPER,
+            "space" | "spacebar" => key = Some(Code::Space),
+            "f1" => key = Some(Code::F1),
+            "f2" => key = Some(Code::F2),
+            "f3" => key = Some(Code::F3),
+            "f4" => key = Some(Code::F4),
+            "f5" => key = Some(Code::F5),
+            "f6" => key = Some(Code::F6),
+            "f7" => key = Some(Code::F7),
+            "f8" => key = Some(Code::F8),
+            "f9" => key = Some(Code::F9),
+            "f10" => key = Some(Code::F10),
+            "f11" => key = Some(Code::F11),
+            "f12" => key = Some(Code::F12),
+            other if other.len() == 1 => {
+                let c = other.as_bytes()[0];
+                if let Some(code) = match c {
+                    b'a' => Some(Code::KeyA),
+                    b'b' => Some(Code::KeyB),
+                    b'c' => Some(Code::KeyC),
+                    b'd' => Some(Code::KeyD),
+                    b'e' => Some(Code::KeyE),
+                    b'f' => Some(Code::KeyF),
+                    b'g' => Some(Code::KeyG),
+                    b'h' => Some(Code::KeyH),
+                    b'i' => Some(Code::KeyI),
+                    b'j' => Some(Code::KeyJ),
+                    b'k' => Some(Code::KeyK),
+                    b'l' => Some(Code::KeyL),
+                    b'm' => Some(Code::KeyM),
+                    b'n' => Some(Code::KeyN),
+                    b'o' => Some(Code::KeyO),
+                    b'p' => Some(Code::KeyP),
+                    b'q' => Some(Code::KeyQ),
+                    b'r' => Some(Code::KeyR),
+                    b's' => Some(Code::KeyS),
+                    b't' => Some(Code::KeyT),
+                    b'u' => Some(Code::KeyU),
+                    b'v' => Some(Code::KeyV),
+                    b'w' => Some(Code::KeyW),
+                    b'x' => Some(Code::KeyX),
+                    b'y' => Some(Code::KeyY),
+                    b'z' => Some(Code::KeyZ),
+                    b'0' => Some(Code::Digit0),
+                    b'1' => Some(Code::Digit1),
+                    b'2' => Some(Code::Digit2),
+                    b'3' => Some(Code::Digit3),
+                    b'4' => Some(Code::Digit4),
+                    b'5' => Some(Code::Digit5),
+                    b'6' => Some(Code::Digit6),
+                    b'7' => Some(Code::Digit7),
+                    b'8' => Some(Code::Digit8),
+                    b'9' => Some(Code::Digit9),
+                    _ => None,
+                } {
+                    key = Some(code);
+                } else {
+                    tracing::warn!("Invalid ptt_hotkey '{trimmed}'; falling back to Ctrl+Space");
+                    return default_ptt_shortcut();
+                }
+            }
+            _ => {
+                tracing::warn!("Invalid ptt_hotkey '{trimmed}'; falling back to Ctrl+Space");
+                return default_ptt_shortcut();
+            }
+        }
+    }
+    let Some(code) = key else {
+        tracing::warn!("Invalid ptt_hotkey '{trimmed}' (missing key); falling back to Ctrl+Space");
+        return default_ptt_shortcut();
+    };
+    let modifiers = (!mods.is_empty()).then_some(mods);
+    Shortcut::new(modifiers, code)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     capture::ensure_dpi_aware();
@@ -1068,16 +1486,21 @@ pub fn run() {
         watchdog: watchdog.clone(),
         voice: VoiceController::new(),
         prev_sample: Arc::new(Mutex::new(None)),
+        change_gate: Arc::new(Mutex::new(ChangeGate::default())),
         live_provider: Mutex::new(None),
     };
 
-    let ptt_shortcut = Shortcut::new(Some(Modifiers::CONTROL), Code::Space);
+    let ptt_shortcut = parse_ptt_shortcut(&initial_settings.ptt_hotkey);
+    let fallback_shortcut = default_ptt_shortcut();
+    let active_shortcut = std::sync::Arc::new(Mutex::new(ptt_shortcut));
+    let handler_shortcut = Arc::clone(&active_shortcut);
 
     tauri::Builder::default()
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
                 .with_handler(move |app, shortcut, event| {
-                    if shortcut == &ptt_shortcut && event.state() == ShortcutState::Pressed {
+                    let expected = *handler_shortcut.lock().unwrap_or_else(|e| e.into_inner());
+                    if shortcut == &expected && event.state() == ShortcutState::Pressed {
                         if let Some(pill) = app.get_webview_window("pill") {
                             let _ = pill.show();
                             let _ = pill.set_focus();
@@ -1124,7 +1547,19 @@ pub fn run() {
                 });
             }
             if let Err(err) = app.global_shortcut().register(ptt_shortcut) {
-                tracing::warn!("Could not register Ctrl+Space global shortcut: {err}");
+                if ptt_shortcut != fallback_shortcut {
+                    tracing::warn!(
+                        "Could not register configured ptt_hotkey '{}': {err}; falling back to Ctrl+Space",
+                        initial_settings.ptt_hotkey
+                    );
+                    if let Err(fb_err) = app.global_shortcut().register(fallback_shortcut) {
+                        tracing::warn!("Could not register fallback Ctrl+Space global shortcut: {fb_err}");
+                    } else {
+                        *active_shortcut.lock().unwrap_or_else(|e| e.into_inner()) = fallback_shortcut;
+                    }
+                } else {
+                    tracing::warn!("Could not register Ctrl+Space global shortcut: {err}");
+                }
             }
             if let Err(err) = setup_tray(app.handle()) {
                 tracing::warn!("Could not initialize system tray: {err}");

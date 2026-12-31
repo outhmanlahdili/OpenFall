@@ -266,6 +266,7 @@ mod tests {
                 role: "edit".into(),
                 value: Some("github.com/search?q=tauri".into()),
                 bounds: [120, 40, 820, 70],
+                ..Default::default()
             }],
         };
         assert!(!search.verified(&screen));
@@ -292,6 +293,7 @@ mod tests {
                 role: "edit".into(),
                 value: Some("https://example.com".into()),
                 bounds: [120, 40, 820, 70],
+                ..Default::default()
             }],
         };
         assert!(has_browser_tab(&french_browser));
