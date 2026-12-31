@@ -1,64 +1,133 @@
-# Verification ledger
+# Verification & Benchmarks Ledger
 
-All counts below are measured unless marked not run. Fixtures contain synthetic text; no external message, clipboard input or paid inference was used. Do not read these results as a 20/20 live desktop score.
+All numbers below are exact recorded outputs labeled **Measured**, **Simulator**, **Fixture**, or **Not Run**. No external messages, global keyboard/mouse input, or paid LLM calls were executed. Do not read offline test/simulator counts as a live desktop score.
 
-## Before/after on the same fixture
+---
 
-The clean control was cloned at `187a2572e978bba242a273f0b60374a0beac8d7d`. The instrumented fixture used the same mock environment/inputs and mock action sequence in both revisions; no baseline production code was changed.
+## Next-Gen Phase 1–6 Verification Summary
 
-| Scripted condition | Baseline observed | Updated observed |
-|---|---|---|
-| Known editor stays empty after one typing attempt; planner would next say Done | **Done**, 2 provider decisions, 1 input attempt | **Paused**, 1 provider decision, 1 input attempt, no Enter |
-| Known editor starts as `old`; next local read is stale; following read shows `old Bonjour` | Done, 2 provider decisions, 1 input attempt (without waiting for that proof) | Done, 2 provider decisions, 1 input attempt; delayed value observed |
-| 50 trace records | Full trace cloned for each request; formatter capped at 15 | 15 records cloned for provider, 50 retained for UI; asserted by regression |
+### Build, Lint, Test & Fixture Matrix
 
-**Operational interpretation:** first case avoids one mock decision and a false success. It does not establish price, latency or reliability against a live provider. The before test reproduced a pre-existing failure; a green test that merely counts actions would have missed it.
+| Layer | Label | Command / Target | Exact Result |
+|---|---|---|---|
+| Frontend bundle | Measured | `pnpm build` (`tsc && vite build`) | Exit `0`, `49` modules transformed, `dist/assets/index-BYQQYRbD.js 316.96 kB` (gzip `93.62 kB`), `2.78 s` |
+| Store unit tests | Measured | `node --test tests/agentStore.test.mjs` | Exit `0`, `3/3` passed (`0` failed, `950.2111 ms`) |
+| Rust unit + integration + eval | Measured | `cargo test --manifest-path src-tauri/Cargo.toml --lib --tests` | **`245/245` passed** (`211/211` lib + `13/13` `agent_integration` + `21/21` `eval_scenarios`, `0` failed; `eval_scenarios` `4.53 s`) |
+| Rust strict lint | Measured | `cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings` | Exit `0`, **`0` warnings, `0` errors** (`1.95 s`) |
+| Native WinForms UIA smoke | Fixture | `powershell.exe -NoProfile -File tests/windows/uia-fixture.ps1` | Exit `0` — `PASS: real Windows edit control identity, exact UTF-16/whitespace, second field unchanged, password/read-only flags; no protected value read or desktop input.` |
+| Headless Chrome composer | Fixture | `tests/fixtures/draft-composer.html?selftest=1` (disposable temp profile) | Exit `0` — `DOM_BYTES=2844`, `DATA_TEST=passed`, `OUTPUT=Draft attempts: 2; Enter presses: 1` |
+| Knowledge graph refresh | Measured | `graphify update .` (no LLM) | Exit `0` — `2,255` nodes, `4,725` edges, `124` communities (previously `1,561` / `3,182` / `88`) |
 
-## Engineering and native checks
+### Before/After Execution Pipeline
 
-| Layer | Result |
-|---|---|
-| Baseline | `pnpm build` pass; 2 JS state tests; 146 Rust unit + 13 integration; strict Clippy pass. |
-| Updated | Frontend production build pass; 2 JS tests; 154 Rust unit + 13 integration pass; Clippy with warnings denied pass. These are test counts, not independent real-user tasks. |
-| Native Windows accessibility | `powershell.exe -NoProfile -File tests/windows/uia-fixture.ps1` passed: hidden process-owned WinForms controls, distinct UIA identity, exact Arabic/French/whitespace ValuePattern read/write, second editor untouched, a known read-only field and a known password field identified without reading the protected value. No global keyboard input; tests the OS primitive, not the entire OpenFall workflow. |
-| Browser renderer | Headless Chrome with a fresh local profile loaded `tests/fixtures/draft-composer.html?selftest=1`; DOM reported `data-test="passed"`. The fixture independently exercised ignoring input, preserving Unicode, moving focus, and preventing actual submission. Synthetic DOM events, not a remote planner or SendInput. |
-| App startup | The user's pre-existing `pnpm tauri dev` session automatically rebuilt the changed checkout; its native process had a responding window and a binary modified after the latest source change; configured `http://localhost:1421/` served the OpenFall frontend with HTTP 200. Neither the user's server nor GUI was terminated or driven. A separate private-desktop startup attempt served the frontend but timed out waiting for a contended native build; **that attempt did not verify a native launch**. |
+```mermaid
+flowchart LR
+  subgraph Before["Baseline (e7777ee)"]
+    B1["GDI + UIA (ValuePattern 200ch)"] --> B2["5,216 / 3,805ch Duplicated Prompts"]
+    B2 --> B3["Live Turn 2+ realtimeInput.video"]
+    B3 --> B4["Burst SendInput + Stringly Error Match"]
+  end
+  subgraph After["Rebuilt (Phases 1-6)"]
+    A1["CUIAutomation8 (2s) + TextPattern (65k) + RuntimeId"] --> A2["ChangeGate + Settle + CORE_SYSTEM_PROMPT (-35.2%/-28.8%)"]
+    A2 --> A3["Live Turn 2+ Inline clientContent"]
+    A3 --> A4["Paced SendInput + ActionOutcome + Readback + DoneGate"]
+  end
+  Before --> After
+```
 
-## Independent Freefall comparator smoke
+### Prompt Size Comparison (Measured, `est. tokens = chars / 4`)
 
-At upstream `fa158a33c32015ba89e0bc81e23e38678ca09824`, the standard-library-only [done_recheck.retyped](https://github.com/walidboulanouar/freefall/blob/fa158a33c32015ba89e0bc81e23e38678ca09824/src/freefall/brain/done_recheck.py) was exercised in isolated offline Python, **not** on the Windows workstation. All three assertions passed:
+| Prompt Variant | Baseline Chars | Rebuilt Chars | Est. Tokens | Delta vs Baseline |
+|---|---:|---:|---:|---:|
+| `CORE_SYSTEM_PROMPT` | — | `2,600` | `~650` | shared core |
+| `REST general` | `5,216` | `3,378` | `~845` | **`−35.2%`** |
+| `REST settings addendum` | `5,216` | `3,639` | `~910` | **`−30.2%`** |
+| `REST paint addendum` | `5,216` | `3,628` | `~907` | **`−30.4%`** |
+| `REST browser profile` | `5,216` | `3,655` | `~914` | **`−29.9%`** |
+| `LIVE system` | `3,805` raw (`3,785` unescaped) | `2,709` | `~678` | **`−28.8%`** |
 
-| Synthetic action log | Result |
-|---|---|
-| Two successful turns, each Ctrl+End then type the same draft | Contradiction returned |
-| Same setup, but second turn selects all before retyping | No contradiction |
-| First append only | No contradiction |
+### Offline Loop Simulator (`bench_agent_loop`, **Simulator**, `DEBUG` profile)
 
-This demonstrates the distinction between an append and a replacement. It does not measure the Freefall app, live desktop execution, model performance or speed. OpenFall's regression above addresses a different failure: an unchanged observed field after one dispatch.
+Zero desktop input, zero network, mock env/provider:
 
-## Requested scenario coverage
+| Metric | Exact Stdout |
+|---|---:|
+| `build_user_prompt(64 elems)` | `679.04 us/call (3158 chars)` |
+| `ChangeGate identical 720p` | `0.33 ms/frame` |
+| `ChangeGate changed 720p` | `35.76 ms/frame` |
+| `ReadbackVerifier eval_once` | `5.16 us/call` |
+| `Orchestrator 5-step x20` | `10.09 ms total (0.50 ms/run, 0.10 ms/step)` |
 
-| # | Journey | Best verified evidence in this pass | Live end-to-end result |
+### Live Read-Only Pipeline (`bench_pipeline`, **Measured**, `DEBUG` profile)
+
+Live screen `2560×1600` + UIA read-only (foreground window title omitted for privacy, zero input):
+
+| Operation | Exact Stdout |
+|---|---:|
+| `capture_raw_screen(1024)` | `74.87 ms` |
+| `finalize_jpeg(1024)` | `105.87 ms (91620 bytes)` |
+| `capture_raw_screen(1280)` | `69.17 ms` |
+| `finalize_jpeg(1280)` | `239.30 ms (137882 bytes)` |
+| `capture_raw_screen(1440)` | `93.35 ms` |
+| `finalize_jpeg(1440)` | `238.33 ms (159119 bytes)` |
+| `uia_cold(96)` | `46.72 ms (27 elements)` |
+| `uia_warm(96)` | `40.89 ms (27 elements)` |
+| `observe_sequential(1280)` | `308.79 ms` |
+| `observe_concurrent(1280)` | `325.37 ms` |
+
+*Note: `bench_agent_loop` and `bench_pipeline` ran in `DEBUG` profile; release-mode numbers were not measured.*
+
+---
+
+## 20-Scenario Evaluation Suite (`src-tauri/tests/eval_scenarios.rs`)
+
+All **21/21** tests (`s01`–`s20` + `s20b`) pass using OpenFall's real modules with deterministic mock env/providers and ephemeral `127.0.0.1` sockets for `s18`/`s19`.
+
+| # | Scenario | Automated Test / Fixture | Live E2E |
 |---:|---|---|---|
-| 1 | Open Notepad and type once | `workflow_notepad_types_sentence_exactly_once_and_explorer_navigates`, mocked native environment | Not run |
-| 2 | English, French and Arabic text | Exact Unicode and surrounding whitespace in real Win32 UIA and browser fixture | Not a keyboard-to-planner test |
-| 3 | Navigate to Bluetooth | `workflow_open_advanced_display_and_bluetooth_read_only` | Mock only |
-| 4 | Read display refresh rate | Same read-only settings fixture | Mock only |
-| 5 | Browser site search | `direct_search_opens_one_url_and_stops_even_if_a_folder_has_focus`; encoded query and document checks | Mock only |
-| 6 | Dynamic website | Controlled page changes focus after input; no navigation suite claimed | Broader site behavior not run |
-| 7 | Focus contenteditable | Disposable Chrome DOM fixture | Real renderer, synthetic events |
-| 8 | Draft in isolated Electron app | Windows/UIA + mock-orchestrator + editable HTML in Chrome are separate layers | Electron app not run |
-| 9 | Antigravity-like input | Ignored-input and focus-switch modes; bounded-draft mock | Antigravity not run |
-| 10 | Target moves | `compatible_target_handles_wrappers_hover_drift_and_rejects_mismatch` | Mock/pure only |
-| 11 | Lose focus | Same-title named-field switch and revalidation checks; separate native control identity test | Full native foreground race not reproduced |
-| 12 | Loading/settling | Stale first read then updated value; web-launch waiting test | Mock only |
-| 13 | Already-completed tasks | Read-only completion predicates, including wrong-browser/document negative cases | Mock only |
-| 14 | Prevent duplicates | Duplicate submission guard; 1 dispatch in unchanged-draft regression | Mock only |
-| 15 | Emergency double Escape | `double_esc_emergency_abort_stops_mid_task` and watchdog tests | No live emergency keystroke injected |
-| 16 | Mouse takeover | Watchdog lifecycle/threshold tests | No real user mouse moved |
-| 17 | Invalid model response | Malformed JSON and bounded recovery integration tests | Mock only |
-| 18 | Rate limit | Retry delay/cooldown unit tests | No live 429 induced |
-| 19 | Disconnect | No new disconnected-network desktop scenario | Not verified; do not disable the user's network |
-| 20 | Multistep workflow | `end_to_end_multi_step_task_with_json_recovery` | Mock only |
+| 1 | Open Notepad and type once | `s01_open_notepad_and_type_sentence_once` (Mock) | Not run |
+| 2 | EN, FR, AR + ZWJ emoji clusters | `s02_unicode_en_fr_ar_and_zwj_cluster_integrity` + `uia-fixture.ps1` | Not run |
+| 3 | Windows Settings → Bluetooth read-only | `s03_settings_bluetooth_readonly_navigation` (Mock) | Not run |
+| 4 | Find current display refresh rate | `s04_find_display_refresh_rate` (Mock) | Not run |
+| 5 | Browser search single encoded URL | `s05_browser_search_single_encoded_url` (Mock) | Not run |
+| 6 | Dynamic content focus transition | `s06_dynamic_focus_transition_is_progress` (Mock) | Not run |
+| 7 | Contenteditable `[FOCUSED]` marker | `s07_contenteditable_composer_focused_prompt_marker` + Chrome fixture | Not run |
+| 8 | Electron `Document`/`TextPattern` composer | `s08_electron_composer_known_empty_vs_unavailable` (Mock) | Not run |
+| 9 | Antigravity ignored-input safe pause | `s09_ignored_input_composer_contradicted_no_duplicate_no_enter` (Mock) | Not run |
+| 10 | Element move / `RuntimeId` recovery | `s10_element_move_and_runtime_id_stale_target_recovery` (Mock) | Not run |
+| 11 | Focus loss / same-title split-pane switch | `s11_window_focus_loss_and_same_title_split_pane_switch` (Mock) | Not run |
+| 12 | Settling + caret blink + stale→updated readback | `s12_loading_settle_caret_suppression_and_stale_to_updated_readback` (Mock) | Not run |
+| 13 | Already-completed & `DoneGate` vetoes | `s13_already_completed_and_done_gate_vetoes` (Mock) | Not run |
+| 14 | Per-field duplicate text prevention | `s14_duplicate_text_prevention_scoped_per_field` (Mock) | Not run |
+| 15 | Double-Esc abort + `ACTIVE_LOST` fail-safe | `s15_double_esc_abort_and_watchdog_failsafe` (Mock) | Not run |
+| 16 | Human mouse takeover (`OPENFALL_EVENT_TAG`) | `s16_human_mouse_takeover_event_tag_isolation` (Mock) | Not run |
+| 17 | Invalid JSON + field-specific retry | `s17_invalid_model_response_and_validate_action_recovery` (Mock) | Not run |
+| 18 | 429 retry + `thinkingConfig` 400 fallback | `s18_provider_429_retry_and_thinking_config_400_fallback` (Loopback) | Not run |
+| 19 | Disconnected network graceful failure | `s19_disconnected_network_graceful_failure` (Loopback) | Not run |
+| 20 | Multi-step security fence, hard-deny, confirm & CSP | `s20_multistep_security_fence_hard_deny_confirm_and_csp` + `s20b_not_run_outcome_does_not_count_as_executed` | Not run |
 
-For an actual live provider comparison use a disposable Windows account or VM, a test key with a spend cap, and unsent drafts only. Record exact model/build and screen scaling. Verify the resulting app state directly, not the agent's own completion sentence.
+---
+
+## Historical Baseline Comparison (`187a2572` → `732d5d7`)
+
+Prior baseline verification preserved for traceability (synthetic text, mock env/inputs):
+
+| Scripted condition | Baseline (`187a2572`) | Updated (`732d5d7`) |
+|---|---|---|
+| Known editor stays empty after one typing attempt; planner says Done | **Done**, 2 provider decisions, 1 input attempt | **Paused**, 1 provider decision, 1 input attempt, no Enter |
+| Known editor starts as `old`; stale first read; following read shows `old Bonjour` | Done, 2 provider decisions, 1 input attempt (no wait) | Done, 2 provider decisions, 1 input attempt; delayed value observed |
+| 50 trace records | Full trace cloned per request | 15 cloned for provider, 50 retained for UI |
+
+Prior Freefall comparator smoke (`fa158a33c32015ba89e0bc81e23e38678ca09824` `done_recheck.retyped` in isolated offline Python): 3/3 assertions passed (two Ctrl+End appends flagged contradiction; select-all replacement allowed; first append allowed).
+
+---
+
+## Honest Limitations (Not Run)
+
+- **No paid live-provider benchmark** (no real Gemini/OpenRouter/OpenAI API spend, latency p95, or live token bill measurement).
+- **No live Antigravity build verification** (no live third-party Electron/Antigravity GUI driving).
+- **No live global desktop input E2E** (no injected double-Esc, real mouse takeover, or live messaging).
+- **No release-mode benchmark profile** (both examples above measured in `DEBUG`).
+- **No full multi-monitor rewrite, WGC capture replacement, or OS OCR benchmark.**
+
+For a live provider comparison, use a disposable Windows account or VM, a spend-capped test key, and unsent drafts only.

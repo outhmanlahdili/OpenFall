@@ -1,26 +1,48 @@
-# Implementation report
+# Implementation Report
 
-**Scope delivered:** focused changes to the Windows execution engine and an evidence-based comparison, not a wholesale port of Freefall. The original React/TypeScript/Tauri architecture, floating pill, voice workflow and BYOK settings remain in place.
+**Scope delivered:** Clean Rust/TypeScript re-implementation of Freefall's MIT-licensed reliability primitives inside OpenFall's existing single-process **Tauri v2 / Rust / React 19** architecture across **Phases 1–6** (following the baseline `732d5d7` fixes). No Python sidecar, no WebSocket protocol split, no mandatory second `Decider`/paid verifier model, and all OpenFall product/UX invariants preserved.
 
-| Area | Implemented change | Evidence |
-|---|---|---|
-| Action transport | `execute_blocking` forwards the clicked element or previously observed focused text element across the blocking-worker boundary. | Draft regression records that the dispatcher received the focused element. |
-| Windows input | `uia::FocusBinding` retains real UIA object identity across the typing operation. A combined Enter requires the same focused control, exact newly readable value, original foreground/geometry and no abort. | Fixture checks exact value, stale/changed focus, another control, whitespace, duplicate/new value and unreadable cases. |
-| Observation | An actual empty readable value is distinct from an unreadable value for a known focused editor. UIA readback preserves relevant whitespace. | Windows hidden-field fixture plus pure Rust checks. |
-| Draft outcome | Two consistent local reads of the previously focused field failing to show an attempted draft produce a pause; never resend. A later update can still complete. | Pinned baseline red/green replay in [the evidence ledger](13-testing-and-benchmarks.md). |
-| Focus progress | Recognize known transitions between different named writable fields, not element-ID or scroll churn alone. | `focused_field_switch_is_progress_but_geometry_or_id_churn_is_not`. |
-| Browser completion | Browser app suffix and requested brand now matter; a document named Chrome, or Chrome as a tab title in Firefox, cannot short-circuit the job as open Chrome. | `browser_name_in_document_or_other_browser_tab_is_not_completion`. |
-| Privacy + provider context | Mask typed payloads in trace and repeat hints, preserve approval detail, bound history copies, align Gemini Live's safety context. | New tests on trace, repeated typing, 50-record history. |
-| Known-target safety | Draft-only fallback refuses positively identified protected/read-only/disabled or non-editor targets. No verified editor for a combined submit means no typing and no Enter. An unknown rich editing surface remains available for a draft-only attempt. | Classification regression and native UIA fixture; opaque Electron behavior still needs a live run. |
-| Evaluation assets | Standalone network-disabled chat fixture and direct native Windows UI Automation smoke. | Both exercised independently on Windows. |
+---
 
-**Implementation commit:** [732d5d7](https://github.com/outhmanlahdili/OpenFall/commit/732d5d72d359e500727d14c35de77bff41411e7f). [Worker handoff](https://github.com/outhmanlahdili/OpenFall/blob/732d5d72d359e500727d14c35de77bff41411e7f/src-tauri/src/agent/orchestrator.rs#L891) · [Draft evidence](https://github.com/outhmanlahdili/OpenFall/blob/732d5d72d359e500727d14c35de77bff41411e7f/src-tauri/src/agent/orchestrator.rs#L62) · [Windows dispatch](https://github.com/outhmanlahdili/OpenFall/blob/732d5d72d359e500727d14c35de77bff41411e7f/src-tauri/src/lib.rs#L363) · [Focus identity](https://github.com/outhmanlahdili/OpenFall/blob/732d5d72d359e500727d14c35de77bff41411e7f/src-tauri/src/uia/win32.rs#L210) · [Exact draft proof](https://github.com/outhmanlahdili/OpenFall/blob/732d5d72d359e500727d14c35de77bff41411e7f/src-tauri/src/uia/mod.rs#L174) · [Privacy and trace](https://github.com/outhmanlahdili/OpenFall/blob/732d5d72d359e500727d14c35de77bff41411e7f/src-tauri/src/agent/orchestrator.rs#L1148) · [Provider context](https://github.com/outhmanlahdili/OpenFall/blob/732d5d72d359e500727d14c35de77bff41411e7f/src-tauri/src/agent/orchestrator.rs#L173) · [Browser completion](https://github.com/outhmanlahdili/OpenFall/blob/732d5d72d359e500727d14c35de77bff41411e7f/src-tauri/src/agent/site_search.rs#L12).
+## Phase 1–6 Summary
 
-The local no-model code graph was refreshed after the changes (1,561 nodes, 3,182 edges, 88 communities). Graph size is not a product performance metric.
+| Phase | Modules | Key Changes Delivered |
+|---:|---|---|
+| **1 — Core Types & UIA / Problem A** | `agent/types.rs`, `agent/mod.rs`, `uia/mod.rs`, `uia/win32.rs` | Shared `ActionOutcome` / `NotRunReason` / `VerificationStatus` / `TaskState` and optional `StepRecord` fields; persistent `CUIAutomation8` (`IUIAutomation2` `2000 ms` timeouts); removed `UIA_ValueValuePropertyId` from `CacheRequest`; 40-ancestor fail-closed `is_password_or_under`; `GetFocusedElement()`; `GetRuntimeId()`; `Document`/`Group`/`Custom`/`Pane` + `IUIAutomationTextPattern` (`65_536` chars); bounded foreground-only `SetFocus()` fallback; `hit_test_risk_context`; `is_taskbar` & `dialog_text`. |
+| **2 — Input Pacing, `ChangeGate` & `ActOrWait`** | `input/{mod,win32}.rs`, `capture/{mod,annotate,gate,settle}.rs` | `OPENFALL_EVENT_TAG` in `dwExtraInfo`; grapheme-cluster-atomic paced `SendInput` (`15 ms` gap, modifier/foreground/UIPI guards); 3-stage `ChangeGate` (byte equality, thumbnail MAD, `4×4` cell diff + `4×48 px` caret-blink suppression + `changed_rect`); adaptive `ActOrWait` settling (`settle.rs`); `is_taskbar` amber boxes & `[FOCUSED]` ring in `annotate.rs`. |
+| **3 — Safety, Privacy, Hooks & CSP** | `safety/{mod,hooks,privacy}.rs`, `storage/mod.rs`, `audio/stt.rs`, `tauri.conf.json`, `capabilities/*.json` | `RiskClass`-scoped `AllowTask` (`BTreeSet<RiskClass>`); non-overridable caret/ZWSP-normalized hard-deny shell tier; `ClickXy` modal `dialog_text` confirmation; `OPENFALL_EVENT_TAG` + atomic counters + `ACTIVE_LOST` hook fail-safe abort; visible exe-name password-manager blackout (pre- & post-capture) + `TypedSecretScrubber`; `SettingsStore` schema version/clamp/`.bak` backup; non-serializable `SttProvider`; strict WebView2 CSP + split per-window capabilities (`default`, `pill`, `overlay`, `settings`). |
+| **4 — Readback, `DoneGate`, `LoopDetector` & Glue** | `agent/{readback,done_gate,loop_detector,orchestrator}.rs`, `lib.rs`, `tests/agent_integration.rs` | Bounded `ReadbackVerifier` (`50 ms` first, `200 ms` max backoff, `900 ms` cap, doubled-text detection); zero-extra-call deterministic `DoneGate` (5 checks); `(title_lower, runtime_id, text)` duplicate guard + `dead_actions`; `ActionOutcome` routing replacing stringly-typed `is_recoverable_execution_error`; `Notify` wakeup; lightweight `pending_web_launch` polling; `ptt_hotkey` wiring & `VoiceIntent::Steer` enqueue; `MAX_HISTORY_STEPS_IN_PROMPT = 15` preserved. |
+| **5 — Providers, Gemini Live Fix & Prompts** | `providers/{mod,gemini,gemini_live,openai_compat,prompts}.rs` | Pooled `shared_http_client()` (`Policy::none()`, `10 s` connect, `180 s` local / `60 s` cloud timeouts), `UsageStats`, opaque `prompt_cache_key`, `thinkingConfig` & Ollama `think: false` / OpenRouter `reasoning` 400 strip-and-retry; **P0 fix** sending Gemini Live Turn 2+ screenshots inline via `clientContent.turns[0].parts[0].inlineData` before `toolResponse` + `x-goog-api-key` WS handshake fallback + `contextWindowCompression`; unified `CORE_SYSTEM_PROMPT` (`2,600` chars) + REST/Live adapters + conditional addenda + `<untrusted_ui>` fences with `sanitize_ui_text()`. |
+| **6 — Trace UI, Eval, Benchmarks, Docs & Graph** | `src/lib/{types,tauri}.ts`, `src/components/TraceDrawer.tsx`, `tests/agentStore.test.mjs`, `tests/eval_scenarios.rs`, `examples/bench_agent_loop.rs`, `AGENTS.md`, `README.md`, `docs/research/freefall/*`, `graphify-out/` | Exact PascalCase `VerificationStatus` + optional `StepRecord` fields in `types.ts`; synced `DEFAULT_PRESETS` fallback in `tauri.ts`; compact matte verification badge + `duration_ms` (`tabular-nums`) in `TraceDrawer.tsx`; 4 clippy fixes (`uia/mod.rs`, `safety/mod.rs`, `examples/bench_pipeline.rs`); 21-test `eval_scenarios.rs` + offline `bench_agent_loop.rs`; refreshed docs & code graph. |
 
-## Run
+---
 
-From the repository root:
+## Preserved Product Invariants
+
+- **`pill` window:** `contentProtected: false` (`44px` `h-11` bar inside `60px` window) so the floating bar remains visible in user screenshots; `overlay` retains `contentProtected: true` and `set_ignore_cursor_events(true)`.
+- **`Settings` window:** hides on close (`api.prevent_close()`).
+- **19 IPC commands** in `src-tauri/src/lib.rs:1569-1589` (incl. `list_provider_models`).
+- **`KeyVault`:** `keyring` v3 with `windows-native` feature, `x-goog-api-key`/bearer headers, `.without_url()`, body redaction, zero secrets in `git diff`.
+- **Matte graphite UI:** `#0E0E10` canvas, `#151517` surface, `1px border-white/[0.08]`, single `sky-400` accent, `tabular-nums`, zero glows/gradients/heavy shadows.
+
+---
+
+## Verification & Code Graph
+
+Exact outputs recorded in [13-testing-and-benchmarks.md](13-testing-and-benchmarks.md):
+- `pnpm build`: exit `0` (`49` modules, `316.96 kB` JS / `93.62 kB` gzip, `2.78 s`).
+- `node --test tests/agentStore.test.mjs`: exit `0` (`3/3` passed, `950.2111 ms`).
+- `cargo test --manifest-path src-tauri/Cargo.toml --lib --tests`: **`245/245` passed** (`211` lib + `13` integration + `21` eval).
+- `cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings`: exit `0` (`0` warnings, `0` errors, `1.95 s`).
+- `tests/windows/uia-fixture.ps1`: exit `0` (Fixture).
+- `tests/fixtures/draft-composer.html?selftest=1` (headless Chrome disposable temp profile): exit `0` (`data-test="passed"`, Fixture).
+- `graphify update .` (no LLM): exit `0` — **`2,255` nodes, `4,725` edges, `124` communities** (updated from `1,561` / `3,182` / `88`; graph size is not a runtime performance metric).
+
+Prompt sizes dropped from **`5,216` → `3,378` chars (`−35.2%`)** for `REST general` and **`3,805` → `2,709` chars (`−28.8%`)** for `LIVE system`.
+
+---
+
+## Run Commands
 
 ```powershell
 pnpm build
@@ -28,15 +50,25 @@ node --test tests/agentStore.test.mjs
 cargo test --manifest-path src-tauri/Cargo.toml
 cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
 powershell.exe -NoProfile -File tests/windows/uia-fixture.ps1
-pnpm tauri dev
+cargo run --manifest-path src-tauri/Cargo.toml --example bench_agent_loop
+cargo run --manifest-path src-tauri/Cargo.toml --example bench_pipeline
 ```
 
-Do not start a second dev server if one already owns port 1421. For manual testing, open `tests/fixtures/draft-composer.html` in a disposable browser profile. Select **Ignore typing** or **Move focus after typing** and use only an unsent synthetic draft. Never test messaging against a real recipient.
+Do not start a second dev server if one already owns port `1421`.
 
-## Remaining limits
+---
 
-- There is no general, app-independent proof of completion. Unsupported contenteditable and canvas apps may not expose a useful value, and OS input cannot atomically lock global focus. Unknown submit outcomes stop rather than silently resend.
-- The duplicate guard still covers the window/title rather than a persistent field identity across turns. This favors preventing duplicate submissions but can block legitimate repeat text in different fields.
-- No live Antigravity/paid-provider benchmark, cross-monitor physical input stress test, full 20-task real-desktop pass, latency p95, or CPU/memory comparison. See the [scenario matrix](13-testing-and-benchmarks.md).
-- More language-specific heuristics and a second planner were intentionally not added without controlled evidence. Test the current build on a disposable desktop before making broader claims.
-- Inspect the delivery commit with `git log -1 --oneline`; source baseline and reference SHA are in [the executive summary](00-executive-summary.md).
+## Prior Baseline Commit
+
+Baseline commit prior to this rebuild: [`e7777ee28d8e887e6d962fbfbdfaa221ad1c56f9`](https://github.com/outhmanlahdili/OpenFall/tree/e7777ee28d8e887e6d962fbfbdfaa221ad1c56f9) (tag `baseline-pre-nextgen`), incorporating the prior focused draft-verification commit [`732d5d7`](https://github.com/outhmanlahdili/OpenFall/commit/732d5d72d359e500727d14c35de77bff41411e7f). Freefall reference SHA: [`fa158a33c32015ba89e0bc81e23e38678ca09824`](https://github.com/walidboulanouar/freefall/tree/fa158a33c32015ba89e0bc81e23e38678ca09824) (MIT, v0.6.0).
+
+---
+
+## Remaining Limitations
+
+- **No paid live-provider benchmark:** cost, latency p95, and live accuracy across Gemini / OpenRouter / OpenAI / Ollama remain unmeasured.
+- **No live Antigravity build verification:** Electron/Antigravity composer behavior was exercised via isolated WinForms UIA, headless Chrome fixtures, and deterministic mock orchestrator tests — not against a live Antigravity window.
+- **No full multi-monitor rewrite:** `MOUSEEVENTF_VIRTUALDESK` virtual-desktop normalization across mixed-DPI monitors is deferred.
+- **No WGC capture replacement:** `Windows.Graphics.Capture` + WIC JPEG is deferred; primary-monitor GDI `BitBlt` is retained.
+- **No OS-level OCR:** `Windows.Media.Ocr` / Tesseract is not integrated.
+- **No live global desktop input E2E:** global `SendInput`, double-Esc, mouse takeover, and real-recipient messaging were intentionally never driven in CI.

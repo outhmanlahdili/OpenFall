@@ -1,5 +1,4 @@
 {
-  "3": "Gemini Live WebSocket Client",
   "5": "Privacy Blocklist & Integration Tests",
   "6": "Win32 Input & App Launcher",
   "7": "GitHub Release Workflow",
@@ -14,9 +13,7 @@
   "17": "Set-of-Mark Frame Annotator",
   "18": "Tauri Configuration",
   "20": "TypeScript Config",
-  "24": "Double-Esc & Risk Classifier",
   "26": "Safety Watchdog Lifecycle",
-  "28": "Prompt Builder & JSON Parser",
   "34": "AgentPhase State Enum",
   "36": "Low-Level Hook Callbacks",
   "42": "STT Provider Variants",

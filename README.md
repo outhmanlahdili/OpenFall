@@ -14,7 +14,7 @@ OpenFall gives you a lightweight, Skydive-style floating desktop agent powered b
 ## Key Features
 
 - **Hybrid Grounding Engine:** Combines live screen capture + block-hash diffing, the native Windows `UIAutomation` accessibility tree (short element IDs), and pure-vision normalized `[0..1000]` coordinate fallback for canvas/game/remote apps.
-- **Skydive-Style Floating Pill & Overlay:** Always-on-top frameless command pill + full-screen click-through perimeter halo and click ripples, both excluded from screen capture (`set_content_protected(true)` / `WDA_EXCLUDEFROMCAPTURE`).
+- **Skydive-Style Floating Pill & Overlay:** Always-on-top frameless command pill (`contentProtected: false` so it remains visible in user screenshots) + full-screen click-through perimeter halo and click ripples (`overlay` excluded from screen capture via `set_content_protected(true)` / `WDA_EXCLUDEFROMCAPTURE`).
 - **Voice-First Push-to-Talk (`Ctrl+Space`):** Speak your command naturally with fast free STT via Groq (`whisper-large-v3-turbo`).
 - **Bring Your Own Key (or Go 100% Local):** Switch effortlessly between free-tier cloud vision APIs, Gemini Live WebSocket streaming scaffold, OpenRouter `:free` routes, local Ollama/LM Studio models, or any custom OpenAI-compatible URL.
 - **Human-in-the-Loop Safety:** Built-in emergency abort, mouse takeover pause, high-risk confirmation gates, sensitive window blocklist, and OS-native secret storage.
@@ -72,7 +72,7 @@ pnpm tauri build --bundles nsis,msi
 Computer-use agents can click and type on your behalf — OpenFall enforces layered guardrails by default:
 
 - **Windows Credential Manager (`keyring`):** API keys are stored in the OS vault, never logged or saved in plaintext.
-- **Capture Exclusion (`WDA_EXCLUDEFROMCAPTURE`):** OpenFall's pill and overlay are hidden from screenshots so the agent cannot see or click its own UI.
+- **Overlay Capture Exclusion (`WDA_EXCLUDEFROMCAPTURE`):** OpenFall's click-through `overlay` has `contentProtected: true` so halos and ripples are excluded from screenshots, while `pill` keeps `contentProtected: false` so the floating bar remains visible in user screenshots (OpenFall's UIA walker still skips OpenFall's own windows).
 - **Double-`Esc` Emergency Abort:** Tap `Esc` twice to immediately stop the agent loop.
 - **Physical Mouse-Move Takeover Detection:** Move your mouse during execution to pause automation and instantly regain control.
 - **High-Risk Action Confirmation Gate:** Prompts before destructive actions (deletions, risky terminal commands, payments/checkout, sending messages, password inputs).
@@ -88,7 +88,7 @@ See [SECURITY.md](SECURITY.md) for the full threat model and responsible disclos
 OpenFall pairs a native **Rust** control plane with a **React 19** multi-window UI inside **Tauri v2**:
 
 ```text
-  [ PillWindow ]  (floating command bar, capture-excluded)
+  [ PillWindow ]  (floating command bar, contentProtected: false)
   [ OverlayWindow ] (click-through halo & click ripples, capture-excluded)
   [ SettingsWindow ] (BYOK keys, presets, hotkeys, safety config)
           │
