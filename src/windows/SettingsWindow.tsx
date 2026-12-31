@@ -1240,10 +1240,10 @@ export function SettingsWindow() {
                           htmlFor="openfall-mouse-speed"
                           className="block text-[13px] font-medium text-[#F5F5F7]"
                         >
-                          Mouse speed
+                          Agent cursor speed
                         </label>
                         <p className="mt-0.5 text-xs text-[#8E8E93]">
-                          Cursor motion speed between actions
+                          How fast OpenFall’s cursor moves between actions
                         </p>
                       </div>
                       <div className="flex items-center gap-3">

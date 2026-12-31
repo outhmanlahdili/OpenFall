@@ -114,6 +114,7 @@ export interface OpenFallEventMap {
   "agent:step": StepRecord;
   "agent:confirm": ConfirmRequest;
   "overlay:active": OverlayActivePayload;
+  "overlay:cursor": { x: number; y: number };
   "overlay:ripple": OverlayRipplePayload;
   "voice:state": VoiceStatePayload;
   "voice:meter": { level: number; bands: number[]; speaking: boolean };

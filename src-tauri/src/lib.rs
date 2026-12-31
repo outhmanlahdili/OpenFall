@@ -22,7 +22,8 @@ use audio::{
 use capture::gate::ChangeGate;
 use capture::settle::{wait_until_settled_with, ChurnTracker, SettleConfig};
 use capture::{normalized_to_physical, physical_to_normalized};
-use input::MouseButton;
+#[cfg(windows)]
+use input::pointer;
 use providers::{build_provider, default_presets, GeminiLiveProvider, ProviderPreset, VisionProvider};
 use safety::{
     check_visible_sensitive_windows, classify_risk, is_hard_denied_action, RiskClass,
@@ -74,6 +75,7 @@ pub struct AppState {
 }
 
 struct WindowsAgentEnv {
+    cursor: Mutex<(i32, i32)>,
     goal: String,
     observed_view: Mutex<(usize, u32, u32)>,
     app: AppHandle,
@@ -136,6 +138,37 @@ pub fn compute_non_overlapping_pill_pos(
 }
 
 impl WindowsAgentEnv {
+    fn cursor_position(&self) -> (i32, i32) {
+        *self.cursor.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn show_cursor(&self, (x, y): (i32, i32)) {
+        *self.cursor.lock().unwrap_or_else(|e| e.into_inner()) = (x, y);
+        let _ = self.app.emit("overlay:cursor", tauri::PhysicalPosition::new(x, y));
+    }
+
+    fn glide(
+        &self,
+        destination: (i32, i32),
+        speed: u8,
+        mut on_move: impl FnMut((i32, i32)) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let start = self.cursor_position();
+        let dx = (destination.0 - start.0) as f64;
+        let dy = (destination.1 - start.1) as f64;
+        let length = dx.hypot(dy);
+        let steps = (length / (speed.clamp(10, 100) as f64 * 0.85)).ceil().clamp(1.0, 36.0) as u32;
+        for point in input::lerp_cursor_path(start, destination, steps) {
+            if self.is_aborted() {
+                return Err("Pointer action stopped.".into());
+            }
+            on_move(point)?;
+            self.show_cursor(point);
+            std::thread::sleep(Duration::from_millis(12));
+        }
+        Ok(())
+    }
+
     fn resolve_target(&self, action: &AgentAction, elements: &[UiElement], w: u32, h: u32) -> Result<Option<(i32, i32)>, String> {
         match action {
             AgentAction::ClickElement { id } => {
@@ -254,8 +287,7 @@ impl WindowsAgentEnv {
             .check_rgb(&raw.resized);
         raw.changed = verdict.changed;
 
-        let cursor_norm = input::get_cursor_pos()
-            .ok()
+        let cursor_norm = Some(self.cursor_position())
             .filter(|&(x, y)| (x as u32) < raw.width && (y as u32) < raw.height)
             .map(|(cx, cy)| physical_to_normalized(cx, cy, raw.width, raw.height));
 
@@ -457,7 +489,7 @@ impl AgentEnvironment for WindowsAgentEnv {
                     }
                 };
                 self.ensure_pill_clear_of(x, y, w, h)?;
-                input::move_mouse_smooth(x, y, speed_percent)?;
+                self.glide((x, y), speed_percent, |_| Ok(()))?;
                 let clicked_el = match action {
                     AgentAction::ClickElement { id } => {
                         let Some(el) = elements
@@ -482,21 +514,19 @@ impl AgentEnvironment for WindowsAgentEnv {
                 }
                 if capture::foreground_id() != view.0
                     || capture::get_screen_dimensions() != (w, h)
-                    || input::get_cursor_pos()? != (x, y)
                 {
                     return Ok(ActionOutcome::NotRun {
                         reason: NotRunReason::StaleTarget,
                         message: "Click target not found in current view".into(),
                     });
                 }
-                let button = if matches!(action, AgentAction::RightClickXy { .. }) {
-                    MouseButton::Right
-                } else {
-                    MouseButton::Left
-                };
-                let double = matches!(action, AgentAction::DoubleClickXy { .. });
-                input::click_at_cursor(x, y, button, double)?;
-                tracing::info!(w, h, x, y, "Verified physical click");
+                #[cfg(windows)]
+                pointer::Target::at((x, y))?.click(
+                    matches!(action, AgentAction::RightClickXy { .. }),
+                    matches!(action, AgentAction::DoubleClickXy { .. }),
+                )?;
+                #[cfg(not(windows))]
+                return Err("Independent pointer requires Windows.".into());
 
                 // Bounded foreground-only SetFocus fallback when clicking an editable
                 // wrapper control failed to leave focus inside a writable field.
@@ -667,7 +697,18 @@ impl AgentEnvironment for WindowsAgentEnv {
                 })
             }
             AgentAction::Scroll { delta_y } => {
-                input::scroll(*delta_y)?;
+                #[cfg(windows)]
+                {
+                    let position = pointer::scroll_position(self.cursor_position(), w, h);
+                    self.ensure_pill_clear_of(position.0, position.1, w, h)?;
+                    self.glide(position, speed_percent, |_| Ok(()))?;
+                    if self.is_aborted() || capture::foreground_id() != view.0 {
+                        return Err("Scroll target not found in current view".into());
+                    }
+                    pointer::Target::at(position)?.scroll(*delta_y)?;
+                }
+                #[cfg(not(windows))]
+                return Err("Independent pointer requires Windows.".into());
                 self.settle_adaptive(40, 80, 20);
                 Ok(ActionOutcome::Ran {
                     cursor: None,
@@ -694,7 +735,21 @@ impl AgentEnvironment for WindowsAgentEnv {
                     w,
                     h,
                 )?;
-                input::drag(fx, fy, tx, ty, speed_percent)?;
+                #[cfg(windows)]
+                {
+                    self.glide((fx, fy), speed_percent, |_| Ok(()))?;
+                    if self.is_aborted() || view != (capture::foreground_id(), w, h)
+                        || capture::get_screen_dimensions() != (w, h)
+                    {
+                        return Err("Drag target not found in current view".into());
+                    }
+                    let mut target = pointer::Target::at((fx, fy))?;
+                    target.press(false)?;
+                    self.glide((tx, ty), speed_percent, |point| target.drag_to(point))?;
+                    target.release()?;
+                }
+                #[cfg(not(windows))]
+                return Err("Independent pointer requires Windows.".into());
                 self.settle_adaptive(60, 120, 25);
                 Ok(ActionOutcome::Ran {
                     cursor: Some((tx, ty)),
@@ -821,6 +876,7 @@ impl AgentEnvironment for WindowsAgentEnv {
         if let Some(overlay) = self.app.get_webview_window("overlay") {
             if active {
                 let _ = overlay.set_ignore_cursor_events(true);
+                self.show_cursor(self.cursor_position());
                 let _ = overlay.show();
             } else {
                 let _ = overlay.hide();
@@ -1379,7 +1435,13 @@ async fn start_task_internal(prompt: String, app: AppHandle) -> Result<(), Strin
         gate.clear_sensitive();
     }
 
+    let (width, height) = capture::get_screen_dimensions();
+    #[cfg(windows)]
+    let initial_cursor = pointer::foreground_center(width, height);
+    #[cfg(not(windows))]
+    let initial_cursor = ((width / 2) as i32, (height / 2) as i32);
     let env = Arc::new(WindowsAgentEnv {
+        cursor: Mutex::new(initial_cursor),
         goal: trimmed.to_lowercase(),
         observed_view: Mutex::default(),
         app: app.clone(),

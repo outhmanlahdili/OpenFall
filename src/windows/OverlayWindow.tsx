@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 import { onEvent } from "../lib/tauri";
 
+const cursorImage = new URL("../assets/agent-cursor.jpg", import.meta.url).href;
+
 interface ClickRipple {
   id: number;
   x: number;
@@ -13,6 +15,7 @@ const MAX_ACTIVE_RIPPLES = 12;
 
 export function OverlayWindow() {
   const [active, setActive] = useState(false);
+  const cursorRef = useRef<HTMLDivElement>(null);
   const [ripples, setRipples] = useState<ClickRipple[]>([]);
   const nextIdRef = useRef(1);
   const timersRef = useRef<Set<number>>(new Set());
@@ -43,6 +46,15 @@ export function OverlayWindow() {
           timersRef.current.clear();
           setRipples([]);
         }
+      })
+    );
+
+    register(
+      onEvent("overlay:cursor", ({ x, y }) => {
+        const cursor = cursorRef.current;
+        if (!cursor || !Number.isFinite(x) || !Number.isFinite(y)) return;
+        const scale = window.devicePixelRatio || 1;
+        cursor.style.transform = `translate3d(${x / scale}px, ${y / scale}px, 0)`;
       })
     );
 
@@ -120,6 +132,29 @@ export function OverlayWindow() {
           )}
         </div>
       ))}
+      <div
+        ref={cursorRef}
+        className="fixed left-0 top-0 will-change-transform"
+        style={{
+          visibility: active ? "visible" : "hidden",
+          filter: "drop-shadow(0 1px 1px #00283a99) drop-shadow(0 0 4px #42c9ff9c)",
+        }}
+      >
+        {/* The bottom-right point of the supplied artwork is the hotspot. */}
+        <img
+          src={cursorImage}
+          alt=""
+          draggable={false}
+          className="absolute max-w-none"
+          style={{
+            width: 44,
+            height: 44,
+            left: -32.65,
+            top: -32.2,
+            clipPath: "polygon(11.7% 38.4%, 50.3% 44.1%, 55.6% 19.1%, 74.2% 73.2%)",
+          }}
+        />
+      </div>
     </div>
   );
 }
