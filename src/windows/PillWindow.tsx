@@ -15,6 +15,7 @@ import {
 } from "@hugeicons/core-free-icons";
 import { ConfirmModal } from "../components/ConfirmModal";
 import { TraceDrawer } from "../components/TraceDrawer";
+import { VoiceGlow } from "../components/VoiceGlow";
 import {
   openSettingsWindow,
   pauseTask,
@@ -66,6 +67,7 @@ export function PillWindow() {
   const traceButtonRef = useRef<HTMLButtonElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const lastTranscriptSeqRef = useRef(0);
+  const voiceLevelRef = useRef(0);
 
   const status = useAgentStore((s) => s.status);
   const running = useAgentStore((s) => s.overlayActive);
@@ -143,6 +145,10 @@ export function PillWindow() {
   const isTranscribing = voice.state === "transcribing";
   const canSubmit = Boolean(command.trim()) && !isRecording && !isTranscribing && !starting;
   const clampedLevel = Math.min(1, Math.max(0.08, voice.level || 0));
+
+  useEffect(() => {
+    voiceLevelRef.current = isRecording ? Math.max(0.16, voice.level || 0) : 0;
+  }, [isRecording, voice.level]);
 
   const visibleError =
     localError ??
@@ -300,189 +306,208 @@ export function PillWindow() {
           }
         }
       }}
-      className="openfall-scroll flex max-h-[480px] w-full flex-col items-center gap-2 overflow-y-auto p-2 [&>*]:shrink-0"
+      className="openfall-scroll flex max-h-[480px] w-full flex-col items-center gap-2 overflow-y-auto p-1.5 [&>*]:shrink-0"
     >
-      {/* Minimal movable matte capsule bar */}
-      <form
-        aria-label={tooltip}
-        onSubmit={(e) => void handleSubmit(e)}
-        onMouseDown={startWindowDrag}
-        data-expanded={Boolean(command || showControls || traceOpen || pendingConfirm || visibleError || isRecording || isTranscribing)}
-        className="island openfall-floating flex h-11 w-full items-center gap-2 rounded-full border border-white/[0.12] bg-[#09090B] pl-2.5 pr-1.5"
+      {/* Movable dark command bar with reactive bottom-edge Voice Glow */}
+      <VoiceGlow
+        data-expanded={Boolean(
+          command || showControls || traceOpen || pendingConfirm || visibleError || isRecording || isTranscribing
+        )}
+        level={() => voiceLevelRef.current}
+        processing={isTranscribing || isActive}
+        paused={isPaused}
+        active={!visibleError}
+        strength={isRecording ? 1 : isActive || isTranscribing ? 0.92 : 0.78}
+        className="island w-full rounded-2xl"
       >
-        <div
-          className="island-mark flex h-8 w-7 shrink-0 cursor-grab items-center justify-center gap-[2px] active:cursor-grabbing"
-          data-tauri-drag-region
-          title={`Drag to move - ${tooltip}`}
+        <form
+          aria-label={tooltip}
+          onSubmit={(e) => void handleSubmit(e)}
+          onMouseDown={startWindowDrag}
+          className="openfall-floating relative flex h-12 w-full items-center gap-2 rounded-2xl border border-white/[0.12] bg-[#09090B] pl-3 pr-2 transition-[border-color] duration-150"
         >
-          {["h-1.5", "h-3", "h-4", "h-2.5", "h-1.5"].map((height, index) => (
+          <div
+            className="island-mark flex h-8 w-5 shrink-0 cursor-grab items-center justify-center active:cursor-grabbing"
+            data-tauri-drag-region
+            title={`Drag to move - ${tooltip}`}
+          >
             <span
-              key={index}
               aria-hidden="true"
               data-tauri-drag-region
-              className={`w-0.5 rounded-full ${height} ${meta.dot}`}
+              className={`h-1.5 w-1.5 rounded-full ${meta.dot}`}
             />
-          ))}
-        </div>
+          </div>
 
-        {/* Command input */}
-        <input
-          ref={inputRef}
-          aria-label="Desktop task"
-          readOnly={showControls || isRecording || isTranscribing}
-          type="text"
-          value={command}
-          onChange={(e) => setCommand(e.target.value)}
-          onKeyDown={handleInputKeyDown}
-          placeholder={
-            isRecording
-              ? "Listening..."
-              : isTranscribing
-                ? "Transcribing..."
-                : showControls
-                  ? status.last_action || meta.label
-                  : "Ask OpenFall"
-          }
-          className={`min-w-0 flex-1 bg-transparent text-[13px] leading-5 tracking-[-0.005em] text-[#F5F5F7] placeholder-[#98989F] outline-none ${
-            showControls || isRecording || isTranscribing
-              ? "cursor-grab active:cursor-grabbing"
-              : ""
-          }`}
-        />
-
-        {/* Right minimal action cluster */}
-        <div className="flex shrink-0 items-center gap-0.5">
-          {showControls ? (
-            <>
-              <span
-                className="px-1.5 text-[11px] tabular-nums text-[#8E8E93]"
-                title={`Step ${status.steps_completed} of ${settings.max_steps || 25}`}
-              >
-                {stepCurrent}/{stepLimit}
-              </span>
-              <button
-                type="button"
-                disabled={phase === "confirming"}
-                onClick={() => void handlePauseResume()}
-                aria-label={isPaused ? "Resume task" : "Pause task"}
-                title={isPaused ? "Resume task" : "Pause task"}
-                className={`flex h-8 w-8 items-center justify-center rounded-full text-[#A1A1A6] transition-[color,background-color,transform] duration-100 hover:bg-white/[0.08] hover:text-[#F5F5F7] disabled:opacity-40 ${FOCUS_RING}`}
-              >
-                {isPaused ? (
-                  <HugeiconsIcon icon={PlayIcon} className="h-4 w-4" strokeWidth={1.6} />
-                ) : (
-                  <HugeiconsIcon icon={PauseIcon} className="h-4 w-4" strokeWidth={1.6} />
-                )}
-              </button>
-              <button
-                type="button"
-                onClick={() => void handleStop()}
-                aria-label="Stop task"
-                title="Stop task (Esc twice)"
-                className={`flex h-8 w-8 items-center justify-center rounded-full text-rose-400 transition-[color,background-color,transform] duration-100 hover:bg-rose-400/15 ${FOCUS_RING}`}
-              >
-                <HugeiconsIcon icon={StopIcon} className="h-4 w-4" strokeWidth={1.6} />
-              </button>
-            </>
-          ) : (
-            <>
-              {/* Voice toggle */}
-              <button
-                type="button"
-                onClick={() => void handleVoiceToggle()}
-                disabled={isTranscribing || starting}
-                aria-busy={isTranscribing}
-                aria-label={isRecording ? "Stop recording" : isTranscribing ? "Transcribing audio" : "Voice input"}
-                title={
-                  isRecording
-                    ? "Stop recording"
-                    : isTranscribing
-                      ? "Transcribing..."
-                      : `Voice input (${settings.ptt_hotkey || "Ctrl+Space"})`
-                }
-                className={`flex h-8 w-8 items-center justify-center rounded-full transition-[color,background-color,transform] duration-100 disabled:opacity-40 ${FOCUS_RING} ${
-                  isRecording
-                    ? "bg-sky-400/15 text-sky-400"
-                    : isTranscribing
-                      ? "bg-white/[0.08] text-sky-400"
-                      : "text-[#A1A1A6] hover:bg-white/[0.08] hover:text-[#F5F5F7]"
-                }`}
-              >
-                {isRecording ? (
-                  <span className="flex h-3.5 items-center gap-[2px]" aria-label="Recording audio">
-                    {WAVE_WEIGHTS.map((weight, idx) => (
-                      <span
-                        key={idx}
-                        style={{
-                          height: `${Math.round(Math.max(4, Math.min(12, 4 + clampedLevel * 8 * weight)))}px`,
-                        }}
-                        className="w-[2px] rounded-full bg-sky-400 transition-[height] duration-75"
-                      />
-                    ))}
-                  </span>
-                ) : isTranscribing ? (
-                  <HugeiconsIcon icon={Loading03Icon} className="h-4 w-4 animate-spin" strokeWidth={1.6} />
-                ) : (
-                  <HugeiconsIcon icon={Mic01Icon} className="h-4 w-4" strokeWidth={1.6} />
-                )}
-              </button>
-
-              {/* Contextual submit button — appears only when text is entered */}
-              <div
-                className={`flex justify-center transition-[width,opacity,scale] duration-200 ease-out ${
-                  canSubmit ? "w-8 scale-100 opacity-100" : "pointer-events-none w-0 scale-75 opacity-0"
-                }`}
-              >
-                <button
-                  disabled={!canSubmit}
-                  aria-hidden={!canSubmit}
-                  type="submit"
-                  aria-label="Run task"
-                  title="Run task (Enter)"
-                  className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[#F5F5F7] text-[#0E0E10] shadow-[inset_0_0.5px_0_rgba(255,255,255,0.65)] transition-[background-color,transform] duration-100 hover:bg-white ${FOCUS_RING}`}
-                >
-                  <HugeiconsIcon icon={ArrowUp02Icon} className="h-4 w-4" strokeWidth={2} />
-                </button>
-              </div>
-            </>
-          )}
-
-          {/* Trace drawer toggle */}
-          <button
-            ref={traceButtonRef}
-            type="button"
-            disabled={Boolean(pendingConfirm)}
-            onClick={toggleTraceOpen}
-            aria-label={traceOpen && !pendingConfirm ? "Hide action trace" : "Show action trace"}
-            aria-expanded={traceOpen && !pendingConfirm}
-            title={
-              pendingConfirm
-                ? "Resolve confirmation to view trace"
-                : traceOpen
-                  ? "Hide action trace (Esc)"
-                  : "Show action trace"
+          {/* Command input */}
+          <input
+            ref={inputRef}
+            aria-label="Desktop task"
+            readOnly={showControls || isRecording || isTranscribing}
+            type="text"
+            value={command}
+            onChange={(e) => setCommand(e.target.value)}
+            onKeyDown={handleInputKeyDown}
+            placeholder={
+              isRecording
+                ? "Listening..."
+                : isTranscribing
+                  ? "Transcribing..."
+                  : showControls
+                    ? status.last_action || meta.label
+                    : "Ask OpenFall"
             }
-            className={`flex h-8 w-8 items-center justify-center rounded-full disabled:opacity-40 ${FOCUS_RING} ${
-              traceOpen && !pendingConfirm
-                ? "bg-white/[0.10] text-[#F5F5F7]"
-                : "text-[#A1A1A6] hover:bg-white/[0.08] hover:text-[#F5F5F7]"
+            className={`min-w-0 flex-1 bg-transparent text-[13px] leading-5 tracking-[-0.005em] text-[#F5F5F7] placeholder-[#98989F] outline-none ${
+              showControls || isRecording || isTranscribing
+                ? "cursor-grab active:cursor-grabbing"
+                : ""
             }`}
-          >
-            <HugeiconsIcon icon={HistoryIcon} className="h-4 w-4 shrink-0" strokeWidth={1.6} />
-          </button>
+          />
 
-          {/* Settings button */}
-          <button
-            type="button"
-            onClick={() => void handleOpenSettings()}
-            aria-label="Open settings"
-            title="Open settings"
-            className={`flex h-8 w-8 items-center justify-center rounded-full text-[#A1A1A6] transition-[color,background-color,transform] duration-100 hover:bg-white/[0.08] hover:text-[#F5F5F7] ${FOCUS_RING}`}
-          >
-            <HugeiconsIcon icon={Settings02Icon} className="h-4 w-4" strokeWidth={1.6} />
-          </button>
-        </div>
-      </form>
+          {/* Right action cluster */}
+          <div className="flex shrink-0 items-center gap-1">
+            {showControls ? (
+              <>
+                <span
+                  className="px-1.5 text-[11px] tabular-nums text-[#8E8E93]"
+                  title={`Step ${status.steps_completed} of ${settings.max_steps || 25}`}
+                >
+                  {stepCurrent}/{stepLimit}
+                </span>
+                <button
+                  type="button"
+                  disabled={phase === "confirming"}
+                  onClick={() => void handlePauseResume()}
+                  aria-label={isPaused ? "Resume task" : "Pause task"}
+                  title={isPaused ? "Resume task" : "Pause task"}
+                  className={`flex h-8 w-8 items-center justify-center rounded-full text-[#A1A1A6] transition-[color,background-color,transform] duration-100 hover:bg-white/[0.08] hover:text-[#F5F5F7] disabled:opacity-40 ${FOCUS_RING}`}
+                >
+                  {isPaused ? (
+                    <HugeiconsIcon icon={PlayIcon} className="h-4 w-4" strokeWidth={1.6} />
+                  ) : (
+                    <HugeiconsIcon icon={PauseIcon} className="h-4 w-4" strokeWidth={1.6} />
+                  )}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleStop()}
+                  aria-label="Stop task"
+                  title="Stop task (Esc twice)"
+                  className={`flex h-8 w-8 items-center justify-center rounded-full text-rose-400 transition-[color,background-color,transform] duration-100 hover:bg-rose-400/15 ${FOCUS_RING}`}
+                >
+                  <HugeiconsIcon icon={StopIcon} className="h-4 w-4" strokeWidth={1.6} />
+                </button>
+              </>
+            ) : (
+              <>
+                {/* Contextual submit button — appears when text is entered */}
+                <div
+                  className={`flex justify-center transition-[width,opacity,scale] duration-200 ease-out ${
+                    canSubmit ? "w-8 scale-100 opacity-100" : "pointer-events-none w-0 scale-75 opacity-0"
+                  }`}
+                >
+                  <button
+                    disabled={!canSubmit}
+                    aria-hidden={!canSubmit}
+                    type="submit"
+                    aria-label="Run task"
+                    title="Run task (Enter)"
+                    className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[#F5F5F7] text-[#0E0E10] shadow-[inset_0_0.5px_0_rgba(255,255,255,0.65)] transition-[background-color,transform] duration-100 hover:bg-white ${FOCUS_RING}`}
+                  >
+                    <HugeiconsIcon icon={ArrowUp02Icon} className="h-4 w-4" strokeWidth={2} />
+                  </button>
+                </div>
+
+                {/* Listen / Stop white pill button matching Voice Glow */}
+                <button
+                  type="button"
+                  onClick={() => void handleVoiceToggle()}
+                  disabled={isTranscribing || starting}
+                  aria-busy={isTranscribing}
+                  aria-pressed={isRecording}
+                  aria-label={isRecording ? "Stop recording" : isTranscribing ? "Transcribing audio" : "Voice input"}
+                  title={
+                    isRecording
+                      ? "Stop recording"
+                      : isTranscribing
+                        ? "Transcribing..."
+                        : `Voice input (${settings.ptt_hotkey || "Ctrl+Space"})`
+                  }
+                  className={`flex h-8 items-center justify-center gap-1.5 rounded-full px-3 text-xs font-medium transition-[color,background-color,transform] duration-100 disabled:opacity-45 ${FOCUS_RING} ${
+                    isRecording
+                      ? "bg-[#F5F5F7] text-[#0E0E10] hover:bg-white"
+                      : isTranscribing
+                        ? "bg-white/[0.12] text-[#F5F5F7]"
+                        : canSubmit
+                          ? "w-8 px-0 text-[#A1A1A6] hover:bg-white/[0.08] hover:text-[#F5F5F7]"
+                          : "bg-[#F5F5F7] text-[#0E0E10] hover:bg-white"
+                  }`}
+                >
+                  {isRecording ? (
+                    <>
+                      <span className="flex h-3.5 items-center gap-[2px]" aria-label="Recording audio">
+                        {WAVE_WEIGHTS.map((weight, idx) => (
+                          <span
+                            key={idx}
+                            style={{
+                              height: `${Math.round(Math.max(4, Math.min(12, 4 + clampedLevel * 8 * weight)))}px`,
+                            }}
+                            className="w-[2px] rounded-full bg-[#0E0E10] transition-[height] duration-75"
+                          />
+                        ))}
+                      </span>
+                      <span>Stop</span>
+                    </>
+                  ) : isTranscribing ? (
+                    <HugeiconsIcon icon={Loading03Icon} className="h-3.5 w-3.5 animate-spin" strokeWidth={1.8} />
+                  ) : canSubmit ? (
+                    <HugeiconsIcon icon={Mic01Icon} className="h-4 w-4" strokeWidth={1.6} />
+                  ) : (
+                    <>
+                      <HugeiconsIcon icon={Mic01Icon} className="h-3.5 w-3.5" strokeWidth={1.9} />
+                      <span>Listen</span>
+                    </>
+                  )}
+                </button>
+              </>
+            )}
+
+            {/* Trace drawer toggle */}
+            <button
+              ref={traceButtonRef}
+              type="button"
+              disabled={Boolean(pendingConfirm)}
+              onClick={toggleTraceOpen}
+              aria-label={traceOpen && !pendingConfirm ? "Hide action trace" : "Show action trace"}
+              aria-expanded={traceOpen && !pendingConfirm}
+              title={
+                pendingConfirm
+                  ? "Resolve confirmation to view trace"
+                  : traceOpen
+                    ? "Hide action trace (Esc)"
+                    : "Show action trace"
+              }
+              className={`flex h-8 w-8 items-center justify-center rounded-full disabled:opacity-40 ${FOCUS_RING} ${
+                traceOpen && !pendingConfirm
+                  ? "bg-white/[0.10] text-[#F5F5F7]"
+                  : "text-[#A1A1A6] hover:bg-white/[0.08] hover:text-[#F5F5F7]"
+              }`}
+            >
+              <HugeiconsIcon icon={HistoryIcon} className="h-4 w-4 shrink-0" strokeWidth={1.6} />
+            </button>
+
+            {/* Settings button */}
+            <button
+              type="button"
+              onClick={() => void handleOpenSettings()}
+              aria-label="Open settings"
+              title="Open settings"
+              className={`flex h-8 w-8 items-center justify-center rounded-full text-[#A1A1A6] transition-[color,background-color,transform] duration-100 hover:bg-white/[0.08] hover:text-[#F5F5F7] ${FOCUS_RING}`}
+            >
+              <HugeiconsIcon icon={Settings02Icon} className="h-4 w-4" strokeWidth={1.6} />
+            </button>
+          </div>
+        </form>
+      </VoiceGlow>
 
       {phase === "paused" && !running && !status.error_message && (
         <p

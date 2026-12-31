@@ -50,15 +50,15 @@
 }
 
 .island {
-  max-width: 396px;
-  transition: max-width 320ms var(--of-settle), border-color 180ms ease;
+  max-width: 416px;
+  transition: max-width 320ms var(--of-settle);
 }
 
 .island[data-expanded="true"] {
   max-width: 464px;
 }
 
-.island:focus-within {
+.island:focus-within > form {
   border-color: rgb(255 255 255 / 23%);
 }
 
@@ -72,11 +72,11 @@
 }
 
 .island-mark span {
-  transition: height 220ms var(--of-settle), background-color 180ms;
+  transition: transform 220ms var(--of-settle), background-color 180ms;
 }
 
 .island-mark:hover span {
-  height: 6px;
+  transform: scale(1.25);
 }
 
 /* Click feedback ripple on OverlayWindow */
