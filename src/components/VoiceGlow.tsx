@@ -15,6 +15,8 @@ const LOBE_COUNT = 7;
 export interface VoiceGlowProps {
   /** Audio/activity level in 0..1, or a per-frame getter for 60fps updates without re-renders. */
   level?: number | (() => number);
+  /** Optional 7-band Hz spectrum energies (0..1) driving each lobe independently. */
+  bands?: readonly number[] | (() => readonly number[] | null | undefined);
   /** Gathers lobes into a tighter spectrum beam that sweeps side-to-side. */
   processing?: boolean;
   /** Fades the glow overlay in/out smoothly. */
@@ -53,19 +55,20 @@ function buildPalette(colors?: string[]): string[] {
 
 export function VoiceGlow({
   level = 0,
+  bands,
   processing = false,
   active = true,
   paused = false,
   colors,
-  sensitivity = 1.5,
+  sensitivity = 1.35,
   threshold = 0.04,
-  attack = 0.06,
-  release = 0.35,
-  reach = 0.88,
+  attack = 0.045,
+  release = 0.22,
+  reach = 1.08,
   spread = 0.82,
   flow = 0.5,
   bend = 0.5,
-  idle = 0.14,
+  idle = 0.11,
   strength = 0.95,
   blur = 14,
   className = "",
@@ -78,6 +81,7 @@ export function VoiceGlow({
 
   const stateRef = useRef({
     level,
+    bands,
     processing,
     active,
     paused,
@@ -95,6 +99,7 @@ export function VoiceGlow({
 
   stateRef.current = {
     level,
+    bands,
     processing,
     active,
     paused,
@@ -166,7 +171,8 @@ export function VoiceGlow({
     let rafId = 0;
     let lastTs = performance.now();
     let elapsed = 0;
-    let envelope = 0;
+    const envelopes = new Float32Array(LOBE_COUNT);
+    const smoothedBands = new Float32Array(LOBE_COUNT);
     let procBlend = stateRef.current.processing ? 1 : 0;
     const center = (LOBE_COUNT - 1) / 2;
 
@@ -178,17 +184,29 @@ export function VoiceGlow({
       if (!cfg.paused) {
         elapsed += dt;
 
-        const rawLevel =
-          typeof cfg.level === "function" ? cfg.level() : Number(cfg.level) || 0;
-        const gained = rawLevel * cfg.sensitivity;
-        const gated =
-          gained <= cfg.threshold
-            ? 0
-            : clamp((gained - cfg.threshold) / (1 - cfg.threshold), 0, 1);
+        const rawBands =
+          typeof cfg.bands === "function" ? cfg.bands() : cfg.bands;
+        const hasBands = Array.isArray(rawBands) && rawBands.length >= LOBE_COUNT;
 
-        const tau = gated > envelope ? Math.max(0.01, cfg.attack) : Math.max(0.02, cfg.release);
-        const alpha = 1 - Math.exp(-dt / tau);
-        envelope += (gated - envelope) * alpha;
+        let fallbackGated = 0;
+        if (hasBands) {
+          // Light neighbor blending keeps waves liquid while preserving Hz separation.
+          for (let i = 0; i < LOBE_COUNT; i++) {
+            const cur = clamp(Number(rawBands[i]) || 0, 0, 1);
+            const left = i > 0 ? clamp(Number(rawBands[i - 1]) || 0, 0, 1) : cur;
+            const right =
+              i + 1 < LOBE_COUNT ? clamp(Number(rawBands[i + 1]) || 0, 0, 1) : cur;
+            smoothedBands[i] = cur * 0.78 + left * 0.11 + right * 0.11;
+          }
+        } else {
+          const rawLevel =
+            typeof cfg.level === "function" ? cfg.level() : Number(cfg.level) || 0;
+          const gained = rawLevel * cfg.sensitivity;
+          fallbackGated =
+            gained <= cfg.threshold
+              ? 0
+              : clamp((gained - cfg.threshold) / (1 - cfg.threshold), 0, 1);
+        }
 
         const targetProc = cfg.processing ? 1 : 0;
         const procAlpha = 1 - Math.exp(-dt / 0.22);
@@ -204,32 +222,53 @@ export function VoiceGlow({
 
           const norm = (i - center) / center; // -1..1
           const phase = i * 1.37;
-          const arch = 1 - cfg.bend * 0.48 * norm * norm;
+          const arch = 1 - cfg.bend * 0.38 * norm * norm;
+
+          let target = fallbackGated;
+          if (hasBands) {
+            const gained = smoothedBands[i] * cfg.sensitivity;
+            target =
+              gained <= cfg.threshold
+                ? 0
+                : clamp((gained - cfg.threshold) / (1 - cfg.threshold), 0, 1);
+          }
+
+          const tau =
+            target > envelopes[i]
+              ? Math.max(0.01, cfg.attack)
+              : Math.max(0.02, cfg.release);
+          const alpha = 1 - Math.exp(-dt / tau);
+          envelopes[i] += (target - envelopes[i]) * alpha;
+          const env = envelopes[i];
 
           // Idle/voice spread position with gentle organic drift
           const driftX =
-            Math.sin(elapsed * (0.9 + cfg.flow * 1.1) + phase) * w * 0.032 * cfg.flow;
+            Math.sin(elapsed * (0.9 + cfg.flow * 1.1) + phase) * w * 0.026 * cfg.flow;
           const normalX = (0.5 + norm * 0.5 * cfg.spread) * w + driftX;
 
           // Processing beam gathers lobes tightly around a sweeping center
           const procX = (sweepCenter + norm * 0.14) * w;
           const x = normalX + (procX - normalX) * procBlend - lobeW * 0.5;
 
-          // Per-lobe organic modulation for voice shimmer and idle breathing
+          // Keep idle calm so real Hz speech peaks pop cleanly
           const breathe =
             0.5 +
-            0.35 * Math.sin(elapsed * (1.2 + cfg.flow * 1.6) + phase * 1.3) +
-            0.15 * Math.cos(elapsed * (2.3 + cfg.flow * 2.1) - phase);
-          const voiceWave =
-            0.62 + 0.38 * Math.sin(elapsed * 6.5 + phase * 1.7);
+            0.35 * Math.sin(elapsed * (1.1 + cfg.flow * 1.3) + phase * 1.3) +
+            0.15 * Math.cos(elapsed * (2.0 + cfg.flow * 1.8) - phase);
 
-          const idleH = cfg.idle * (0.72 + 0.52 * breathe) * arch;
-          const voiceH = envelope * cfg.reach * arch * voiceWave;
+          const idleH = cfg.idle * (0.72 + 0.44 * breathe) * arch;
+          const voiceH = hasBands
+            ? env * cfg.reach * (0.92 + 0.16 * breathe)
+            : env * cfg.reach * arch * (0.62 + 0.38 * Math.sin(elapsed * 6.5 + phase * 1.7));
           const procH = (0.28 + 0.22 * breathe) * (1 - 0.35 * norm * norm);
 
           const normalSy = idleH + voiceH;
-          const sy = clamp(normalSy + (procH - normalSy) * procBlend, 0.05, 1.15);
-          const sx = 1 + (0.72 - 1) * procBlend + 0.06 * Math.sin(elapsed * 1.1 + phase);
+          const sy = clamp(normalSy + (procH - normalSy) * procBlend, 0.05, 1.25);
+          const sx =
+            1 +
+            env * 0.22 +
+            (0.72 - 1) * procBlend +
+            0.05 * Math.sin(elapsed * 1.1 + phase);
 
           el.style.transform = `translate3d(${x.toFixed(2)}px, 50%, 0px) scale(${sx.toFixed(3)}, ${sy.toFixed(3)})`;
         }

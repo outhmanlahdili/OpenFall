@@ -15,8 +15,8 @@ use agent::{
     ConfirmDecision, ConfirmRequest, NotRunReason, ObservedScreen, StepRecord, VerificationStatus,
 };
 use audio::{
-    classify_voice_intent, SttProvider, VoiceController, VoiceIntent, VoiceState,
-    DEFAULT_GEMINI_BASE_URL, DEFAULT_GROQ_MODEL,
+    classify_voice_intent, AudioMetrics, SttProvider, VoiceController, VoiceIntent, VoiceState,
+    DEFAULT_GEMINI_BASE_URL, DEFAULT_GROQ_MODEL, SPECTRUM_BANDS,
 };
 use capture::gate::ChangeGate;
 use capture::settle::{wait_until_settled_with, ChurnTracker, SettleConfig};
@@ -51,6 +51,7 @@ struct OverlayRipplePayload {
 struct VoiceStatePayload {
     state: VoiceState,
     level: f32,
+    bands: [f32; SPECTRUM_BANDS],
     transcript: Option<String>,
 }
 
@@ -933,12 +934,12 @@ fn resolve_stt_provider(settings: &AppSettings) -> Result<SttProvider, String> {
     }
 }
 
-fn spawn_voice_level_callback(app: AppHandle) -> Arc<dyn Fn(f32) + Send + Sync> {
+fn spawn_voice_level_callback(app: AppHandle) -> Arc<dyn Fn(AudioMetrics) + Send + Sync> {
     let last_emit = Arc::new(Mutex::new(Instant::now() - Duration::from_secs(1)));
-    Arc::new(move |level| {
+    Arc::new(move |metrics| {
         let should_emit = match last_emit.try_lock() {
             Ok(mut guard) => {
-                if guard.elapsed() >= Duration::from_millis(60) {
+                if guard.elapsed() >= Duration::from_millis(33) {
                     *guard = Instant::now();
                     true
                 } else {
@@ -952,7 +953,8 @@ fn spawn_voice_level_callback(app: AppHandle) -> Arc<dyn Fn(f32) + Send + Sync> 
                 "voice:state",
                 VoiceStatePayload {
                     state: VoiceState::Recording,
-                    level,
+                    level: metrics.level,
+                    bands: metrics.bands,
                     transcript: None,
                 },
             );
@@ -974,6 +976,7 @@ async fn finish_voice_recording_internal(app: &AppHandle) -> Result<String, Stri
                 VoiceStatePayload {
                     state: VoiceState::Idle,
                     level: 0.0,
+                    bands: [0.0; SPECTRUM_BANDS],
                     transcript: None,
                 },
             );
@@ -986,6 +989,7 @@ async fn finish_voice_recording_internal(app: &AppHandle) -> Result<String, Stri
         VoiceStatePayload {
             state: VoiceState::Transcribing,
             level: 0.0,
+            bands: [0.0; SPECTRUM_BANDS],
             transcript: None,
         },
     );
@@ -998,6 +1002,7 @@ async fn finish_voice_recording_internal(app: &AppHandle) -> Result<String, Stri
                 VoiceStatePayload {
                     state: VoiceState::Idle,
                     level: 0.0,
+                    bands: [0.0; SPECTRUM_BANDS],
                     transcript: None,
                 },
             );
@@ -1031,6 +1036,7 @@ async fn finish_voice_recording_internal(app: &AppHandle) -> Result<String, Stri
         VoiceStatePayload {
             state: VoiceState::Idle,
             level: 0.0,
+            bands: [0.0; SPECTRUM_BANDS],
             transcript: (!transcript.trim().is_empty()).then(|| transcript.clone()),
         },
     );
@@ -1299,6 +1305,7 @@ fn start_voice_recording(app: AppHandle, state: State<'_, AppState>) -> Result<(
         VoiceStatePayload {
             state: VoiceState::Recording,
             level: 0.0,
+            bands: [0.0; SPECTRUM_BANDS],
             transcript: None,
         },
     );

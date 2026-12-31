@@ -88,6 +88,14 @@ test("voice events publish each completed dictation once", async (t) => {
   sendVoice("transcribing");
   sendVoice("idle", " ");
   assert.equal(store.getState().voiceTranscriptSeq, 2);
+
+  // Verify optional 7-band Hz spectrum payloads are preserved alongside legacy payloads.
+  const bands = [0.85, 0.62, 0.44, 0.71, 0.53, 0.28, 0.14];
+  listeners.get("voice:state")({ payload: { state: "recording", level: 0.42, bands, transcript: null } });
+  assert.deepEqual(store.getState().voice.bands, bands);
+  assert.equal(store.getState().voice.level, 0.42);
+  sendVoice("idle", null);
+  assert.equal(store.getState().voice.bands, undefined);
 });
 
 test("step records preserve optional verification metadata and legacy records", async (t) => {

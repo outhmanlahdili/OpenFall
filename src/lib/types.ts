@@ -81,6 +81,7 @@ export type VoiceState = "idle" | "recording" | "transcribing";
 export interface VoiceStatePayload {
   state: VoiceState;
   level: number;
+  bands?: number[];
   transcript?: string | null;
 }
 

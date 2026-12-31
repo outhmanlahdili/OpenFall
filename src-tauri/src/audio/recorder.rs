@@ -10,6 +10,126 @@ use hound::{SampleFormat as HoundSampleFormat, WavSpec, WavWriter};
 /// Target audio sample rate in Hz for speech-to-text encoding (16 kHz mono 16-bit PCM).
 pub const TARGET_SAMPLE_RATE: u32 = 16_000;
 
+/// Number of real-time frequency bands streamed to the VoiceGlow bar.
+pub const SPECTRUM_BANDS: usize = 7;
+
+/// Center frequencies (Hz) spanning speech fundamentals through sibilants/consonants.
+pub const SPECTRUM_CENTER_HZ: [f32; SPECTRUM_BANDS] = [
+    110.0, 210.0, 400.0, 800.0, 1500.0, 2800.0, 4800.0,
+];
+
+/// Speech tilt compensation offsetting natural vocal `-6 dB/octave` high-frequency rolloff.
+const SPECTRUM_TILT: [f32; SPECTRUM_BANDS] = [1.0, 1.15, 1.35, 1.65, 2.10, 2.75, 3.60];
+
+/// Rolling mono analysis window size (~21 ms at 48 kHz, ~47 Hz bin spacing).
+const ANALYSIS_WINDOW_LEN: usize = 1024;
+
+/// Live microphone amplitude + 7-band Hz spectrum snapshot.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct AudioMetrics {
+    pub level: f32,
+    pub bands: [f32; SPECTRUM_BANDS],
+}
+
+/// Computes 7 normalized (`0.0..=1.0`) Hz frequency-band energies from mono `f32` audio
+/// using a Hann window and the Goertzel algorithm at [`SPECTRUM_CENTER_HZ`].
+///
+/// Returns `[0.0; SPECTRUM_BANDS]` if fewer than 16 samples are supplied or `sample_rate == 0`.
+pub fn compute_spectrum_bands(mono_samples: &[f32], sample_rate: u32) -> [f32; SPECTRUM_BANDS] {
+    let n = mono_samples.len();
+    if n < 16 || sample_rate == 0 {
+        return [0.0; SPECTRUM_BANDS];
+    }
+
+    let n_f64 = n as f64;
+    let denom = (n - 1) as f64;
+    let sr = sample_rate as f64;
+    let nyquist_guard = sr * 0.48;
+    let inv_n = 4.0 / n_f64;
+
+    const MIN_DB: f64 = -54.0;
+    const MAX_DB: f64 = -8.0;
+    const DB_SPAN: f64 = MAX_DB - MIN_DB;
+
+    let mut out = [0.0f32; SPECTRUM_BANDS];
+    for (b, (&freq_hz, &tilt)) in SPECTRUM_CENTER_HZ
+        .iter()
+        .zip(SPECTRUM_TILT.iter())
+        .enumerate()
+    {
+        let f = freq_hz as f64;
+        if f >= nyquist_guard {
+            continue;
+        }
+        let omega = std::f64::consts::TAU * f / sr;
+        let coeff = 2.0 * omega.cos();
+        let mut s1 = 0.0f64;
+        let mut s2 = 0.0f64;
+        for (i, &sample) in mono_samples.iter().enumerate() {
+            let x = if sample.is_finite() { sample as f64 } else { 0.0 };
+            let win = 0.5 * (1.0 - (std::f64::consts::TAU * i as f64 / denom).cos());
+            let s0 = x * win + coeff * s1 - s2;
+            s2 = s1;
+            s1 = s0;
+        }
+        let power = (s1 * s1 + s2 * s2 - coeff * s1 * s2).max(0.0);
+        let mag = power.sqrt() * inv_n * (tilt as f64);
+        if mag <= 1e-6 || !mag.is_finite() {
+            out[b] = 0.0;
+            continue;
+        }
+        let db = 20.0 * mag.log10();
+        let normalized = ((db - MIN_DB) / DB_SPAN).clamp(0.0, 1.0) as f32;
+        out[b] = if normalized.is_finite() { normalized } else { 0.0 };
+    }
+    out
+}
+
+struct SpectrumRing {
+    window: Vec<f32>,
+}
+
+impl SpectrumRing {
+    fn new(capacity: usize) -> Self {
+        Self {
+            window: Vec::with_capacity(capacity),
+        }
+    }
+
+    fn push_interleaved_and_analyze(
+        &mut self,
+        interleaved: &[f32],
+        channels: usize,
+        sample_rate: u32,
+    ) -> AudioMetrics {
+        let level = compute_rms_level(interleaved);
+        if channels == 0 {
+            return AudioMetrics {
+                level,
+                bands: [0.0; SPECTRUM_BANDS],
+            };
+        }
+        let inv_ch = 1.0 / channels as f32;
+        for frame in interleaved.chunks_exact(channels) {
+            let mut sum = 0.0f32;
+            for &s in frame {
+                if s.is_finite() {
+                    sum += s;
+                }
+            }
+            let mono = (sum * inv_ch).clamp(-1.0, 1.0);
+            if self.window.len() == ANALYSIS_WINDOW_LEN {
+                self.window.remove(0);
+            }
+            self.window.push(mono);
+        }
+        AudioMetrics {
+            level,
+            bands: compute_spectrum_bands(&self.window, sample_rate),
+        }
+    }
+}
+
 /// Maximum buffered capture duration (2 minutes) to prevent unbounded memory growth
 /// if push-to-talk release is missed.
 const MAX_RECORDING_SECS: usize = 120;
@@ -178,9 +298,12 @@ impl AudioRecorder {
 
     /// Starts capturing audio from the default input device.
     ///
-    /// `level_callback` is invoked from the audio callback thread with the RMS level (`0.0..=1.0`)
-    /// of each captured chunk.
-    pub fn start(&mut self, level_callback: Arc<dyn Fn(f32) + Send + Sync>) -> Result<(), String> {
+    /// `metrics_callback` is invoked from the audio callback thread with RMS level (`0.0..=1.0`)
+    /// and 7-band Hz spectrum energies of each captured chunk.
+    pub fn start(
+        &mut self,
+        metrics_callback: Arc<dyn Fn(AudioMetrics) + Send + Sync>,
+    ) -> Result<(), String> {
         if self.is_recording() {
             return Err("Recording is already in progress.".to_string());
         }
@@ -196,7 +319,7 @@ impl AudioRecorder {
 
         let handle = thread::Builder::new()
             .name("openfall-audio-recorder".to_string())
-            .spawn(move || run_capture_thread(level_callback, ready_tx, stop_rx))
+            .spawn(move || run_capture_thread(metrics_callback, ready_tx, stop_rx))
             .map_err(|e| format!("Failed to spawn audio recording thread: {e}"))?;
 
         match ready_rx.recv() {
@@ -252,7 +375,7 @@ impl Drop for AudioRecorder {
 }
 
 fn run_capture_thread(
-    level_callback: Arc<dyn Fn(f32) + Send + Sync>,
+    metrics_callback: Arc<dyn Fn(AudioMetrics) + Send + Sync>,
     ready_tx: Sender<Result<(), String>>,
     stop_rx: mpsc::Receiver<()>,
 ) -> Result<Vec<u8>, String> {
@@ -290,12 +413,13 @@ fn run_capture_thread(
         let stream = match sample_format {
             SampleFormat::F32 => {
                 let buf = Arc::clone(&buffer);
-                let cb = Arc::clone(&level_callback);
+                let cb = Arc::clone(&metrics_callback);
+                let mut ring = SpectrumRing::new(ANALYSIS_WINDOW_LEN);
                 device.build_input_stream(
                     &stream_config,
                     move |data: &[f32], _| {
-                        let level = compute_rms_level(data);
-                        cb(level);
+                        let metrics = ring.push_interleaved_and_analyze(data, channels, src_rate);
+                        cb(metrics);
                         let mut guard = buf.lock().unwrap_or_else(|e| e.into_inner());
                         append_capped(&mut guard, data, max_samples);
                     },
@@ -305,7 +429,8 @@ fn run_capture_thread(
             }
             SampleFormat::I16 => {
                 let buf = Arc::clone(&buffer);
-                let cb = Arc::clone(&level_callback);
+                let cb = Arc::clone(&metrics_callback);
+                let mut ring = SpectrumRing::new(ANALYSIS_WINDOW_LEN);
                 device.build_input_stream(
                     &stream_config,
                     move |data: &[i16], _| {
@@ -313,8 +438,9 @@ fn run_capture_thread(
                             .iter()
                             .map(|&s| (s as f32 / 32768.0).clamp(-1.0, 1.0))
                             .collect();
-                        let level = compute_rms_level(&converted);
-                        cb(level);
+                        let metrics =
+                            ring.push_interleaved_and_analyze(&converted, channels, src_rate);
+                        cb(metrics);
                         let mut guard = buf.lock().unwrap_or_else(|e| e.into_inner());
                         append_capped(&mut guard, &converted, max_samples);
                     },
@@ -324,7 +450,8 @@ fn run_capture_thread(
             }
             SampleFormat::U16 => {
                 let buf = Arc::clone(&buffer);
-                let cb = Arc::clone(&level_callback);
+                let cb = Arc::clone(&metrics_callback);
+                let mut ring = SpectrumRing::new(ANALYSIS_WINDOW_LEN);
                 device.build_input_stream(
                     &stream_config,
                     move |data: &[u16], _| {
@@ -332,8 +459,9 @@ fn run_capture_thread(
                             .iter()
                             .map(|&s| ((s as f32 - 32768.0) / 32768.0).clamp(-1.0, 1.0))
                             .collect();
-                        let level = compute_rms_level(&converted);
-                        cb(level);
+                        let metrics =
+                            ring.push_interleaved_and_analyze(&converted, channels, src_rate);
+                        cb(metrics);
                         let mut guard = buf.lock().unwrap_or_else(|e| e.into_inner());
                         append_capped(&mut guard, &converted, max_samples);
                     },
@@ -424,5 +552,41 @@ mod tests {
         let expected = (0.3 * i16::MAX as f32).round() as i16;
         assert!((out[0] - expected).abs() <= 2);
         assert_eq!(out[1], 0);
+    }
+
+    #[test]
+    fn spectrum_bands_detect_low_mid_and_high_sine_frequencies() {
+        let sr = 48_000u32;
+        let sine = |freq: f32| -> Vec<f32> {
+            (0..ANALYSIS_WINDOW_LEN)
+                .map(|i| (std::f32::consts::TAU * freq * i as f32 / sr as f32).sin() * 0.4)
+                .collect()
+        };
+        let peak_idx = |bands: &[f32; SPECTRUM_BANDS]| -> usize {
+            bands
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.total_cmp(b.1))
+                .map(|(i, _)| i)
+                .unwrap()
+        };
+
+        let low = compute_spectrum_bands(&sine(110.0), sr);
+        assert_eq!(peak_idx(&low), 0, "110 Hz should peak at band 0: {low:?}");
+        assert!(low[0] > 0.7);
+
+        let mid = compute_spectrum_bands(&sine(1500.0), sr);
+        assert_eq!(peak_idx(&mid), 4, "1500 Hz should peak at band 4: {mid:?}");
+        assert!(mid[4] > 0.7);
+
+        let high = compute_spectrum_bands(&sine(4800.0), sr);
+        assert_eq!(peak_idx(&high), 6, "4800 Hz should peak at band 6: {high:?}");
+        assert!(high[6] > 0.7);
+
+        assert_eq!(compute_spectrum_bands(&[], sr), [0.0; SPECTRUM_BANDS]);
+        assert_eq!(compute_spectrum_bands(&[0.0; 1024], sr), [0.0; SPECTRUM_BANDS]);
+        assert_eq!(compute_spectrum_bands(&[0.5; 8], sr), [0.0; SPECTRUM_BANDS]);
+        assert_eq!(compute_spectrum_bands(&[f32::NAN; 256], sr), [0.0; SPECTRUM_BANDS]);
+        assert_eq!(compute_spectrum_bands(&sine(440.0), 0), [0.0; SPECTRUM_BANDS]);
     }
 }

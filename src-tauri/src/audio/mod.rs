@@ -6,8 +6,8 @@ use std::sync::{Arc, Mutex};
 use serde::{Deserialize, Serialize};
 
 pub use recorder::{
-    compute_rms_level, downsample_to_16k_mono, encode_wav_16k_mono, AudioRecorder,
-    TARGET_SAMPLE_RATE,
+    compute_rms_level, compute_spectrum_bands, downsample_to_16k_mono, encode_wav_16k_mono,
+    AudioMetrics, AudioRecorder, SPECTRUM_BANDS, SPECTRUM_CENTER_HZ, TARGET_SAMPLE_RATE,
 };
 pub use stt::{SttClient, SttProvider, DEFAULT_GEMINI_BASE_URL, DEFAULT_GROQ_BASE_URL, DEFAULT_GROQ_MODEL};
 
@@ -96,7 +96,10 @@ impl VoiceController {
     }
 
     /// Starts push-to-talk recording if currently `Idle`.
-    pub fn start_recording(&self, level_cb: Arc<dyn Fn(f32) + Send + Sync>) -> Result<(), String> {
+    pub fn start_recording(
+        &self,
+        metrics_cb: Arc<dyn Fn(AudioMetrics) + Send + Sync>,
+    ) -> Result<(), String> {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         match *state {
             VoiceState::Idle => {}
@@ -112,7 +115,7 @@ impl VoiceController {
         }
 
         let mut recorder = self.recorder.lock().unwrap_or_else(|e| e.into_inner());
-        recorder.start(level_cb)?;
+        recorder.start(metrics_cb)?;
         *state = VoiceState::Recording;
         Ok(())
     }

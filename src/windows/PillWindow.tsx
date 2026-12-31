@@ -43,6 +43,7 @@ const PHASE_META: Record<AgentPhase, { label: string; dot: string }> = {
 };
 
 const WAVE_WEIGHTS = [0.55, 0.95, 1.0, 0.72];
+const EQ_BAND_INDICES = [1, 3, 4, 6];
 
 const FOCUS_RING =
   "focus-visible:outline focus-visible:outline-1 focus-visible:outline-white/25 focus-visible:outline-offset-0";
@@ -68,6 +69,7 @@ export function PillWindow() {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const lastTranscriptSeqRef = useRef(0);
   const voiceLevelRef = useRef(0);
+  const voiceBandsRef = useRef<number[] | null>(null);
 
   const status = useAgentStore((s) => s.status);
   const running = useAgentStore((s) => s.overlayActive);
@@ -147,8 +149,12 @@ export function PillWindow() {
   const clampedLevel = Math.min(1, Math.max(0.08, voice.level || 0));
 
   useEffect(() => {
-    voiceLevelRef.current = isRecording ? Math.max(0.16, voice.level || 0) : 0;
-  }, [isRecording, voice.level]);
+    voiceLevelRef.current = isRecording ? Math.max(0.08, voice.level || 0) : 0;
+    voiceBandsRef.current =
+      isRecording && Array.isArray(voice.bands) && voice.bands.length >= 7
+        ? voice.bands
+        : null;
+  }, [isRecording, voice.level, voice.bands]);
 
   const visibleError =
     localError ??
@@ -314,9 +320,16 @@ export function PillWindow() {
           command || showControls || traceOpen || pendingConfirm || visibleError || isRecording || isTranscribing
         )}
         level={() => voiceLevelRef.current}
+        bands={() => voiceBandsRef.current}
         processing={isTranscribing || isActive}
         paused={isPaused}
         active={!visibleError}
+        attack={0.045}
+        release={0.22}
+        reach={1.08}
+        sensitivity={1.35}
+        threshold={0.04}
+        idle={0.11}
         strength={isRecording ? 1 : isActive || isTranscribing ? 0.92 : 0.78}
         className="island w-full rounded-2xl"
       >
@@ -445,15 +458,21 @@ export function PillWindow() {
                   {isRecording ? (
                     <>
                       <span className="flex h-3.5 items-center gap-[2px]" aria-label="Recording audio">
-                        {WAVE_WEIGHTS.map((weight, idx) => (
-                          <span
-                            key={idx}
-                            style={{
-                              height: `${Math.round(Math.max(4, Math.min(12, 4 + clampedLevel * 8 * weight)))}px`,
-                            }}
-                            className="w-[2px] rounded-full bg-[#0E0E10] transition-[height] duration-75"
-                          />
-                        ))}
+                        {WAVE_WEIGHTS.map((weight, idx) => {
+                          const bandVal =
+                            Array.isArray(voice.bands) && voice.bands.length >= 7
+                              ? voice.bands[EQ_BAND_INDICES[idx]] ?? 0
+                              : clampedLevel * weight;
+                          return (
+                            <span
+                              key={idx}
+                              style={{
+                                height: `${Math.round(Math.max(4, Math.min(13, 4 + bandVal * 9)))}px`,
+                              }}
+                              className="w-[2px] rounded-full bg-[#0E0E10] transition-[height] duration-75"
+                            />
+                          );
+                        })}
                       </span>
                       <span>Stop</span>
                     </>
