@@ -546,7 +546,11 @@ pub fn filter_and_dedup_elements(raw: Vec<UiElement>, max_elements: usize) -> Ve
         if w < 8 || h < 8 {
             continue;
         }
-        if (w as u64) * (h as u64) > 650_000 {
+        let is_verified_editor = matches!(
+            el.editable_kind,
+            EditableKind::ValuePattern | EditableKind::TextPattern
+        ) || el.focused_text_input;
+        if !is_verified_editor && (w as u64) * (h as u64) > 650_000 {
             continue;
         }
 

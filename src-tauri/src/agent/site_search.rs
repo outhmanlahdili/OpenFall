@@ -10,7 +10,14 @@ pub(super) struct SiteSearch {
 
 /// Match the application suffix, never a document or inactive tab name.
 pub(super) fn browser_title_brand(title: &str) -> Option<&'static str> {
-    let normalized = title.trim().to_ascii_lowercase().replace(['\u{2014}', '\u{2013}'], " - ");
+    let cleaned: String = title
+        .chars()
+        .filter(|c| !matches!(*c, '\u{200B}' | '\u{200C}' | '\u{200D}' | '\u{FEFF}'))
+        .collect();
+    let normalized = cleaned
+        .trim()
+        .to_ascii_lowercase()
+        .replace(['\u{2014}', '\u{2013}'], " - ");
     let (_, app) = normalized.rsplit_once(" - ")?;
     match app.trim() {
         "google chrome" | "chrome" => Some("chrome"),
@@ -276,6 +283,12 @@ mod tests {
         screen.foreground_title = "tauri - GitHub - Google Chrome".into();
         assert!(has_browser_tab(&screen));
         assert!(search.verified(&screen));
+        assert_eq!(
+            browser_title_brand(
+                "Rust (programming language) - Wikipedia and 4 more pages - Personal - Microsoft\u{200B} Edge"
+            ),
+            Some("edge")
+        );
         screen.elements[0].value = Some("tauri".into());
         assert!(!search.verified(&screen));
 

@@ -176,7 +176,7 @@ impl WindowsAgentEnv {
 
         let foreground = capture::foreground_id();
         let (screen_w, screen_h) = capture::get_screen_dimensions();
-        let width = if uia::is_settings_goal(&self.goal) { 1280 } else { 1024 };
+        let width = if uia::is_settings_goal(&self.goal) { 1440 } else { 1024 };
 
         let (raw_res, uia_res, capture_ms, uia_ms) = std::thread::scope(|s| {
             let goal = &self.goal;
@@ -522,7 +522,10 @@ impl AgentEnvironment for WindowsAgentEnv {
                         message: "User modifier key is held; typing aborted to prevent unintended shortcuts.".into(),
                     });
                 }
-                self.secret_scrubber.record(text);
+                let fg_title = capture::foreground_title();
+                if !fg_title.trim().eq_ignore_ascii_case("run") {
+                    self.secret_scrubber.record(text);
+                }
                 #[cfg(windows)]
                 let (binding, is_rich_or_doc) = match elements.iter().find(|el| el.focused_text_input) {
                     Some(field) => {
@@ -699,7 +702,23 @@ impl AgentEnvironment for WindowsAgentEnv {
             AgentAction::OpenApp { name } => {
                 input::open_app(name)?;
                 uia::invalidate_taskbar_cache();
-                self.settle_adaptive(140, 900, 50);
+                // Wait for the launched app to actually take foreground instead
+                // of exiting early on taskbar/fade animations.
+                let launch_started = Instant::now();
+                let mut fg_changed = false;
+                while launch_started.elapsed() < Duration::from_millis(2000) && !self.is_aborted() {
+                    let cur = capture::foreground_id();
+                    if cur != 0 && cur != view.0 {
+                        fg_changed = true;
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(40));
+                }
+                if fg_changed {
+                    self.settle_adaptive(80, 250, 30);
+                } else {
+                    self.settle_adaptive(140, 900, 50);
+                }
                 if !self.is_aborted() && capture::foreground_id() != view.0 && input::maximize_foreground_if_resizable() {
                     self.settle_adaptive(40, 120, 20);
                 }
@@ -805,7 +824,9 @@ impl AgentEnvironment for WindowsAgentEnv {
 
     fn on_status(&self, status: &AgentStatus) {
         let mut scrubbed = status.clone();
-        scrubbed.last_action = self.secret_scrubber.scrub(&scrubbed.last_action);
+        if !scrubbed.last_action.starts_with("Open app ") {
+            scrubbed.last_action = self.secret_scrubber.scrub(&scrubbed.last_action);
+        }
         scrubbed.error_message = scrubbed
             .error_message
             .as_deref()
@@ -815,7 +836,9 @@ impl AgentEnvironment for WindowsAgentEnv {
 
     fn on_step(&self, step: &StepRecord) {
         let mut scrubbed = step.clone();
-        scrubbed.detail = self.secret_scrubber.scrub(&scrubbed.detail);
+        if scrubbed.action_label != "open_app" {
+            scrubbed.detail = self.secret_scrubber.scrub(&scrubbed.detail);
+        }
         let _ = self.app.emit("agent:step", &scrubbed);
     }
 

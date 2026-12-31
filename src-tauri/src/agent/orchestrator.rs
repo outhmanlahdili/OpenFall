@@ -615,13 +615,22 @@ impl AgentOrchestrator {
                     let scrubbed_done = AgentAction::Done {
                         summary: clean_summary.clone(),
                     };
+                    let deterministic_done = goal_visibly_satisfied(&goal_lower, &observed).is_some()
+                        || search.as_ref().is_some_and(|s| s.verified(&observed));
+                    let done_verification = if deterministic_done
+                        || last_action_verification == Some(VerificationStatus::Verified)
+                    {
+                        VerificationStatus::Verified
+                    } else {
+                        VerificationStatus::Unverified
+                    };
                     self.record_step_full(
                         env.as_ref(),
                         step,
                         &scrubbed_done,
                         true,
                         None,
-                        Some(VerificationStatus::Verified),
+                        Some(done_verification),
                         None,
                         Some(step_started.elapsed().as_millis() as u64),
                     );
@@ -879,7 +888,9 @@ impl AgentOrchestrator {
             };
 
             if let AgentAction::TypeText { text, .. } = &action {
-                self.secret_scrubber.record(text);
+                if !observed.foreground_title.trim().eq_ignore_ascii_case("run") {
+                    self.secret_scrubber.record(text);
+                }
             }
             consecutive_recoverable_errors = 0;
 
@@ -1115,9 +1126,12 @@ impl AgentOrchestrator {
         target_runtime_id: Option<Vec<i32>>,
         duration_ms: Option<u64>,
     ) {
-        let mut detail = self
-            .secret_scrubber
-            .scrub(&trace_action_detail(action, target_label));
+        let raw_detail = trace_action_detail(action, target_label);
+        let mut detail = if matches!(action, AgentAction::OpenApp { .. }) {
+            raw_detail
+        } else {
+            self.secret_scrubber.scrub(&raw_detail)
+        };
         if !screen_changed
             && !matches!(
                 action,

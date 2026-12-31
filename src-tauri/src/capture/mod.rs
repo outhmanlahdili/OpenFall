@@ -147,7 +147,7 @@ impl RawScreenCapture {
         }
 
         let mut jpeg_bytes = Vec::new();
-        let quality = if self.resized.width() > 1024 { 74 } else { JPEG_QUALITY };
+        let quality = if self.resized.width() > 1024 { 84 } else { JPEG_QUALITY };
         let mut encoder = JpegEncoder::new_with_quality(&mut jpeg_bytes, quality);
         let encode_res = encoder.encode(
             self.resized.as_raw(),

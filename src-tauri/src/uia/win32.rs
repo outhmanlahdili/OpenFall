@@ -24,8 +24,9 @@ use windows::Win32::System::Threading::{
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, CUIAutomation8, IUIAutomation, IUIAutomation2, IUIAutomationCacheRequest,
-    IUIAutomationCondition, IUIAutomationElement, IUIAutomationTextPattern, IUIAutomationTreeWalker,
-    IUIAutomationValuePattern, TreeScope_Descendants, UIA_AutomationIdPropertyId,
+    IUIAutomationCondition, IUIAutomationElement, IUIAutomationSelectionPattern,
+    IUIAutomationTextPattern, IUIAutomationTreeWalker, IUIAutomationValuePattern,
+    TreeScope_Descendants, UIA_AutomationIdPropertyId,
     UIA_BoundingRectanglePropertyId, UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId,
     UIA_ClassNamePropertyId, UIA_ComboBoxControlTypeId, UIA_ControlTypePropertyId,
     UIA_CustomControlTypeId, UIA_DataItemControlTypeId, UIA_DocumentControlTypeId,
@@ -35,7 +36,8 @@ use windows::Win32::UI::Accessibility::{
     UIA_IsPasswordPropertyId, UIA_IsReadOnlyAttributeId, UIA_ListItemControlTypeId,
     UIA_MenuItemControlTypeId, UIA_NamePropertyId, UIA_NativeWindowHandlePropertyId,
     UIA_PaneControlTypeId, UIA_ProcessIdPropertyId, UIA_RadioButtonControlTypeId,
-    UIA_SliderControlTypeId, UIA_SplitButtonControlTypeId, UIA_TabItemControlTypeId,
+    UIA_SelectionPatternId, UIA_SliderControlTypeId, UIA_SplitButtonControlTypeId,
+    UIA_TabItemControlTypeId,
     UIA_TextControlTypeId, UIA_TextPatternId, UIA_TreeItemControlTypeId, UIA_ValuePatternId,
     UIA_WindowControlTypeId, UIA_WindowIsModalPropertyId, UIA_CONTROLTYPE_ID,
 };
@@ -361,6 +363,24 @@ fn try_read_value_pattern(element: &IUIAutomationElement) -> Option<(String, boo
     Some((String::from_utf16_lossy(&raw_bstr), is_read_only))
 }
 
+fn try_read_selection_name(element: &IUIAutomationElement) -> Option<String> {
+    let unknown = unsafe { element.GetCurrentPattern(UIA_SelectionPatternId) }.ok()?;
+    let pattern: IUIAutomationSelectionPattern = unknown.cast().ok()?;
+    let arr = unsafe { pattern.GetCurrentSelection() }.ok()?;
+    let count = unsafe { arr.Length() }.ok()?;
+    if count <= 0 {
+        return None;
+    }
+    let first = unsafe { arr.GetElement(0) }.ok()?;
+    let name = unsafe { first.CurrentName() }.ok()?.to_string();
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_owned())
+    }
+}
+
 /// Reads an editable element's text with `TextPattern` preferred and `ValuePattern`
 /// fallback, enforcing fail-closed ancestor password checks.
 fn read_editable_text(
@@ -592,7 +612,8 @@ fn read_control(
 
     let name_str = name.to_string();
     let is_standard_input = matches!(role, "edit" | "combo_box");
-    let is_rich_candidate = is_candidate_rich_editor_role(role) && has_focus;
+    let is_doc_candidate = role == "document";
+    let is_rich_candidate = (is_candidate_rich_editor_role(role) && has_focus) || is_doc_candidate;
 
     if name_str.trim().is_empty() && !is_standard_input && !is_rich_candidate {
         return None;
@@ -602,6 +623,13 @@ fn read_control(
     let (value, value_state, editable_kind, focused_text_input) = if is_standard_input || is_rich_candidate {
         let (raw_val, _sel, mut state, mut kind) =
             read_editable_text(automation, node, MAX_READBACK_CHARS, cached_pw);
+        // Never pollute the element list with unfocused read-only web documents.
+        if is_doc_candidate
+            && !has_focus
+            && !matches!(kind, EditableKind::ValuePattern | EditableKind::TextPattern)
+        {
+            return None;
+        }
         if state != ValueState::Protected
             && kind == EditableKind::None
             && has_focus
@@ -614,6 +642,19 @@ fn read_control(
         let focused = has_focus
             && state != ValueState::Protected
             && matches!(kind, EditableKind::ValuePattern | EditableKind::TextPattern);
+        let raw_val = if raw_val.as_deref().is_none_or(|s| s.trim().is_empty())
+            && role == "combo_box"
+            && state != ValueState::Protected
+        {
+            if let Some(sel_name) = try_read_selection_name(node) {
+                state = ValueState::Known;
+                Some(sel_name)
+            } else {
+                raw_val
+            }
+        } else {
+            raw_val
+        };
         let value = if focused && full_readback {
             raw_val
         } else if focused {
@@ -858,6 +899,16 @@ fn build_interactive_condition(
         or_cond = unsafe { automation.CreateOrCondition(&or_cond, &next) }
             .map_err(|e| format!("CreateOrCondition failed: {e}"))?;
     }
+    // Include writable Document editors (e.g. Windows 11 Notepad RichEditD2DPT)
+    // even when temporarily unfocused; read_control drops non-writable ones.
+    let doc_cond = unsafe {
+        automation.CreatePropertyCondition(
+            UIA_ControlTypePropertyId,
+            &VARIANT::from(UIA_DocumentControlTypeId.0),
+        )
+        .and_then(|c| automation.CreateOrCondition(&or_cond, &c))
+    };
+    let or_cond = doc_cond.unwrap_or(or_cond);
     // Static labels are not click targets. Only include Text exposing Invoke.
     let text_button = unsafe {
         let text = automation.CreatePropertyCondition(
